@@ -134,7 +134,7 @@ print([1, 2, 3]
 
 `for` iterates arrays, strings, maps and integer ranges (`..` exclusive, `..=` inclusive). Use `for k, v in m`
 for key/value pairs, `for i, x in arr` for index/value and `for c in s` for characters. `loop` is an expression
-and labelled loops let `break 'label value` exit from deep nesting.
+and labelled loops (`outer: for ...`) let `break outer value` or `continue outer` exit from deep nesting.
 
 ```bs
 let sum = 0

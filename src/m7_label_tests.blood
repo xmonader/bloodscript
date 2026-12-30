@@ -1,0 +1,25 @@
+namespace bloodscript
+
+test "m7 bare identifier labels work on for while and loop" {
+    let s1 = run_plain_int("let s = 0\nouter: for i in 0..3 {\n  for j in 0..3 {\n    if j == 1 { continue outer }\n    s += 1\n  }\n}\ns")?
+    assert s1 == 3
+
+    assert run_plain_int("let c = 0\nw1: while true {\n  c += 1\n  if c < 4 { continue w1 }\n  break w1\n}\nc")? == 4
+
+    let lv = run_plain_int("let r = 0\nl1: loop {\n  loop { break l1 }\n  r = 99\n}\n42")?
+    assert lv == 42
+
+    assert run_plain_int("let r = l2: loop {\n  loop {\n    break l2 123\n  }\n}\nr")? == 123
+
+    // break with variable value must not be mistaken for a label when var is not a loop label.
+    assert run_plain_int("let n = 42\nloop { break n }")? == 42
+
+    // Nested same-name label resolves innermost from inner scope, outer label outside inner loop.
+    assert run_plain_int("let hits = 0\nx: for i in 0..3 {\n  x: for j in 0..3 {\n    continue x\n  }\n  hits += 100\n}\nhits")? == 300
+
+    // Quoted legacy label syntax still works.
+    assert run_plain_int("let z = 'q: loop { break 'q 9 }\nz")? == 9
+
+    let e1 = run_plain_err("continue missing_lbl")
+    assert e1.msg == "unknown loop label 'missing_lbl'"
+}

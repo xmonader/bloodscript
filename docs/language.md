@@ -153,9 +153,11 @@ print(add_both(2, 3))
   - Maps: `for k, v in m` (key, value) or `for k in m` (keys only); both iterate in sorted key order.
   Loop variables are scoped to the loop body and do not clobber outer variables of the same name.
 - `break` / `break value` and `continue` unwind open `try` handlers and operand stack correctly.
-- Labels: `'name: for ...`, `'name: while ...` or `'name: loop ...` in statement position (or `'name: loop` /
-  `'name: while` as expression) attach to the next loop. `break 'name [value]` and `continue 'name` target
-  that loop across any nesting. Unknown labels and labels not attached to loops are errors with positions.
+- Labels: `name: for ...`, `name: while ...` or `name: loop ...` on `for`, `while` and `loop` attach to the next
+  loop (legacy quoted `'name:` form is also accepted). `break name [value]` and `continue name` target that
+  loop across any nesting (innermost matching label wins). A plain identifier after `break` is a label
+  target when it names an enclosing loop label; otherwise `break expr` breaks with a value. Unknown label
+  names on `continue name` and `break name` (when label-like) are errors with positions.
 - `return expr` returns from the innermost function. `return` with no expression before newline, `}` or EOF
   returns `()`. Top-level `return` is allowed in root scripts (not in imported modules).
 
@@ -274,8 +276,8 @@ statement        ::= 'import' STR 'as' IDENT
                    | 'const' IDENT '=' expr
                    | 'fn' IDENT '(' [ param_list ] ')' block
                    | for_stmt | while_stmt | label_stmt
-                   | 'break' [ LABEL ] [ expr ]
-                   | 'continue' [ LABEL ]
+                   | 'break' [ ( IDENT | LABEL ) ] [ expr ]
+                   | 'continue' [ ( IDENT | LABEL ) ]
                    | 'throw' expr
                    | 'return' [ expr ]
                    | expr
@@ -284,7 +286,7 @@ block            ::= '{' { statement_sep } [ expr ] '}'
 for_stmt         ::= 'for' IDENT [ ',' IDENT ] 'in' expr ( '..' | '..=' ) expr block
                    | 'for' IDENT [ ',' IDENT ] 'in' expr block
 while_stmt       ::= 'while' expr block
-label_stmt       ::= LABEL ':' ( for_stmt | while_stmt | loop_block )
+label_stmt       ::= ( IDENT | LABEL ) ':' ( for_stmt | while_stmt | loop_block )
 
 expr             ::= assign_expr
 assign_expr      ::= coalesce_expr [ ( '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' ) assign_expr ]

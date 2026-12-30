@@ -1088,3 +1088,7 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
   expression position (expression wrapper is a single-statement block; unreachable trailing unit never
   executes after transfer). Unit coalescing `??` lexed as `Coalesce`, `ExprKind.Coalesce`, right-associative
   below `||`; lowered to slot temporary + `Eq` against `()` + `JumpIfFalse`/`Jump` (lhs evaluated once).
+
+- Labels: `outer: for ...` bare identifier labels supported alongside `'outer:` on `for`/`while`/`loop`;
+  `continue outer` and `break outer [value]` resolve active labels via `Parser.label_names` stack (so a
+  non-label variable `break n` remains a value break). Innermost matching label wins.

@@ -8,6 +8,7 @@ struct Parser {
     depth: u64,
     max_depth: u64,
     imports: Vec<ImportDecl> = [],
+    label_names: Vec<str> = [],
 }
 
 fn err_at(msg: str, sp: Span) -> ScriptError {
@@ -784,6 +785,24 @@ fn parse_try_after_kw(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
     add_expr(mut p, ExprKind.TryCatch(tb, cname, cb), sp)?
 }
 
+fn parser_has_label(p: Parser, name: str) -> bool {
+    for i in 0..p.label_names.len() {
+        if p.label_names[i] == name { return true }
+    }
+    false
+}
+
+fn parse_labeled_stmt(mut p: Parser, lbl_text: str, t: Token) -> u64 fails { ScriptError } {
+    let _ = p_bump(mut p)
+    let _ = p_expect(mut p, TokenKind.Colon, "':' after loop label")?
+    p_skip_nl(mut p)
+    p.label_names.push(lbl_text.clone())
+    let inner = parse_stmt(mut p)?
+    p.label_names.truncate(p.label_names.len() - 1)
+    if !stmt_is_loop(p, inner) { fail err_at("label must be attached to a loop", t.span) }
+    add_stmt(mut p, StmtKind.Labeled(lbl_text.clone(), inner), t.span)?
+}
+
 fn parse_control_after_kw(mut p: Parser, t: Token) -> u64 fails { ScriptError } {
     if t.kind == TokenKind.Break {
         if p_peek(p).kind is .Label(lbl_nm) {
@@ -796,6 +815,18 @@ fn parse_control_after_kw(mut p: Parser, t: Token) -> u64 fails { ScriptError } 
             }
             let bv2 = parse_expr(mut p)?
             return add_stmt(mut p, StmtKind.BreakLabel(lbl_s, bv2), t.span)?
+        }
+        let np2 = p_peek(p)
+        let bl_nm = if np2.kind is .Ident(bnm) { bnm.clone() } else { "" }
+        if bl_nm.len() > 0 && parser_has_label(p, bl_nm) {
+            let _ = p_bump(mut p)
+            let nt3 = p_peek(p)
+            if nt3.kind == TokenKind.Newline || nt3.kind == TokenKind.RBrace || nt3.kind == TokenKind.Eof || nt3.kind == TokenKind.Comma || nt3.kind == TokenKind.RParen || nt3.kind == TokenKind.RBracket {
+                let u3 = add_expr(mut p, ExprKind.Unit, t.span)?
+                return add_stmt(mut p, StmtKind.BreakLabel(bl_nm, u3), t.span)?
+            }
+            let bv3 = parse_expr(mut p)?
+            return add_stmt(mut p, StmtKind.BreakLabel(bl_nm, bv3), t.span)?
         }
         let nt = p_peek(p)
         if nt.kind == TokenKind.Newline || nt.kind == TokenKind.RBrace || nt.kind == TokenKind.Eof {
@@ -810,6 +841,12 @@ fn parse_control_after_kw(mut p: Parser, t: Token) -> u64 fails { ScriptError } 
             let cs = cl_nm.clone()
             let _ = p_bump(mut p)
             return add_stmt(mut p, StmtKind.ContinueLabel(cs), t.span)?
+        }
+        let npt = p_peek(p)
+        if npt.kind is .Ident(cnm) {
+            let cs2 = cnm.clone()
+            let _ = p_bump(mut p)
+            return add_stmt(mut p, StmtKind.ContinueLabel(cs2), t.span)?
         }
         return add_stmt(mut p, StmtKind.Continue, t.span)?
     }
@@ -827,6 +864,15 @@ fn parse_control_after_kw(mut p: Parser, t: Token) -> u64 fails { ScriptError } 
         return add_stmt(mut p, StmtKind.Return(val), t.span)?
     }
     fail err_at("internal control statement error", t.span)
+}
+
+fn parse_label_expr_after_name(mut p: Parser, lname: str, t: Token) -> u64 fails { ScriptError } {
+    let _ = p_expect(mut p, TokenKind.Colon, "':' after loop label")?
+    p_skip_nl(mut p)
+    let inner_e = parse_primary(mut p)?
+    let is_loop_e = inner_e < p.exprs.len() && (p.exprs[inner_e].kind is .Loop(_) || p.exprs[inner_e].kind is .While(_, _))
+    if !is_loop_e { fail err_at("label must be attached to a loop", t.span) }
+    add_expr(mut p, ExprKind.Labeled(lname, inner_e), t.span)?
 }
 
 fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
@@ -898,12 +944,13 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
     }
     if t.kind is .Label(lnm) {
         let lname = lnm.clone()
-        let _ = p_expect(mut p, TokenKind.Colon, "':' after loop label")?
-        p_skip_nl(mut p)
-        let inner_e = parse_primary(mut p)?
-        let is_loop_e = inner_e < p.exprs.len() && (p.exprs[inner_e].kind is .Loop(_) || p.exprs[inner_e].kind is .While(_, _))
-        if !is_loop_e { fail err_at("label must be attached to a loop", t.span) }
-        return add_expr(mut p, ExprKind.Labeled(lname, inner_e), t.span)?
+        return parse_label_expr_after_name(mut p, lname, t)?
+    }
+    if t.kind is .Ident(lnm_e) {
+        let le = lnm_e.clone()
+        if p.pos < p.tokens.len() && p.tokens[p.pos].kind == TokenKind.Colon {
+            return parse_label_expr_after_name(mut p, le, t)?
+        }
     }
     fail err_at("expected expression", t.span)
 }
@@ -1024,12 +1071,13 @@ fn parse_stmt(mut p: Parser) -> u64 fails { ScriptError } {
 
     if t.kind is .Label(lname) {
         let lbl_text = lname.clone()
-        let _ = p_bump(mut p)
-        let _ = p_expect(mut p, TokenKind.Colon, "':' after loop label")?
-        p_skip_nl(mut p)
-        let inner = parse_stmt(mut p)?
-        if !stmt_is_loop(p, inner) { fail err_at("label must be attached to a loop", t.span) }
-        return add_stmt(mut p, StmtKind.Labeled(lbl_text, inner), t.span)?
+        return parse_labeled_stmt(mut p, lbl_text, t)?
+    }
+    if t.kind is .Ident(lnm_b) {
+        let cand_lbl = lnm_b.clone()
+        if p.pos + 1 < p.tokens.len() && p.tokens[p.pos + 1].kind == TokenKind.Colon {
+            return parse_labeled_stmt(mut p, cand_lbl, t)?
+        }
     }
     if t.kind == TokenKind.Break || t.kind == TokenKind.Continue || t.kind == TokenKind.Throw || t.kind == TokenKind.Return {
         let _ = p_bump(mut p)
