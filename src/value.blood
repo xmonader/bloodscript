@@ -116,7 +116,7 @@ fn push_quoted_str(mut out: str, s: str, max_len: u64, line: u64, col: u64) fail
     let chunk_from: u64 = 0
     while i < n {
         let b = s.byte(i)
-        let esc = if b == '"' { "\"" } else if b == '\\' { "\\" } else if b == '\n' { "\n" } else if b == '\r' { "\r" } else if b == '\t' { "\t" } else if b == 0 { "\0" } else { "" }
+        let esc = if b == '"' { r#"\""# } else if b == '\\' { r#"\\"# } else if b == '\n' { r#"\n"# } else if b == '\r' { r#"\r"# } else if b == '\t' { r#"\t"# } else if b == 0 { r#"\0"# } else { "" }
         if esc.len() > 0 {
             if i > chunk_from && i <= s.len() && s.is_char_boundary(chunk_from) && s.is_char_boundary(i) {
                 let part: view str = s[chunk_from..i]
