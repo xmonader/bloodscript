@@ -45,7 +45,11 @@ fn read_steps(v: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> Val fai
                 }
                 fail place_err("map index must be a string", sp)
             }
-            fail place_err("indexing requires an array or map", sp)
+            if v is .Text(ts) {
+                let sv = string_index_value(ts, idx_vals[dpos], sp)?
+                return read_steps(sv, steps, sidx + 1, idx_vals)?
+            }
+            fail place_err("indexing requires an array, map or string", sp)
         },
     }
 }
@@ -198,7 +202,87 @@ pub fn index_get_value(target: Val, index: Val, sp: Span) -> Val fails { ScriptE
         }
         fail place_err("map index must be a string", sp)
     }
-    fail place_err("indexing requires an array or map", sp)
+    if target is .Text(s) { return string_index_value(s, index, sp)? }
+    fail place_err("indexing requires an array, map or string", sp)
+}
+
+pub fn string_index_value(s: str, ix: Val, sp: Span) -> Val fails { ScriptError } {
+    if !(ix is .Int) { fail place_err("string index must be an integer", sp) }
+    let n: i64 = 0
+    if ix is .Int(nv) { n = nv }
+    if n < 0 { fail place_err("index out of range", sp) }
+    let want: u64 = n.to_u64()
+    let pos: u64 = 0
+    let ci: u64 = 0
+    while pos < s.len() {
+        if ci == want {
+            let wl = utf8_len(s.byte(pos))
+            let bb = pos + if wl >= 1 { wl } else { 1 }
+            if bb > s.len() || !s.is_char_boundary(bb) { bb = pos + 1 }
+            if bb > s.len() || bb <= pos { fail place_err("index out of range", sp) }
+            return Val.Text(s[pos..bb].clone())
+        }
+        let wl = utf8_len(s.byte(pos))
+        let step = if wl >= 1 && pos + wl <= s.len() && s.is_char_boundary(pos + wl) { wl } else { 1 }
+        pos += step
+        ci += 1
+    }
+    fail place_err("index out of range", sp)
+}
+
+fn char_byte_offset(s: str, want_char: u64) -> u64 {
+    let pos: u64 = 0
+    let ci: u64 = 0
+    while pos < s.len() && ci < want_char {
+        let wl = utf8_len(s.byte(pos))
+        let step = if wl >= 1 && pos + wl <= s.len() && s.is_char_boundary(pos + wl) { wl } else { 1 }
+        pos += step
+        ci += 1
+    }
+    pos
+}
+
+fn slice_value(target: Val, start_v: Val, end_v: Val, smask: u64, sp: Span) -> Val fails { ScriptError } {
+    let has_a = (smask & 1) == 1
+    let has_b = (smask & 2) == 2
+    let a: u64 = 0
+    let b: u64 = 0
+    if has_a {
+        if start_v is .Int(an) {
+            if an < 0 { fail place_err("slice bounds must be non-negative integers", sp) }
+            a = an.to_u64()
+        } else {
+            fail place_err("slice bounds must be integers", sp)
+        }
+    }
+    if has_b {
+        if end_v is .Int(bn) {
+            if bn < 0 { fail place_err("slice bounds must be non-negative integers", sp) }
+            b = bn.to_u64()
+        } else {
+            fail place_err("slice bounds must be integers", sp)
+        }
+    }
+    if target is .Arr(xs) {
+        let len = xs.len()
+        if !has_b { b = len }
+        if a > b || b > len { fail place_err("slice range out of bounds", sp) }
+        let out: Vec<Val> = Vec.with_capacity(b - a)
+        for i in a..b { out.push(xs[i].clone()) }
+        return Val.Arr(out)
+    }
+    if target is .Text(s) {
+        let clen = std.text.char_count(s)
+        if !has_b { b = clen }
+        if a > b || b > clen { fail place_err("slice range out of bounds", sp) }
+        let ba = char_byte_offset(s, a)
+        let bb = char_byte_offset(s, b)
+        if ba > bb || bb > s.len() || !s.is_char_boundary(ba) || !s.is_char_boundary(bb) {
+            fail place_err("slice range out of bounds", sp)
+        }
+        return Val.Text(s[ba..bb].clone())
+    }
+    fail place_err("slice requires a string or array", sp)
 }
 
 pub fn field_get_value(target: Val, key: str, sp: Span) -> Val fails { ScriptError } {
@@ -258,4 +342,41 @@ fn take_steps(mut root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> 
 
 pub fn place_take(mut root: Val, steps: [PlaceStep], idx_vals: [Val]) -> Val fails { ScriptError } {
     take_steps(mut root, steps, 0, idx_vals)?
+}
+
+fn place_text_steps(v: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> u64 {
+    if sidx >= steps.len() || sidx > 1024 { return 0 }
+    match steps[sidx] {
+        .Field(key, _) => {
+            if v is .Obj(fs) {
+                let (idx, found) = map_search(fs, key)
+                if found && idx < fs.len() { return place_text_steps(fs[idx].val, steps, sidx + 1, idx_vals) }
+            }
+            0
+        },
+        .At(dpos, _) => {
+            if dpos >= idx_vals.len() { return 0 }
+            if v is .Arr(xs) {
+                if idx_vals[dpos] is .Int(iv) && iv >= 0 {
+                    let u = iv.to_u64()
+                    if u < xs.len() { return place_text_steps(xs[u], steps, sidx + 1, idx_vals) }
+                }
+                return 0
+            }
+            if v is .Text(s) {
+                return s.len() / 8 + steps.len() * 4
+            }
+            if v is .Obj(fs) {
+                if idx_vals[dpos] is .Text(ik) {
+                    let (idx, found) = map_search(fs, ik)
+                    if found && idx < fs.len() { return place_text_steps(fs[idx].val, steps, sidx + 1, idx_vals) }
+                }
+            }
+            0
+        },
+    }
+}
+
+pub fn place_extra_text_steps(v: Val, steps: [PlaceStep], idx_vals: [Val]) -> u64 {
+    place_text_steps(v, steps, 0, idx_vals)
 }

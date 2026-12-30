@@ -1,0 +1,118 @@
+namespace bloodscript
+
+test "m6 hex binary underscore and raw multi-line literals and shebang" {
+    assert run_plain_int("0xff + 0b1010 + 1_000 + 1_024_000")? == 1025265
+    assert run_plain_int("0XFF * 0B10")? == 510
+    assert val_eq(run_plain("1_000.5")?, Val.Float(1000.5))
+    assert run_plain_int(r#"`a\n$b`.len()"#)? == 5
+    assert val_eq(run_plain(r#"`a\n$b`"#)?, .Text(r#"a\n$b"#))
+    assert val_eq(run_plain("`line1\nline2`")?, .Text("line1\nline2"))
+    assert run_plain_int("#!/usr/bin/env bloodscript\n40 + 2")? == 42
+    assert run_plain_int("0b1_010")? == 10
+
+    let e1 = run_plain_err("1__0")
+    assert e1.line == 1 && e1.col == 1
+    let e2 = run_plain_err("let a = 0x")
+    assert e2.line == 1 && e2.col > 0
+    let e3 = run_plain_err("0b2")
+    assert e3.msg.len() > 0
+    let e4 = run_plain_err("1\n#!/bin/sh")
+    assert e4.msg.len() > 0 && e4.line == 2
+}
+
+test "m6 string char length, comparisons and string indexing" {
+    assert run_plain_int(r#""é😀a".len()"#)? == 3
+    assert run_plain_int(r#""".len()"#)? == 0
+    assert run_plain_bool(r#""abc" < "abd""#)?
+    assert run_plain_bool(r#""apple" >= "apple""#)?
+    assert run_plain_bool(r#""Z" < "a""#)?
+    assert !run_plain_bool(r#""b" <= "a""#)?
+    assert val_eq(run_plain(r#""é😀a"[1]"#)?, .Text("😀"))
+    assert val_eq(run_plain(r#""é😀a"[0]"#)?, .Text("é"))
+    assert val_eq(run_plain(r#""é😀a"[2]"#)?, .Text("a"))
+    assert val_eq(run_plain("let s = \"é😀a\"\ns[1]")?, .Text("😀"))
+    let e1 = run_plain_err("let s = \"é😀a\"\ns[3]")
+    assert e1.msg == "index out of range" && e1.line == 2 && e1.col == 2
+    let e2 = run_plain_err(r#""abc"["x"]"#)
+    assert e2.msg == "string index must be an integer" && e2.line == 1 && e2.col == 6
+}
+
+test "m6 string and array slices with errors on bad ranges" {
+    assert val_eq(run_plain(r#""é😀ab"[1..3]"#)?, .Text("😀a"))
+    assert val_eq(run_plain(r#""abcdef"[..2]"#)?, .Text("ab"))
+    assert val_eq(run_plain(r#""abcdef"[4..]"#)?, .Text("ef"))
+    assert val_eq(run_plain(r#""abcdef"[2..2]"#)?, .Text(""))
+    let arr = run_plain("[1,2,3,4][1..3]")?
+    assert val_eq(arr, .Arr([Val.Int(2), Val.Int(3)]))
+    let all = run_plain("[1,2,3][..]")?
+    assert val_eq(all, .Arr([Val.Int(1), Val.Int(2), Val.Int(3)]))
+
+    let e1 = run_plain_err("let a = [1,2,3]\na[2..1]")
+    assert e1.msg == "slice range out of bounds" && e1.line == 2 && e1.col == 2
+    let e2 = run_plain_err("let a = [1,2,3]\na[0..9]")
+    assert e2.msg == "slice range out of bounds" && e2.line == 2 && e2.col == 2
+    let e3 = run_plain_err("let a = [1,2]\na[-1..1]")
+    assert e3.msg == "slice bounds must be non-negative integers" && e3.line == 2 && e3.col == 2
+    let e4 = run_plain_err(r#""abc"["a"..]"#)
+    assert e4.msg == "slice bounds must be integers" && e4.line == 1 && e4.col == 6
+}
+
+test "m6 in operator and leading dot method chains" {
+    assert run_plain_bool("2 in [1, 2, 3]")?
+    assert !run_plain_bool("5 in [1, 2, 3]")?
+    assert run_plain_bool(r#""k" in #{ k: 1 }"#)?
+    assert run_plain_bool(r#""b" in "abc""#)?
+    assert run_plain_bool("!(3 in [1, 2])")?
+    let chained = run_plain("[1, 2, 3]\n    .map({ x => x * 2 })\n    .filter({ x => x > 2 })")?
+    assert val_eq(chained, .Arr([Val.Int(4), Val.Int(6)]))
+}
+
+test "m6 map get with default and has" {
+    assert run_plain_int("let m = #{ a: 1 }\nm.get(\"a\", 9)")? == 1
+    assert run_plain_int("let m = #{ a: 1 }\nm.get(\"x\", 9)")? == 9
+    assert run_plain("let m = #{ a: 1 }\nm.get(\"x\")")? is .Unit
+    assert run_plain_bool("let m = #{ a: 1 }\nm.has(\"a\")")?
+    assert !run_plain_bool("let m = #{ a: 1 }\nm.has(\"z\")")?
+    let e1 = run_plain_err("let m = #{ a: 1 }\nm.get(1, 9)")
+    assert e1.msg == "map keys must be strings" && e1.line == 2 && e1.col == 3
+    let e2 = run_plain_err("let m = #{ a: 1 }\nm.get(\"a\", 1, 2)")
+    assert e2.msg == "wrong arity for 'get': expected 2 or 3, got 4" && e2.line == 2 && e2.col == 3
+}
+
+test "m6 bitwise operators and shift range errors" {
+    assert run_plain_int("6 & 3")? == 2
+    assert run_plain_int("6 | 1")? == 7
+    assert run_plain_int("6 ^ 3")? == 5
+    assert run_plain_int("~0")? == -1
+    assert run_plain_int("~5")? == -6
+    assert run_plain_int("1 << 4")? == 16
+    assert run_plain_int("-8 >> 2")? == -2
+    assert run_plain_int("-7 >> 1")? == -4
+    assert run_plain_int("1 << 63")? == std.i64.MIN
+    assert run_plain_int("(1 << 63) >> 63")? == -1
+    assert run_plain_int("1 | 2 << 2 & 12")? == 9
+    let e1 = run_plain_err("1 << 64")
+    assert e1.msg == "shift amount must be in 0..63" && e1.line == 1 && e1.col == 3
+    let e2 = run_plain_err("1 >> -1")
+    assert e2.msg == "shift amount must be in 0..63" && e2.line == 1 && e2.col == 3
+    let e3 = run_plain_err("~true")
+    assert e3.msg == "operator '~' requires an integer"
+    let e4 = run_plain_err("1.5 & 2")
+    assert e4.msg == "bitwise operators require integers"
+}
+
+test "m6 labelled break and continue with values" {
+    let v1 = run_plain_int("let r = 'outer: loop {\n    loop {\n        break 'outer 99\n    }\n}\nr")?
+    assert v1 == 99
+    let v2 = run_plain_int("let x = loop {\n    'inner: for i in 0..5 {\n        for j in 0..5 {\n            if j == 2 { break 'inner }\n        }\n    }\n    break 7\n}\nx")?
+    assert v2 == 7
+    let v3 = run_plain_int("let r = 'lbl: loop { break 'lbl 123 }\nr")?
+    assert v3 == 123
+    let v4 = run_plain_int("let c = 0\nlet out = 'w: while true {\n    c += 1\n    if c < 3 { continue 'w }\n    break c * 10\n}\nout")?
+    assert v4 == 30
+
+    let e1 = run_plain_err("loop { break 'nope }")
+    assert e1.msg == "unknown loop label 'nope'" && e1.line == 1 && e1.col == 8
+    let e2 = run_plain_err("'a: 1 + 1")
+    assert e2.msg == "label must be attached to a loop" && e2.line == 1 && e2.col == 1
+}

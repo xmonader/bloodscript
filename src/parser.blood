@@ -110,6 +110,12 @@ fn expr_kind_height(p: Parser, kind: ExprKind) -> u64 {
         .Loop(body) => stmts_height(p, body) + 1,
         .TryCatch(tb, _, cb) => max2(stmts_height(p, tb), stmts_height(p, cb)) + 1,
         .Block(b) => stmts_height(p, b) + 1,
+        .Labeled(_, inner) => expr_height_at(p, inner) + 1,
+        .Slice(t, a, b) => {
+            let ha = if a is .Some(av) { expr_height_at(p, av) } else { 0 }
+            let hb = if b is .Some(bv) { expr_height_at(p, bv) } else { 0 }
+            max2(expr_height_at(p, t), max2(ha, hb)) + 1
+        },
         _ => 1,
     }
 }
@@ -125,6 +131,11 @@ fn stmt_kind_height(p: Parser, kind: StmtKind) -> u64 {
         .Break(e) => expr_height_at(p, e) + 1,
         .Throw(e) => expr_height_at(p, e) + 1,
         .Continue => 1,
+        .Labeled(_, inner) => {
+            if inner < p.stmts.len() { p.stmts[inner].height + 1 } else { 1 }
+        },
+        .BreakLabel(_, e) => expr_height_at(p, e) + 1,
+        .ContinueLabel(_) => 1,
     }
 }
 
@@ -162,17 +173,22 @@ fn bin_info(kind: TokenKind) -> Option<(BinOp, u64)> {
     match kind {
         .OrOr => .Some((BinOp.Or, 1)),
         .AndAnd => .Some((BinOp.And, 2)),
-        .EqEq => .Some((BinOp.Eq, 3)),
-        .BangEq => .Some((BinOp.Ne, 3)),
-        .Lt => .Some((BinOp.Lt, 4)),
-        .Le => .Some((BinOp.Le, 4)),
-        .Gt => .Some((BinOp.Gt, 4)),
-        .Ge => .Some((BinOp.Ge, 4)),
-        .Plus => .Some((BinOp.Add, 5)),
-        .Minus => .Some((BinOp.Sub, 5)),
-        .Star => .Some((BinOp.Mul, 6)),
-        .Slash => .Some((BinOp.Div, 6)),
-        .Percent => .Some((BinOp.Rem, 6)),
+        .Pipe => .Some((BinOp.BOr, 3)),
+        .Caret => .Some((BinOp.BXor, 4)),
+        .Amp => .Some((BinOp.BAnd, 5)),
+        .EqEq => .Some((BinOp.Eq, 6)),
+        .BangEq => .Some((BinOp.Ne, 6)),
+        .Lt => .Some((BinOp.Lt, 7)),
+        .Le => .Some((BinOp.Le, 7)),
+        .Gt => .Some((BinOp.Gt, 7)),
+        .Ge => .Some((BinOp.Ge, 7)),
+        .Shl => .Some((BinOp.Shl, 8)),
+        .Shr => .Some((BinOp.Shr, 8)),
+        .Plus => .Some((BinOp.Add, 9)),
+        .Minus => .Some((BinOp.Sub, 9)),
+        .Star => .Some((BinOp.Mul, 10)),
+        .Slash => .Some((BinOp.Div, 10)),
+        .Percent => .Some((BinOp.Rem, 10)),
         _ => .None,
     }
 }
@@ -235,6 +251,17 @@ fn parse_bin(mut p: Parser, min_prec: u64) -> u64 fails { ScriptError } {
     let lhs = parse_unary(mut p)?
     loop {
         let t = p_peek(p)
+        if t.kind == TokenKind.In {
+            let prec: u64 = 6
+            if prec < min_prec { break }
+            let _ = p_bump(mut p)
+            p_skip_nl(mut p)
+            let rhs = parse_bin(mut p, prec + 1)?
+            let cargs: Vec<u64> = [rhs]
+            cargs.push(lhs)
+            lhs = add_expr(mut p, ExprKind.Call("contains", cargs), t.span)?
+            continue
+        }
         if bin_info(t.kind) is .Some((op, prec)) {
             if prec < min_prec { break }
             let _ = p_bump(mut p)
@@ -278,6 +305,12 @@ fn parse_unary_body(mut p: Parser) -> u64 fails { ScriptError } {
         p_skip_nl(mut p)
         let arg = parse_unary(mut p)?
         return add_expr(mut p, ExprKind.Unary(UnOp.Not, arg), t.span)?
+    }
+    if t.kind == TokenKind.Tilde {
+        let _ = p_bump(mut p)
+        p_skip_nl(mut p)
+        let arg = parse_unary(mut p)?
+        return add_expr(mut p, ExprKind.Unary(UnOp.BNot, arg), t.span)?
     }
     parse_postfix(mut p)?
 }
@@ -481,18 +514,53 @@ fn parse_if_inner(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
     add_expr(mut p, ExprKind.If(cond, then_b, else_b), sp)?
 }
 
+fn skip_nl_index(p: Parser, start_pos: u64) -> u64 {
+    let j = start_pos
+    while j < p.tokens.len() {
+        if p.tokens[j].kind != TokenKind.Newline { break }
+        j += 1
+    }
+    j
+}
+
 fn parse_postfix(mut p: Parser) -> u64 fails { ScriptError } {
     let base = parse_primary(mut p)?
     loop {
+        let cur0 = p_peek(p)
+        if cur0.kind == TokenKind.Newline {
+            let np = skip_nl_index(p, p.pos)
+            if np < p.tokens.len() && p.tokens[np].kind == TokenKind.Dot {
+                p.pos = np
+            }
+        }
         let t = p_peek(p)
         if t.kind == TokenKind.LBracket {
             let _ = p_bump(mut p)
             p_skip_nl(mut p)
+            if p_is(p, TokenKind.DotDot) {
+                let _ = p_bump(mut p)
+                p_skip_nl(mut p)
+                let end_opt: Option<u64> = if p_is(p, TokenKind.RBracket) { .None } else { .Some(parse_expr(mut p)?) }
+                let _ = p_expect(mut p, TokenKind.RBracket, "']' after slice")?
+                base = add_expr(mut p, ExprKind.Slice(base, .None, end_opt), t.span)?
+                continue
+            }
             let ix = parse_expr(mut p)?
+            p_skip_nl(mut p)
+            if p_is(p, TokenKind.DotDot) || p_is(p, TokenKind.DotDotEq) {
+                if p_is(p, TokenKind.DotDotEq) { fail err_at("slice ranges use '..' (end exclusive)", p_peek(p).span) }
+                let _ = p_bump(mut p)
+                p_skip_nl(mut p)
+                let end_opt2: Option<u64> = if p_is(p, TokenKind.RBracket) { .None } else { .Some(parse_expr(mut p)?) }
+                let _ = p_expect(mut p, TokenKind.RBracket, "']' after slice")?
+                base = add_expr(mut p, ExprKind.Slice(base, .Some(ix), end_opt2), t.span)?
+                continue
+            }
             let _ = p_expect(mut p, TokenKind.RBracket, "']' after index")?
             base = add_expr(mut p, ExprKind.Index(base, ix), t.span)?
         } else if t.kind == TokenKind.Dot {
             let _ = p_bump(mut p)
+            p_skip_nl(mut p)
             let (fname, fspan) = p_ident(mut p)?
             if p_is(p, TokenKind.LParen) {
                 let _ = p_bump(mut p)
@@ -749,6 +817,20 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
         let (body, _) = parse_block(mut p)?
         return add_expr(mut p, ExprKind.Loop(body), t.span)?
     }
+    if t.kind == TokenKind.While {
+        let cond = parse_expr(mut p)?
+        let (body, _) = parse_block(mut p)?
+        return add_expr(mut p, ExprKind.While(cond, body), t.span)?
+    }
+    if t.kind is .Label(lnm) {
+        let lname = lnm.clone()
+        let _ = p_expect(mut p, TokenKind.Colon, "':' after loop label")?
+        p_skip_nl(mut p)
+        let inner_e = parse_primary(mut p)?
+        let is_loop_e = inner_e < p.exprs.len() && (p.exprs[inner_e].kind is .Loop(_) || p.exprs[inner_e].kind is .While(_, _))
+        if !is_loop_e { fail err_at("label must be attached to a loop", t.span) }
+        return add_expr(mut p, ExprKind.Labeled(lname, inner_e), t.span)?
+    }
     fail err_at("expected expression", t.span)
 }
 
@@ -767,6 +849,21 @@ fn parse_for_stmt(mut p: Parser, t: Token) -> u64 fails { ScriptError } {
     }
     let (body, _) = parse_block(mut p)?
     add_stmt(mut p, StmtKind.ForArr(vname, e1, body), t.span)?
+}
+
+fn stmt_is_loop(p: Parser, sid: u64) -> bool {
+    if sid >= p.stmts.len() { return false }
+    match p.stmts[sid].kind {
+        .ForArr(_, _, _) | .ForRange(_, _, _, _, _) => true,
+        .Expr(e) => {
+            if e >= p.exprs.len() { return false }
+            match p.exprs[e].kind {
+                .While(_, _) | .Loop(_) => true,
+                _ => false,
+            }
+        },
+        _ => false,
+    }
 }
 
 fn parse_stmt(mut p: Parser) -> u64 fails { ScriptError } {
@@ -814,8 +911,28 @@ fn parse_stmt(mut p: Parser) -> u64 fails { ScriptError } {
         return parse_for_stmt(mut p, t)?
     }
 
+    if t.kind is .Label(lname) {
+        let lbl_text = lname.clone()
+        let _ = p_bump(mut p)
+        let _ = p_expect(mut p, TokenKind.Colon, "':' after loop label")?
+        p_skip_nl(mut p)
+        let inner = parse_stmt(mut p)?
+        if !stmt_is_loop(p, inner) { fail err_at("label must be attached to a loop", t.span) }
+        return add_stmt(mut p, StmtKind.Labeled(lbl_text, inner), t.span)?
+    }
     if t.kind == TokenKind.Break {
         let _ = p_bump(mut p)
+        if p_peek(p).kind is .Label(lbl_nm) {
+            let lbl_s = lbl_nm.clone()
+            let _ = p_bump(mut p)
+            let nt2 = p_peek(p)
+            if nt2.kind == TokenKind.Newline || nt2.kind == TokenKind.RBrace || nt2.kind == TokenKind.Eof || nt2.kind == TokenKind.Comma {
+                let u = add_expr(mut p, ExprKind.Unit, t.span)?
+                return add_stmt(mut p, StmtKind.BreakLabel(lbl_s, u), t.span)?
+            }
+            let bv2 = parse_expr(mut p)?
+            return add_stmt(mut p, StmtKind.BreakLabel(lbl_s, bv2), t.span)?
+        }
         let nt = p_peek(p)
         if nt.kind == TokenKind.Newline || nt.kind == TokenKind.RBrace || nt.kind == TokenKind.Eof {
             let u = add_expr(mut p, ExprKind.Unit, t.span)?
@@ -826,6 +943,11 @@ fn parse_stmt(mut p: Parser) -> u64 fails { ScriptError } {
     }
     if t.kind == TokenKind.Continue {
         let _ = p_bump(mut p)
+        if p_peek(p).kind is .Label(cl_nm) {
+            let cs = cl_nm.clone()
+            let _ = p_bump(mut p)
+            return add_stmt(mut p, StmtKind.ContinueLabel(cs), t.span)?
+        }
         return add_stmt(mut p, StmtKind.Continue, t.span)?
     }
     if t.kind == TokenKind.Throw {

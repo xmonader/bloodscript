@@ -296,9 +296,37 @@ fn place_indices_peek(vm: Vm, n: u64) -> Vec<Val> {
     out
 }
 
+fn bin_pop_arith(mut vm: Vm, bop: BinOp, sp: Span) fails { ScriptError } {
+    let b = pop_val(mut vm, sp)?
+    let a = pop_val(mut vm, sp)?
+    let r = bin_arith(bop, a, b, sp)?
+    push_val(mut vm, move r, sp)?
+}
+
 fn bin_arith(op: BinOp, a: Val, b: Val, sp: Span) -> Val fails { ScriptError } {
     if op == BinOp.Eq { return .Bool(val_eq(a, b)) }
     if op == BinOp.Ne { return .Bool(!val_eq(a, b)) }
+    if op == BinOp.BAnd || op == BinOp.BOr || op == BinOp.BXor || op == BinOp.Shl || op == BinOp.Shr {
+        if a is .Int(x) && b is .Int(y) {
+            if op == BinOp.BAnd { return .Int(i64_of_bits(bits_of_i64(x) & bits_of_i64(y))) }
+            if op == BinOp.BOr { return .Int(i64_of_bits(bits_of_i64(x) | bits_of_i64(y))) }
+            if op == BinOp.BXor { return .Int(i64_of_bits(bits_of_i64(x) ^ bits_of_i64(y))) }
+            if y < 0 || y >= 64 { fail vm_err("shift amount must be in 0..63", sp) }
+            let sh = y.to_u64()
+            if op == BinOp.Shl { return .Int(i64_of_bits(bits_of_i64(x) << sh)) }
+            return .Int(arith_shr_i64(x, sh))
+        }
+        fail vm_err("bitwise operators require integers", sp)
+    }
+    if a is .Text(sx) && b is .Text(sy) {
+        if op == BinOp.Lt || op == BinOp.Le || op == BinOp.Gt || op == BinOp.Ge {
+            let oc = std.text.cmp(sx, sy)
+            if op == BinOp.Lt { return .Bool(oc == Ordering.Less) }
+            if op == BinOp.Le { return .Bool(oc == Ordering.Less || oc == Ordering.Equal) }
+            if op == BinOp.Gt { return .Bool(oc == Ordering.Greater) }
+            return .Bool(oc == Ordering.Greater || oc == Ordering.Equal)
+        }
+    }
     if a is .Int(x) && b is .Int(y) {
         if op == BinOp.Add {
             return .Int(x.checked_add(y) catch { std.Overflow {} => fail vm_err("integer overflow", sp) })
@@ -357,7 +385,7 @@ fn bin_arith(op: BinOp, a: Val, b: Val, sp: Span) -> Val fails { ScriptError } {
         if op == BinOp.Ge { return .Bool(xf >= yf) }
     }
     if op == BinOp.Lt || op == BinOp.Le || op == BinOp.Gt || op == BinOp.Ge {
-        fail vm_err("comparison requires integers or floats", sp)
+        fail vm_err("comparison requires numbers or strings", sp)
     }
     fail vm_err("arithmetic requires integers or floats", sp)
 }
@@ -1068,7 +1096,8 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 let ix = pop_val(mut vm, sp)?
                 let target = pop_val(mut vm, sp)?
                 let kl = if ix is .Text(k) { k.len() } else { 0 }
-                charge_steps(mut vm, 2 + kl / 16, sp)?
+                let ttext_extra: u64 = if target is .Text(ts) { ts.len() / 8 } else { 0 }
+                charge_steps(mut vm, 2 + kl / 16 + ttext_extra, sp)?
                 let out_ix = index_get_value(target, ix, sp)?
                 push_val(mut vm, move out_ix, sp)?
             },
@@ -1086,7 +1115,7 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 if root_slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
                 if vm.frames[ti].stack.len() < nix { fail vm_err("index stack underflow", sp) }
                 let idx_vals = place_indices_pop(mut vm, nix, sp)?
-                charge_steps(mut vm, place_work_cost(script.places[pid].steps, idx_vals), sp)?
+                charge_steps(mut vm, place_work_cost(script.places[pid].steps, idx_vals) + place_extra_text_steps(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_vals), sp)?
                 let out_v = place_read(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_vals)?
                 push_val(mut vm, move out_v, sp)?
             },
@@ -1097,7 +1126,7 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 if root_slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
                 if vm.frames[ti].stack.len() < nix { fail vm_err("index stack underflow", sp) }
                 let idx_vals = place_indices_peek(vm, nix)
-                charge_steps(mut vm, place_work_cost(script.places[pid].steps, idx_vals), sp)?
+                charge_steps(mut vm, place_work_cost(script.places[pid].steps, idx_vals) + place_extra_text_steps(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_vals), sp)?
                 let out_v = place_read(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_vals)?
                 push_val(mut vm, move out_v, sp)?
             },
@@ -1127,6 +1156,30 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 let arr = pop_val(mut vm, sp)?
                 let out_ig = index_get_value(arr, ix, sp)?
                 push_val(mut vm, move out_ig, sp)?
+            },
+            .BitNot => {
+                let v = pop_val(mut vm, sp)?
+                if v is .Int(n) {
+                    push_val(mut vm, Val.Int(i64_of_bits(bits_of_i64(n) ^ 18_446_744_073_709_551_615)), sp)?
+                } else {
+                    fail vm_err("operator '~' requires an integer", sp)
+                }
+            },
+            .BitAnd => { bin_pop_arith(mut vm, BinOp.BAnd, sp)? },
+            .BitOr => { bin_pop_arith(mut vm, BinOp.BOr, sp)? },
+            .BitXor => { bin_pop_arith(mut vm, BinOp.BXor, sp)? },
+            .Shl => { bin_pop_arith(mut vm, BinOp.Shl, sp)? },
+            .Shr => { bin_pop_arith(mut vm, BinOp.Shr, sp)? },
+            .Slice(ha, hb) => {
+                let ev = pop_val(mut vm, sp)?
+                let sv = pop_val(mut vm, sp)?
+                let tv = pop_val(mut vm, sp)?
+                let tm = val_mem(tv)
+                check_mem_fits(vm, tm, sp)?
+                charge_steps(mut vm, 4 + tm / 16, sp)?
+                let abit: u64 = if ha { 1 } else { 0 }
+                let bbit: u64 = if hb { 2 } else { 0 }
+                push_val(mut vm, slice_value(tv, sv, ev, abit + bbit, sp)?, sp)?
             },
             .LocalBinInt(slot, bop, n) => {
                 if slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }

@@ -50,7 +50,9 @@ test "lexer rejects malformed input without trapping" {
     let e2 = lex_err("let x = \"a\\q\"")
     assert e2.line == 1 && e2.col == 11
     assert e2.msg == "unknown escape sequence in string"
-    let e3 = lex_err("a & b")
+    let amp = lex("a & b")?
+    assert amp[1].kind == TokenKind.Amp
+    let e3 = lex_err("a \\ b")
     assert e3.line == 1 && e3.col == 3
     let e4 = lex_err("99999999999999999999999999")
     assert e4.line == 1 && e4.col == 1

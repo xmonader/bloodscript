@@ -15,12 +15,18 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    BAnd,
+    BOr,
+    BXor,
+    Shl,
+    Shr,
 }
 
 @derive(Copy, Eq)
 pub enum UnOp {
     Neg,
     Not,
+    BNot,
 }
 
 pub struct Param {
@@ -77,6 +83,8 @@ pub enum ExprKind {
     Match(u64, Vec<MatchArmAst>),
     TryCatch(Vec<u64>, str, Vec<u64>),
     Block(Vec<u64>),
+    Slice(u64, Option<u64>, Option<u64>),
+    Labeled(str, u64),
 }
 
 pub struct Expr {
@@ -95,6 +103,9 @@ pub enum StmtKind {
     Break(u64),
     Continue,
     Throw(u64),
+    Labeled(str, u64),
+    BreakLabel(str, u64),
+    ContinueLabel(str),
 }
 
 pub struct Stmt {

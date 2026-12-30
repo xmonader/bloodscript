@@ -6,6 +6,7 @@ struct Local {
 }
 
 struct LoopCtx {
+    label: str,
     base_stack: u64,
     breaks: Vec<u64>,
     continues: Vec<u64>,
@@ -72,6 +73,7 @@ struct CState {
     try_open: u64,
     is_scope_main: bool,
     scope_global_count: u64,
+    pending_label: str,
 }
 
 struct LookupTables {
@@ -168,8 +170,10 @@ fn free_in_stmts(stmts: [u64], ast: Ast, ns: NameSets, mut bound: std.SecureMap<
             .Expr(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
             .Return(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
             .Break(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
+            .BreakLabel(_, e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
             .Throw(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
-            .Continue => (),
+            .Labeled(_, inner) => free_in_stmts([inner], ast, ns, mut bound, mut seen, mut order),
+            .Continue | .ContinueLabel(_) => (),
             .ForArr(vn, it, body) => {
                 free_in_expr(it, ast, ns, mut bound, mut seen, mut order)
                 b_add(mut bound, vn)
@@ -241,6 +245,12 @@ fn free_in_expr(eid: u64, ast: Ast, ns: NameSets, mut bound: std.SecureMap<str, 
             free_in_expr(ix, ast, ns, mut bound, mut seen, mut order)
         },
         .Field(t, _) => free_in_expr(t, ast, ns, mut bound, mut seen, mut order),
+        .Labeled(_, inner) => free_in_expr(inner, ast, ns, mut bound, mut seen, mut order),
+        .Slice(t, a, b) => {
+            free_in_expr(t, ast, ns, mut bound, mut seen, mut order)
+            if a is .Some(av) { free_in_expr(av, ast, ns, mut bound, mut seen, mut order) }
+            if b is .Some(bv) { free_in_expr(bv, ast, ns, mut bound, mut seen, mut order) }
+        },
         .Method(r, _, args) => {
             free_in_expr(r, ast, ns, mut bound, mut seen, mut order)
             free_id_list(args, ast, ns, mut bound, mut seen, mut order)
@@ -291,7 +301,9 @@ fn walk_units_in_stmts(stmts: [u64], ast: Ast, parent_u: u64, mut units: Vec<FnU
             .Return(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
             .Break(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
             .Throw(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
-            .Continue => (),
+            .Labeled(_, inner) => walk_units_in_stmts([inner], ast, parent_u, mut units, mut stmt_units, mut expr_units),
+            .BreakLabel(_, e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+            .Continue | .ContinueLabel(_) => (),
             .ForArr(_, it, body) => {
                 walk_units_in_expr(it, ast, parent_u, mut units, mut stmt_units, mut expr_units)
                 walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units)
@@ -344,6 +356,12 @@ fn walk_units_in_expr(eid: u64, ast: Ast, parent_u: u64, mut units: Vec<FnUnit>,
             walk_units_in_expr(ix, ast, parent_u, mut units, mut stmt_units, mut expr_units)
         },
         .Field(t, _) => walk_units_in_expr(t, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+        .Labeled(_, inner) => walk_units_in_expr(inner, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+        .Slice(t, a, b) => {
+            walk_units_in_expr(t, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+            if a is .Some(av) { walk_units_in_expr(av, ast, parent_u, mut units, mut stmt_units, mut expr_units) }
+            if b is .Some(bv) { walk_units_in_expr(bv, ast, parent_u, mut units, mut stmt_units, mut expr_units) }
+        },
         .Method(r, _, args) => {
             walk_units_in_expr(r, ast, parent_u, mut units, mut stmt_units, mut expr_units)
             walk_units_id_list(args, ast, parent_u, mut units, mut stmt_units, mut expr_units)
@@ -420,6 +438,9 @@ fn op_stack_delta(op: Op, tables: LookupTables, places: [PlaceSpec]) -> i64 {
         .Ge => -1,
         .Neg => 0,
         .Not => 0,
+        .BitNot => 0,
+        .BitAnd | .BitOr | .BitXor | .Shl | .Shr => -1,
+        .Slice(_, _) => -2,
         .EnsureBool => 0,
         .Jump(_) => 0,
         .DropTo(_) => 0,
@@ -574,6 +595,11 @@ fn arity_msg(name: str, want: u64, got: u64) -> str {
 }
 
 fn bin_op_instr(op: BinOp) -> Op {
+    if op == BinOp.BAnd { return Op.BitAnd }
+    if op == BinOp.BOr { return Op.BitOr }
+    if op == BinOp.BXor { return Op.BitXor }
+    if op == BinOp.Shl { return Op.Shl }
+    if op == BinOp.Shr { return Op.Shr }
     if op == BinOp.Add { return Op.Add }
     if op == BinOp.Sub { return Op.Sub }
     if op == BinOp.Mul { return Op.Mul }
@@ -658,7 +684,8 @@ fn compile_while(cond: u64, body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr
         emit_c(mut code, Op.JumpIfFalse(0), cond_sp, mut c, tables, places)
         jf = jpos
     }
-    c.loops.push(LoopCtx { base_stack: loop_base, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
+    c.loops.push(LoopCtx { label: c.pending_label.clone(), base_stack: loop_base, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
+    c.pending_label = ""
     compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     c.stack_depth = loop_base
     emit_c(mut code, Op.Jump(start), sp, mut c, tables, places)
@@ -673,7 +700,8 @@ fn compile_loop_expr(body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut 
     let loop_base = c.stack_depth
     let loop_start = code.len()
     let res_slot = alloc_slot(mut c, tables.limits, sp)?
-    c.loops.push(LoopCtx { base_stack: loop_base, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
+    c.loops.push(LoopCtx { label: c.pending_label.clone(), base_stack: loop_base, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
+    c.pending_label = ""
     compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     c.stack_depth = loop_base
     emit_c(mut code, Op.Jump(loop_start), sp, mut c, tables, places)
@@ -696,7 +724,8 @@ fn compile_for_range(vname: str, start_e: u64, end_e: u64, inclusive: bool, body
     let res_slot = alloc_slot(mut c, tables.limits, sp)?
     let guard_idx = code.len()
     emit_c(mut code, Op.ForRangeGuard(var_slot, end_slot, 0, inclusive), sp, mut c, tables, places)
-    c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
+    c.loops.push(LoopCtx { label: c.pending_label.clone(), base_stack: base_stack, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
+    c.pending_label = ""
     declare_local(mut c, vname, var_slot, tables.limits, sp)?
     compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     leave_scope(mut c, saved_outer, saved_fn_outer)
@@ -728,7 +757,8 @@ fn compile_for_arr(vname: str, arr_e: u64, body: [u64], sp: Span, ast: Ast, mut 
     emit_c(mut code, Op.Lt, sp, mut c, tables, places)
     let jf = code.len()
     emit_c(mut code, Op.JumpIfFalse(0), sp, mut c, tables, places)
-    c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
+    c.loops.push(LoopCtx { label: c.pending_label.clone(), base_stack: base_stack, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
+    c.pending_label = ""
     declare_local(mut c, vname, var_slot, tables.limits, sp)?
     emit_c(mut code, Op.SlotIndexGet(arr_slot, idx_slot), sp, mut c, tables, places)
     emit_c(mut code, Op.StoreLocal(var_slot), sp, mut c, tables, places)
@@ -749,10 +779,22 @@ fn compile_for_arr(vname: str, arr_e: u64, body: [u64], sp: Span, ast: Ast, mut 
 }
 
 fn compile_jump_stmt(is_break: bool, val_eid: u64, sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
-    if c.loops.len() == 0 {
+    compile_jump_stmt_l(is_break, val_eid, "", sp, ast, mut code, mut c, tables, mut places)?
+}
+
+fn compile_jump_stmt_l(is_break: bool, val_eid: u64, label: str, sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    let target_opt: Option<u64> = .None
+    if label.len() == 0 {
+        if c.loops.len() > 0 { target_opt = .Some(c.loops.len() - 1) }
+    } else {
+        for i in 0..c.loops.len() {
+            if c.loops[i].label == label { target_opt = .Some(i) }
+        }
+    }
+    let .Some(li) = target_opt else {
+        if label.len() > 0 { fail cerr("unknown loop label '${label}'", sp) }
         if is_break { fail cerr("break outside loop", sp) } else { fail cerr("continue outside loop", sp) }
     }
-    let li = c.loops.len() - 1
     let base = c.loops[li].base_stack
     let saved_sd = c.stack_depth
     if is_break {
@@ -885,7 +927,7 @@ fn compile_free_call(name: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<I
     }
     if builtin_by_name(name) is .Some(bid) {
         if !builtin_args_ok(bid, args.len()) {
-            fail cerr(arity_msg(name, builtin_want_total(bid), args.len()), sp)
+            fail cerr(builtin_bad_arity_msg(bid, name, args.len()), sp)
         }
         if args.len() > 0 {
             if build_place(args[0], ast, c) is .Some(pb) {
@@ -944,7 +986,7 @@ fn compile_method_call(target: u64, mname: str, args: [u64], sp: Span, ast: Ast,
     }
     if builtin_by_name(mname) is .Some(bid) {
         if !builtin_args_ok(bid, args.len() + 1) {
-            fail cerr(arity_msg(mname, builtin_want_total(bid), args.len() + 1), sp)
+            fail cerr(builtin_bad_arity_msg(bid, mname, args.len() + 1), sp)
         }
         if build_place(target, ast, c) is .Some(pb) {
             compile_dyn_indices(pb, ast, mut code, mut c, tables, mut places)?
@@ -1024,7 +1066,9 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         },
         .Unary(op, a) => {
             compile_expr(a, ast, mut code, mut c, tables, mut places)?
-            if op == UnOp.Neg { emit_c(mut code, Op.Neg, sp, mut c, tables, places) } else { emit_c(mut code, Op.Not, sp, mut c, tables, places) }
+            if op == UnOp.Neg { emit_c(mut code, Op.Neg, sp, mut c, tables, places) }
+            else if op == UnOp.BNot { emit_c(mut code, Op.BitNot, sp, mut c, tables, places) }
+            else { emit_c(mut code, Op.Not, sp, mut c, tables, places) }
         },
         .Binary(op, l, r) => {
             if op != BinOp.And && op != BinOp.Or && l < ast.exprs.len() && r < ast.exprs.len() {
@@ -1096,6 +1140,18 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
                 compile_expr(entries[i].val, ast, mut code, mut c, tables, mut places)?
             }
             emit_c(mut code, Op.MakeMap(keys), sp, mut c, tables, places)
+        },
+        .Labeled(lbl, inner) => {
+            let prev_lbl = c.pending_label.clone()
+            c.pending_label = lbl.clone()
+            compile_expr(inner, ast, mut code, mut c, tables, mut places)?
+            c.pending_label = prev_lbl
+        },
+        .Slice(t, a, b) => {
+            compile_expr(t, ast, mut code, mut c, tables, mut places)?
+            if a is .Some(av) { compile_expr(av, ast, mut code, mut c, tables, mut places)? } else { emit_c(mut code, Op.ConstInt(0), sp, mut c, tables, places) }
+            if b is .Some(bv) { compile_expr(bv, ast, mut code, mut c, tables, mut places)? } else { emit_c(mut code, Op.ConstInt(0), sp, mut c, tables, places) }
+            emit_c(mut code, Op.Slice(a.is_some(), b.is_some()), sp, mut c, tables, places)
         },
         .Index(t, ix) => {
             if build_place(eid, ast, c) is .Some(pb) {
@@ -1372,6 +1428,14 @@ fn compile_stmt(sid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
             c.stack_depth = bsd
         },
         .Break(bv) => compile_jump_stmt(true, bv, sp, ast, mut code, mut c, tables, mut places)?,
+        .BreakLabel(lbl, bv) => compile_jump_stmt_l(true, bv, lbl, sp, ast, mut code, mut c, tables, mut places)?,
+        .ContinueLabel(lbl) => compile_jump_stmt_l(false, 0, lbl, sp, ast, mut code, mut c, tables, mut places)?,
+        .Labeled(lbl, inner) => {
+            let prev_lbl = c.pending_label.clone()
+            c.pending_label = lbl.clone()
+            compile_stmt(inner, ast, mut code, mut c, tables, mut places)?
+            c.pending_label = prev_lbl
+        },
         .Throw(e) => {
             compile_expr(e, ast, mut code, mut c, tables, mut places)?
             emit_c(mut code, Op.Throw, sp, mut c, tables, places)
@@ -1418,6 +1482,12 @@ fn count_var_names_expr(eid: u64, ast: Ast, mut map: std.SecureMap<str, u64>, ad
             count_var_names_expr(ix, ast, mut map, add)
         },
         .Field(t, _) => count_var_names_expr(t, ast, mut map, add),
+        .Labeled(_, inner) => count_var_names_expr(inner, ast, mut map, add),
+        .Slice(t, a, b) => {
+            count_var_names_expr(t, ast, mut map, add)
+            if a is .Some(av) { count_var_names_expr(av, ast, mut map, add) }
+            if b is .Some(bv) { count_var_names_expr(bv, ast, mut map, add) }
+        },
         .Method(r, _, args) => {
             count_var_names_expr(r, ast, mut map, add)
             for i in 0..args.len() { count_var_names_expr(args[i], ast, mut map, add) }
@@ -1468,8 +1538,10 @@ fn count_var_names_in_stmts(stmts: [u64], ast: Ast, mut map: std.SecureMap<str, 
                 count_var_names_in_stmts(body, ast, mut map, add)
             },
             .Break(bv) => count_var_names_expr(bv, ast, mut map, add),
+            .BreakLabel(_, bv) => count_var_names_expr(bv, ast, mut map, add),
             .Throw(e) => count_var_names_expr(e, ast, mut map, add),
-            .Continue => (),
+            .Labeled(_, inner) => count_var_names_in_stmts([inner], ast, mut map, add),
+            .Continue | .ContinueLabel(_) => (),
         }
     }
 }
@@ -1503,6 +1575,8 @@ fn expr_has_loop(eid: u64, ast: Ast) -> bool {
             false
         },
         .Index(t, ix) => expr_has_loop(t, ast) || expr_has_loop(ix, ast),
+        .Labeled(_, inner) => expr_has_loop(inner, ast),
+        .Slice(t, a, b) => expr_has_loop(t, ast) || (a is .Some(av) && expr_has_loop(av, ast)) || (b is .Some(bv) && expr_has_loop(bv, ast)),
         .Field(t, _) => expr_has_loop(t, ast),
         .Method(r, _, args) => expr_has_loop(r, ast) || exprs_have_loop(args, ast),
         .If(cond, tb, eb) => expr_has_loop(cond, ast) || stmts_have_loop(tb, ast) || stmts_have_loop(eb, ast),
@@ -1530,8 +1604,10 @@ fn stmt_has_loop(sid: u64, ast: Ast) -> bool {
         .Return(e) => expr_has_loop(e, ast),
         .Fn(_, _, _, _) => false,
         .Break(bv) => expr_has_loop(bv, ast),
+        .BreakLabel(_, bv) => expr_has_loop(bv, ast),
         .Throw(e) => expr_has_loop(e, ast),
-        .Continue => false,
+        .Labeled(_, inner) => stmt_has_loop(inner, ast),
+        .Continue | .ContinueLabel(_) => false,
     }
 }
 
@@ -1574,7 +1650,7 @@ fn predeclare_block_fns(stmts: [u64], saved_locals: u64, ast: Ast, mut c: CState
 
 fn compile_unit_into(u_idx: u64, ast: Ast, mut code: Vec<Instr>, mut places: Vec<PlaceSpec>, tables: LookupTables) -> FnInfo fails { ScriptError } {
     let start_pc = code.len()
-    let c = CState { locals: [], by_name: new_str_u64_map(), next_slot: 0, stack_depth: 0, loops: [], var_remaining: new_str_u64_map(), move_stmt_ok: false, fn_locals: [], fn_by_name: new_str_u64_map(), try_open: 0, is_scope_main: false, scope_global_count: 0 }
+    let c = CState { locals: [], by_name: new_str_u64_map(), next_slot: 0, stack_depth: 0, loops: [], var_remaining: new_str_u64_map(), move_stmt_ok: false, fn_locals: [], fn_by_name: new_str_u64_map(), try_open: 0, is_scope_main: false, scope_global_count: 0, pending_label: "" }
     if tables.units[u_idx].is_main && tables.is_scope_main {
         for gi in 0..tables.init_names.len() {
             if gi < tables.init_slots.len() {
@@ -1677,6 +1753,8 @@ fn direct_calls_stmts(stmts: [u64], ast: Ast, mut m: std.SecureMap<str, u64>) {
             .Expr(e) => direct_calls_expr(e, ast, mut m),
             .Return(e) => direct_calls_expr(e, ast, mut m),
             .Break(e) => direct_calls_expr(e, ast, mut m),
+            .BreakLabel(_, e) => direct_calls_expr(e, ast, mut m),
+            .Labeled(_, inner) => direct_calls_stmts([inner], ast, mut m),
             .Throw(e) => direct_calls_expr(e, ast, mut m),
             .ForArr(_, it, body) => { direct_calls_expr(it, ast, mut m); direct_calls_stmts(body, ast, mut m) },
             .ForRange(_, s, e, _, body) => { direct_calls_expr(s, ast, mut m); direct_calls_expr(e, ast, mut m); direct_calls_stmts(body, ast, mut m) },
@@ -1700,6 +1778,12 @@ fn direct_calls_expr(eid: u64, ast: Ast, mut m: std.SecureMap<str, u64>) {
         .MapLit(es) => { for i in 0..es.len() { direct_calls_expr(es[i].val, ast, mut m) } },
         .Index(t, ix) => { direct_calls_expr(t, ast, mut m); direct_calls_expr(ix, ast, mut m) },
         .Field(t, _) => direct_calls_expr(t, ast, mut m),
+        .Labeled(_, inner) => direct_calls_expr(inner, ast, mut m),
+        .Slice(t, a, b) => {
+            direct_calls_expr(t, ast, mut m)
+            if a is .Some(av) { direct_calls_expr(av, ast, mut m) }
+            if b is .Some(bv) { direct_calls_expr(bv, ast, mut m) }
+        },
         .Method(r, _, args) => { direct_calls_expr(r, ast, mut m); direct_calls_id_list(args, ast, mut m) },
         .If(cond, tb, eb) => { direct_calls_expr(cond, ast, mut m); direct_calls_stmts(tb, ast, mut m); direct_calls_stmts(eb, ast, mut m) },
         .While(cond, body) => { direct_calls_expr(cond, ast, mut m); direct_calls_stmts(body, ast, mut m) },
@@ -1768,6 +1852,7 @@ fn binop_h(op: BinOp) -> u64 {
     match op {
         .Add => 1, .Sub => 2, .Mul => 3, .Div => 4, .Rem => 5, .Eq => 6, .Ne => 7,
         .Lt => 8, .Le => 9, .Gt => 10, .Ge => 11, .And => 12, .Or => 13,
+        .BAnd => 14, .BOr => 15, .BXor => 16, .Shl => 17, .Shr => 18,
     }
 }
 
@@ -1811,6 +1896,9 @@ fn op_h(h: u64, op: Op) -> u64 {
         .ArrLenSlot(a) => mix_h(mix_h(h, 10), a),
         .SlotIndexGet(a, b) => mix_h(mix_h(mix_h(h, 11), a), b),
         .StoreLocal(a) => mix_h(mix_h(h, 12), a),
+        .BitNot => mix_h(h, 68),
+        .BitAnd => mix_h(h, 70), .BitOr => mix_h(h, 71), .BitXor => mix_h(h, 72), .Shl => mix_h(h, 73), .Shr => mix_h(h, 74),
+        .Slice(a, b) => mix_h(mix_h(mix_h(h, 69), if a { 1 } else { 0 }), if b { 1 } else { 0 }),
         .Add => mix_h(h, 13), .Sub => mix_h(h, 14), .Mul => mix_h(h, 15), .Div => mix_h(h, 16),
         .Rem => mix_h(h, 17), .Neg => mix_h(h, 18), .Not => mix_h(h, 19), .Eq => mix_h(h, 20),
         .Ne => mix_h(h, 21), .Lt => mix_h(h, 22), .Le => mix_h(h, 23), .Gt => mix_h(h, 24),

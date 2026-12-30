@@ -299,6 +299,30 @@ fn val_depth_bounded(v: Val, cap: u64, depth: u64) -> u64 {
     }
 }
 
+fn bits_of_i64(n: i64) -> u64 {
+    if n >= 0 { return n.to_u64() }
+    let m: u64 = (0 - (n + 1)).to_u64() + 1
+    (0u64).wrapping_sub(m)
+}
+
+fn i64_of_bits(u: u64) -> i64 {
+    if u <= 9_223_372_036_854_775_807 { return u.to_i64() }
+    let mag: u64 = (18_446_744_073_709_551_615 - u) + 1
+    if mag == 9_223_372_036_854_775_808 { return std.i64.MIN }
+    0 - mag.to_i64()
+}
+
+fn arith_shr_i64(x: i64, sh: u64) -> i64 {
+    if sh == 0 { return x }
+    if sh >= 64 { return if x < 0 { -1 } else { 0 } }
+    if sh == 63 { return if x < 0 { -1 } else { 0 } }
+    if x >= 0 { return x >> sh.to_i64() }
+    let d: i64 = 1 << sh.to_i64()
+    let q = x / d
+    let r = x % d
+    if r != 0 { q - 1 } else { q }
+}
+
 pub fn val_within_limits(v: Val, max_string_len: u64, max_value_depth: u64) -> bool {
     let cap = if max_value_depth < 512 { max_value_depth } else { 512 }
     val_depth_of(v, cap + 1) <= cap && val_within_depth(v, max_string_len, cap, 1)
