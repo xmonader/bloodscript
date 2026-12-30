@@ -1,1 +1,1 @@
-Package { name: "playground", src: "src", entry: "playground.main", deps: [Dep { name: "bloodscript", source: .Git { url: "https://github.com/xmonader/bloodscript.git", rev: "c9f98d2a13bdba570032c8eb4fcd68ea2f93a624" } }] }
+Package { name: "playground", src: "src", entry: "playground.main", deps: [Dep { name: "bloodscript", source: .Git { url: "https://github.com/xmonader/bloodscript.git", rev: "7fec0318d655b3ed2089ce6d4722c46be6b0efaa" } }] }
