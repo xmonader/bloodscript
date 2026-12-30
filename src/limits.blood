@@ -5,6 +5,12 @@ pub struct Limits {
     pub max_steps: u64 = 1_000_000,
     pub max_call_depth: u64 = 128,
     pub max_parse_depth: u64 = 256,
+    pub max_string_len: u64 = 1_048_576,
+    pub max_memory: u64 = 67_108_864,
+    pub max_value_depth: u64 = 64,
+    pub max_params: u64 = 255,
+    pub max_args: u64 = 255,
+    pub max_slots: u64 = 65_535,
 }
 
 pub fn Limits.default() -> Limits {

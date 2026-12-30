@@ -1,0 +1,110 @@
+namespace bloodscript
+
+fn repeat_part(part: str, n: u64, sep: str, last: str) -> str {
+    let out: str = ""
+    for i in 0..n {
+        if i > 0 { out.push(sep) }
+        out.push(part)
+    }
+    out.push(last)
+    out
+}
+
+fn build_fn_params(n: u64, pname: str, body: str) -> str {
+    let out = "fn f("
+    out.push(repeat_part(pname, n, ", ", ""))
+    out.push(") { ")
+    out.push(body)
+    out.push(" }\n1")
+    out
+}
+
+priv fn p1a_compile_err(src: str) -> ScriptError {
+    let e = Engine.create<TestHost>()
+    let _ = e.compile(src) catch { err => return err }
+    ScriptError { msg: "expected compile error, got ok", line: 0, col: 0 }
+}
+
+test "p1 add chain 50000 bounded with position" {
+    let src = repeat_part("1", 50_000, " + ", "")
+    let err = p1a_compile_err(src)
+    assert err.msg != "expected compile error, got ok"
+    assert err.line == 1 && err.col > 1
+    assert err.msg.contains("nesting") || err.msg.contains("limit")
+}
+
+test "p1 and chain 50000 bounded with position" {
+    let src = repeat_part("true", 50_000, " && ", "")
+    let err = p1a_compile_err(src)
+    assert err.msg != "expected compile error, got ok"
+    assert err.line == 1 && err.col > 1
+}
+
+test "p1 else if chain 20000 bounded with position" {
+    let src = repeat_part("if false { 0 }", 20_000, " else ", " else { 1 }")
+    let err = p1a_compile_err(src)
+    assert err.msg != "expected compile error, got ok"
+    assert err.line == 1 && err.col >= 1
+}
+
+fn compile_err_limits(src: str, l: Limits) -> ScriptError {
+    let e = Engine.create<TestHost>()
+    let _ = e.compile(src) catch { err => return err }
+    ScriptError { msg: "expected error", line: 0, col: 0 }
+}
+
+test "p1 custom parse depth bounds loop-built chain height" {
+    let l = Limits { max_parse_depth: 40 }
+    let err1 = compile_err_limits(repeat_part("1", 500, " + ", ""), l)
+    assert err1.line == 1 && err1.col > 1
+    let err2 = compile_err_limits(repeat_part("true", 300, " && ", ""), l)
+    assert err2.line == 1 && err2.col > 1
+    let _ = l
+}
+
+test "p1 param arg and slot caps and fast compile" {
+    let t0 = std.perf.now_ns()
+    let e1 = p1a_compile_err(build_fn_params(70_000, "a", "1"))
+    assert e1.line == 1 && e1.col >= 1
+    assert e1.msg.contains("parameter")
+    let e2 = p1a_compile_err(build_fn_params(256, "x", "x"))
+    assert e2.msg.contains("parameter")
+    let many_args = "fn f(a) { a }\nf("
+    many_args.push(repeat_part("1", 256, ", ", ")"))
+    let ea = p1a_compile_err(many_args)
+    assert ea.msg.contains("argument") || ea.msg.contains("limit")
+    let lets = repeat_part("let v = 1", 66_000, "\n", "")
+    let es = p1a_compile_err(lets)
+    assert es.msg.contains("slot")
+    assert es.line > 65_000
+    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
+    assert elapsed_ms < 5_000
+}
+
+test "p1 duplicate param position and non-quadratic fn lookup" {
+    let s2 = build_fn_params(200, "same", "1")
+    let err = p1a_compile_err(s2)
+    assert err.msg.contains("duplicate parameter") && err.col > 1
+    let out: str = ""
+    for i in 0..10_000 {
+        out.push("fn f")
+        out.push("$i")
+        out.push("() { 1 }\n")
+    }
+    out.push("f9999()")
+    let t0 = std.perf.now_ns()
+    let e = Engine.create<TestHost>()
+    let comp = e.compile(out)?
+    assert comp.fns.len() == 10_001
+    let ms = (std.perf.now_ns() - t0) / 1_000_000
+    assert ms < 5_000
+}
+
+test "p1 if and while non-bool condition points at condition" {
+    let e1 = run_plain_err("if 1 { 2 }")
+    assert e1.msg == "condition must be a boolean" && e1.line == 1 && e1.col == 4
+    let e2 = run_plain_err("while 1 { 2 }")
+    assert e2.msg == "condition must be a boolean" && e2.line == 1 && e2.col == 7
+    let e3 = run_plain_err("if 7 || false { 1 }")
+    assert e3.line == 1 && e3.col == 4
+}

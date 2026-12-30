@@ -219,11 +219,11 @@ test "type errors at runtime are script errors with positions" {
     let e1 = run_plain_err("1 + true")
     assert e1.msg.contains("integers") && e1.line == 1 && e1.col == 3
     let e2 = run_plain_err("if 5 { 1 } else { 2 }")
-    assert e2.msg == "condition must be a boolean" && e2.line == 1 && e2.col == 1
+    assert e2.msg == "condition must be a boolean" && e2.line == 1 && e2.col == 4
     let e3 = run_plain_err("let x = true\nx + 1")
     assert e3.line == 2 && e3.col == 3
     let e4 = run_plain_err("true && 5")
-    assert e4.msg == "logical operator requires a boolean" && e4.line == 1 && e4.col == 6
+    assert e4.msg == "logical operator requires a boolean" && e4.line == 1 && e4.col == 9
 }
 
 test "VM core is directly resumable across HostCall events" {

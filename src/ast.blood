@@ -23,6 +23,11 @@ pub enum UnOp {
     Not,
 }
 
+pub struct Param {
+    pub name: str,
+    pub span: Span,
+}
+
 pub enum ExprKind {
     Int(i64),
     Bool(bool),
@@ -40,18 +45,20 @@ pub enum ExprKind {
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
+    pub height: u64,
 }
 
 pub enum StmtKind {
     Let(str, u64),
     Expr(u64),
-    Fn(str, Vec<str>, Vec<u64>),
+    Fn(str, Span, Vec<Param>, Vec<u64>),
     Return(u64),
 }
 
 pub struct Stmt {
     pub kind: StmtKind,
     pub span: Span,
+    pub height: u64,
 }
 
 pub struct Ast {

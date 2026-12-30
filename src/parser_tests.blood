@@ -47,9 +47,9 @@ test "parser handles fn, recursion, return and calls" {
     let src = "fn fib(n) {\n if n < 2 { return n }\n return fib(n - 1) + fib(n - 2)\n}\nlet u = ()\nfib(fib(3))"
     let ast = parse_ast(src, 64)?
     assert ast.root.len() == 3
-    if ast.stmts[ast.root[0]].kind is .Fn(name, params, body) {
+    if ast.stmts[ast.root[0]].kind is .Fn(name, _, params, body) {
         assert name == "fib"
-        assert params.len() == 1 && params[0] == "n"
+        assert params.len() == 1 && params[0].name == "n"
         assert body.len() == 2
         if ast.stmts[body[1]].kind is .Return(v) {
             assert ast.exprs[v].kind is .Binary

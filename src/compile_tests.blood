@@ -51,11 +51,11 @@ test "compiler rejects undefined variables and bad declarations" {
     let e2 = comp_err("x = 1", test_natives())
     assert e2.msg == "assignment to undeclared variable 'x'" && e2.line == 1 && e2.col == 3
     let e3 = comp_err("fn f(a, a) { a }", test_natives())
-    assert e3.msg == "duplicate parameter 'a'" && e3.line == 1 && e3.col == 1
+    assert e3.msg == "duplicate parameter 'a'" && e3.line == 1 && e3.col == 9
     let e4 = comp_err("fn add1(x) { x }", test_natives())
-    assert e4.msg == "function name 'add1' conflicts with a native" && e4.line == 1 && e4.col == 1
+    assert e4.msg == "function name 'add1' conflicts with a native" && e4.line == 1 && e4.col == 4
     let e5 = comp_err("fn f() { 1 }\nfn f() { 2 }", test_natives())
-    assert e5.msg == "duplicate function 'f'" && e5.line == 2 && e5.col == 1
+    assert e5.msg == "duplicate function 'f'" && e5.line == 2 && e5.col == 4
 }
 
 test "compiler scope and shadowing resolve to distinct slots" {
