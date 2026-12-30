@@ -1,0 +1,155 @@
+# Sandbox security model
+
+`bloodscript` is a pure-Blood interpreter library (`caps: []`, no FFI, no `Unsafe`). This page states
+what the sandbox guarantees, what it does **not** guarantee, and how to choose limits for untrusted
+code. `PLAN.md` records the trap-source audit and hardening decisions.
+
+## What the sandbox guarantees
+
+### 1. No ambient host capabilities
+
+- The library package declares `caps: []` and never opens files, sockets, processes or environment
+  variables. Scripts have no `import`, `eval` or module loading.
+- A script can only reach host functionality you explicitly register on its `Engine`:
+  - pure natives `e.register(name, arity, fn(mut C, mut Call), doc?)` (no host I/O capabilities of their
+    own in `fn`, only whatever `ctx` holds);
+  - service-backed functions `e.register_host(name, arity, doc?)` dispatched to your `bloodscript.Host`
+    service layer under `e.run_with_host` (`needs { bloodscript.Host }`). Plain `e.run` refuses service
+    functions with a catchable `requires run_with_host` script error instead of performing I/O.
+- Unknown functions and wrong arity for named global functions/natives fail at **compile time**.
+  Function-value calls (`f(1)`, `m.h(1)`, `a[0](1)`) check function type and arity at run time.
+
+### 2. Script calls never use the host call stack
+
+- Script functions, recursion, mutual recursion, closures and higher-order callbacks all execute on the
+  VM's own `frames` stack (`max_call_depth`, default 128). Higher-order methods (`map`, `filter`,
+  `reduce`, `each`, `any`, `all`, `find`, `sort`, `sort_by`) are VM frame state machines.
+- `sort` and `sort_by` use bottom-up merge sort (`O(n log n)` comparisons and moves). An inconsistent
+  comparator cannot loop forever: cursors advance monotonically through fixed merge blocks.
+- Lexer/parser nesting and AST node heights are bounded (`max_parse_depth`, default 256, hard ceiling
+  512), bounding recursive compiler walks (`free_in_expr`, AST height/collector, height traversal).
+
+### 3. Memory, string, nesting, source and step budgets are checked before allocating
+
+- Every live VM slot and operand-stack entry's byte size is cached incrementally (`slot_bytes`,
+  `stack_bytes` on each frame) and reconciled on stack/slot mutations, so `mem_bytes` is an exact live
+  byte budget (`val_mem`) and never requires walking a whole container to push/pop/store one element.
+  `Vm.recount_mem()` equals `vm.memory_used()` after both successful and failed runs, and returns to
+  baseline `0` after `Done` on a fresh VM.
+- Pre-allocation checks cover string concatenation, interpolation, display, array/map literals, host
+  return values, closure captures, HOF outputs and call-frame slots. `Vm.mem_bytes` accounts for HOF
+  scratch/output buffers and unwound frames, including HOF frames unwound by caught callback errors.
+- Container values copy on assignment, argument passing and storage (closures capture by value), so
+  scripts never alias host `Vec`/`Map` data. Reference cycles cannot form through captures.
+- Strings and containers enforce `max_string_len` (default 1 MiB) and `max_value_depth` (default 64,
+  hard ceiling 512 even if `max_value_depth` is raised higher). Native `c.err` error messages larger
+  than `max_string_len` become non-catchable limit errors rather than unbounded error maps. Uncaught
+  `throw` messages are formatted through `val_to_string_limited` with the configured string cap.
+- Map keys are strings stored in a **sorted `Vec<MapField>`** (`O(log n)` binary search, `O(n)` shift on
+  insert). No hashing is used on script map keys, so hash-flooding from untrusted keys is impossible by
+  construction.
+
+### 4. Scripts cannot trap the host through arithmetic, indexing or UTF-8
+
+- Integer `+ - * / %` and unary `-` use checked arithmetic (`MIN / -1`, `MIN % -1` and overflow are
+  positioned script errors; division/modulo by zero are positioned script errors).
+- Mixed `i64`/`f64` comparisons compare exact values without rounding `i64` at 2^53. `to_int` rejects
+  `NaN`, `±inf` and out-of-range floats with a positioned script error and never clamps or returns `0`.
+- Array indices and map keys are bounds-checked; index expressions in compound stores are evaluated
+  once. Non-constant-time built-in and place operations pre-charge size-proportional steps.
+- Byte offsets used for slicing in the lexer and display are guarded by bounds and
+  `is_char_boundary`; UTF-8 lead width decoding checks lead-byte masks without overlap traps.
+- Deep value equality, display, memory and depth walks have explicit depth caps (`512`, `256`). Drop and
+  clone run on depth-capped values (at most 512 nested containers).
+
+### 5. Limit errors are never catchable; runtime errors unwind cleanly
+
+- Limit errors (step budget, memory budget, call depth, string length, value nesting, source length)
+  carry `limit_error = true` and bypass all `try/catch` handlers. `try { while true {} } catch (e) { 1 }`
+  fails with `step limit exceeded` under a bounded step limit.
+- Catchable runtime errors and `c.err` / `Host` errors arrive in `catch` as
+  `#{ "message": ..., "line": ..., "col": ... }`; `throw value` delivers `value` itself. Unwinding is
+  iterative and restores operand stack, frame stack, try-handler stack and `mem_bytes`. `return`,
+  `break` and `continue` through `try` frames close handlers correctly (`UnwindTry`, frame pruning).
+- `ScriptError.trace` is capped at **32** `TraceFrame { name, line, col }` entries (innermost first),
+  even on infinite recursion, and `display()` prints those frames for the CLI.
+- Pausing a `Runner` at slice boundaries never bypasses `max_steps`, memory, string or depth limits: the
+  slice budget yields between instructions (`VmExit.Yield`), distinct from limit failures.
+
+## What the sandbox does **not** guarantee
+
+1. **Host natives and `Host` layers are trusted code.** Anything reachable through a registered native
+   or `Host` method is allowed to a script, subject only to what your function checks. A native that
+   writes a file by user-supplied path lets scripts write files. Validate all `Call` arguments with the
+   `c.*` helpers and expose minimal capability-shaped functions, never raw shell/SQL/eval-style calls.
+2. **A running native or `Host.call` cannot be preempted by VM step limits.** If a native loops forever,
+   sleeps or blocks on network I/O, `Engine.run` blocks until it returns. Run untrusted host plugins in
+   separate processes with OS timeouts if you cannot trust them to return.
+3. **Host memory allocated inside a native before it returns is outside `mem_bytes`.** Limits check host
+   return values on entry and count them against `max_memory`, but a buggy native that allocates 10 GiB
+   internally before returning can OOM the process on its own. Apply OS/container memory limits (and
+   RLIMIT_AS) for hard process-level protection.
+4. **Handles are identity tokens, not capabilities.** `Val.Handle { kind, id }` is opaque to scripts, and
+   `HandleTable` checks kind and liveness (`live` flag) so stale or wrong-kind handles produce script
+   errors. However, a handle `(kind, id)` refers to the object with that id in the host's table: the host
+   must enforce per-user/per-request object ownership when resolving `id` to host data. Do not mix
+   objects from different trust domains in one shared `HandleTable` without access checks.
+5. **Function values are code references, not capabilities.** `FnValue` carries a `code_hash` of its
+   function body; `CallValue`, `e.call_val` and HOF callbacks reject function values whose `code_hash`
+   does not match the target script's `FnInfo` (preventing cross-script index mix-ups). Function values
+   with identical function bodies (recompiled identical code) have equal `code_hash` and are
+   interchangeable. Do not pass `Val.Func` values across mutually untrusted tenants expecting access
+   isolation — isolation comes from running tenants in separate `Engine`/`Vm` runs.
+6. **Native re-registration semantics.** Re-registering a name replaces it in place at the same index
+   (last registration wins). Changing arity or kind (`native` vs `host`) changes the registry fingerprint,
+   so already-compiled scripts fail `native registry mismatch` on `Engine.run`. Keeping the same arity
+   changes the function body used by subsequent native calls (including between `Runner` slices); a native
+   cannot mutate the borrowed `Engine` mid-run through the safe `fn(mut C, mut Call)` ABI.
+7. **Sorted-map shift and linear collection costs still cost CPU within budget.** A 1M-step budget
+   permits bounded but non-trivial work (for example up to ~64M element-shifts worth of sorted-map
+   insert shift steps, or large array copies charged by byte size). Choose tighter limits for strict
+   latency targets (see below).
+8. **Timing side channels and nondeterminism from hosts.** Script wall-clock time can depend on host
+   native results or `Host` service behavior; language semantics themselves are deterministic given
+   the same host responses and limit settings (except host-provided values).
+9. **CLI defaults are for the script's owner, not untrusted tenants.** The CLI defaults to **no step
+   limit** (`u64::MAX`) and 256 MiB memory so a user's own long-running scripts finish. For untrusted
+   input pass `--max-steps` and `--max-memory`, or embed with library `Limits.default()`.
+
+## Choosing limits
+
+All limits are fields on `Limits` (`Engine.limits` at compile time, or per-run `Limits` passed to
+`run_with_limits`, `run_with_stats`, `Runner` via `runner_with_limits`, `Vm.create`). Library defaults
+are designed for untrusted scripts:
+
+| `Limits` field | Library default | Hard ceiling / notes | Guidance for untrusted code |
+|---|---|---|---|
+| `max_steps` | 1,000,000 | `u64` budget, includes copy/place/builtin size steps | Keep 1M for request handlers (~tens of ms typical); lower to 100k–300k for tight latency. VM instructions count steps; host native time does not. |
+| `max_memory` | 64 MiB | Live `val_mem` byte budget | Lower to 4–16 MiB for small rule scripts. Note large input arrays copied by value charge memory and steps. |
+| `max_call_depth` | 128 | VM frames (incl. HOF and callback frames) | 32–64 for simple scripts. |
+| `max_parse_depth` | 256 | Hard cap 512 (also bounds AST node heights) | Keep default 128–256. |
+| `max_string_len` | 1 MiB | Bytes per string, including error messages and displays | 16–64 KiB for short configs. |
+| `max_value_depth` | 64 | Hard cap 512 | Keep 16–64 for JSON-like data. |
+| `max_params` / `max_args` | 255 / 255 | Per function/call | Usually keep default. |
+| `max_slots` | 65,535 | Local + param slots per function | Lower (e.g. 512) to cap frame memory and catch huge generated functions early. |
+| `max_source_len` | 1 MiB | Checked before lexing/parsing | 16–256 KiB for user snippets; stops giant literal/token streams before parse. |
+
+Practical recipes:
+
+- **Untrusted request snippet (library / embedding):** keep `Limits.default()`, optionally tighten
+  `max_steps` (e.g. 250,000), `max_memory` (8–16 MiB), `max_string_len` (64 KiB), `max_value_depth` (32).
+  Expose only pure native functions that copy small inputs; expose handles only with host-side ownership
+  checks. Avoid registering `Host` service functions that perform privileged I/O.
+- **Running a script file as the developer (CLI):** `.work/bs script.bs` uses no default step limit and
+  256 MiB memory. Add `--max-steps 5000000 --max-memory 134217728` when running third-party scripts.
+- **Pausable execution (`Runner`):** drive with `runner.run_for(e, slice_steps)` where `slice_steps` is
+  small (e.g. 1,000–10,000) to interleave other work between slices; genuine `max_steps` and `max_memory`
+  limits still apply across slices and remain uncatchable.
+
+## Local verification and fuzzing
+
+`make check` (`./scripts/check.sh`) runs `blood check`, `blood lint`, `blood test`, a `blood test --fuzz`
+campaign on the VM-lane tape fuzz tests, `--seeds` sweeps on compiler/VM/pause/display property tests,
+the built-CLI hostile smoke corpus and `docs/embedding.md` code-block compilation, with independent jobs
+in parallel. `make fuzz` runs larger fuzz and seed sweeps. See `PLAN.md` for the trap audit and measured
+campaign counts.

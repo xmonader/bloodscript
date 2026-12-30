@@ -23,7 +23,12 @@ blood lint
 blood test
 blood build bloodscript_cli.main -o .work/bloodscript
 blood bench --samples 9 --warmup-ms 60 --min-ms 100
+make check            # parallel gate + fuzz/seed sweeps + hostile CLI smoke + doc code-block tests
+make fuzz             # larger --fuzz 500 and --seeds 500 sweeps
 ```
+
+Sandbox rules and limit selection for untrusted scripts are documented in `docs/security.md`. The full
+local hardening gate is `./scripts/check.sh` (also exposed as `make check`).
 
 Run the CLI directly:
 
