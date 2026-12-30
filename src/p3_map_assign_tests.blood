@@ -2,10 +2,11 @@ namespace bloodscript
 
 test "m.x = and m[key] = insert missing map keys" {
     assert run_plain_int("let m = #{}\nm.x = 1\nm.x")? == 1
-    assert run_plain_int("let m = #{ a: 2 }\nm.x = 1\nm[\"x\"] = 3\nm.x + m[\"x\"]")? == 4
+    assert run_plain_int("let m = #{ a: 2 }\nm.x = 1\nm[\"y\"] = 3\nm.x + m[\"y\"]")? == 4
     assert run_plain_int("let m = #{ a: 1 }\nm.x = 5\nm.len()")? == 2
     assert run_plain_int("let m = #{ a: #{} }\nm.a.b = 7\nm.a.b")? == 7
     assert run_plain_int("let m = #{}\nm[\"k 2\"] = 11\nm[\"k 2\"]")? == 11
+    assert run_plain_int("let m = #{ x: 1 }\nm[\"x\"] = 3\nm.x")? == 3
 }
 
 test "missing intermediate keys reads and += stay errors" {
