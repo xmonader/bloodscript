@@ -473,7 +473,11 @@ fn skip_nl_tok(p: Parser, i: u64) -> u64 {
 }
 
 fn looks_like_closure(p: Parser) -> bool {
-    let j = skip_nl_tok(p, p.pos)
+    looks_like_closure_from(p, p.pos)
+}
+
+fn looks_like_closure_from(p: Parser, start: u64) -> bool {
+    let j = skip_nl_tok(p, start)
     if j >= p.tokens.len() { return false }
     if p.tokens[j].kind == TokenKind.FatArrow { return true }
     loop {
@@ -730,7 +734,7 @@ fn parse_match_after_kw(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
         let _ = p_expect(mut p, TokenKind.FatArrow, "'=>' in match arm")?
         p_skip_nl(mut p)
         let body: Vec<u64> = []
-        if p_is(p, TokenKind.LBrace) {
+        if p_is(p, TokenKind.LBrace) && !looks_like_closure_from(p, p.pos + 1) {
             let (bs, _) = parse_block(mut p)?
             body = bs
         } else {

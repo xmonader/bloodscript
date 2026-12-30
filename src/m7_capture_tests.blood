@@ -258,3 +258,11 @@ test "m7 lexical capture property random nested binders vs reference evaluation"
     }
     assert failures == 0
 }
+
+test "m7 match arm bodies accept closures directly" {
+    assert run_cap_int("let m = 3\nlet f = match m {\n  k if k > 1 => { => k }\n  _ => { => 0 }\n}\nf()")? == 3
+    assert run_cap_int("let m = 1\nlet f = match m {\n  k if k > 1 => { => k }\n  _ => { => 0 }\n}\nf()")? == 0
+    let f2 = run_plain("let f = match 2 {\n 2 => { a => a * 2 }\n _ => { a => a + 1 }\n}\nf(5)")?
+    assert val_eq(f2, .Int(10))
+    assert run_cap_int("let v = match 4 {\n 4 => { let x = 5\n x * 3 }\n _ => 0\n}\nv")? == 15
+}
