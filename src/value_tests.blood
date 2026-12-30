@@ -1,0 +1,26 @@
+namespace bloodscript
+
+test "value equality and display" {
+    assert val_eq(.Int(3), .Int(3))
+    assert !val_eq(.Int(3), .Bool(true))
+    assert !val_eq(.Int(3), .Int(4))
+    assert val_eq(.Unit, .Unit)
+    assert val_eq(.Text("hi"), .Text("hi"))
+    assert val_display(.Unit) == "()"
+    assert val_display(.Int(-42)) == "-42"
+    assert val_display(.Bool(false)) == "false"
+    assert val_display(.Text("abc")) == "abc"
+}
+
+test "call argument helpers record errors" {
+    let c = Call { args: [.Int(7), .Text("ok")], ret: .Unit, err: .None }
+    assert c.int(0) is .Some(7)
+    assert c.text(1) is .Some("ok")
+    let _ = c.int(1)
+    assert c.err is .Some("argument 1 must be an integer")
+}
+
+test "script error display carries position" {
+    let e = ScriptError { msg: "boom", line: 3, col: 9 }
+    assert e.display() == "line 3, col 9: boom"
+}

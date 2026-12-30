@@ -1,0 +1,12 @@
+namespace bloodscript
+
+@derive(Copy)
+pub struct Limits {
+    pub max_steps: u64 = 1_000_000,
+    pub max_call_depth: u64 = 128,
+    pub max_parse_depth: u64 = 256,
+}
+
+pub fn Limits.default() -> Limits {
+    Limits {}
+}

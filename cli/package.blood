@@ -1,0 +1,1 @@
+Package { name: "bloodscript_cli", entry: "bloodscript_cli.main", deps: [Dep { name: "bloodscript", source: .Path { path: ".." }, caps: [] }], caps: [.Fs, .Env, .Stdio] }

@@ -1,0 +1,69 @@
+namespace bloodscript
+
+pub enum Val {
+    Unit,
+    Int(i64),
+    Bool(bool),
+    Text(str),
+}
+
+pub fn val_eq(a: Val, b: Val) -> bool {
+    match a {
+        .Unit => b is .Unit,
+        .Int(x) => b is .Int(y) && x == y,
+        .Bool(x) => b is .Bool(y) && x == y,
+        .Text(x) => b is .Text(y) && x == y,
+    }
+}
+
+pub fn val_display(v: Val) -> str {
+    match v {
+        .Unit => "()",
+        .Int(n) => "$n",
+        .Bool(b) => if b { "true" } else { "false" },
+        .Text(s) => s.clone(),
+    }
+}
+
+pub struct Call {
+    pub args: Vec<Val>,
+    pub ret: Val,
+    pub err: Option<str>,
+}
+
+pub fn Call.int(mut c: Call, i: u64) -> Option<i64> {
+    if i < c.args.len() {
+        if c.args[i] is .Int(n) { return .Some(n) }
+    }
+    c.err = .Some("argument $i must be an integer")
+    .None
+}
+
+pub fn Call.text(mut c: Call, i: u64) -> Option<str> {
+    if i < c.args.len() {
+        if c.args[i] is .Text(s) { return .Some(s.clone()) }
+    }
+    c.err = .Some("argument $i must be a string")
+    .None
+}
+
+pub struct Native<C> {
+    pub name: str,
+    pub arity: u64,
+    pub run: fn(mut C, mut Call) -> (),
+}
+
+pub struct NativeInfo {
+    pub name: str,
+    pub arity: u64,
+}
+
+pub struct ScriptError {
+    pub msg: str,
+    pub line: u64,
+    pub col: u64,
+}
+
+pub fn ScriptError.display(e: ScriptError) -> str {
+    "line ${e.line}, col ${e.col}: ${e.msg}"
+}
