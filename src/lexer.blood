@@ -52,6 +52,8 @@ pub enum TokenKind {
     Break,
     Continue,
     StrInterp(Vec<StrSeg>),
+    Match,
+    Pipe,
     Let,
     If,
     Else,
@@ -108,6 +110,7 @@ fn keyword_kind(word: str) -> TokenKind {
     if word == "loop" { return .Loop }
     if word == "break" { return .Break }
     if word == "continue" { return .Continue }
+    if word == "match" { return .Match }
     TokenKind.Ident(word.clone())
 }
 
@@ -502,6 +505,8 @@ fn lex_at_depth(src: str, start_line: u64, start_col: u64, str_depth: u64) -> Ve
             .RBracket
         } else if b == ':' {
             .Colon
+        } else if b == '|' {
+            .Pipe
         } else {
             fail ScriptError { msg: "unexpected character in source", line: tok_line, col: tok_col }
         }

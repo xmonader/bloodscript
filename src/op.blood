@@ -64,6 +64,8 @@ pub enum Op {
     CallValue(u64),
     CallCode(u64, u64, Vec<u64>),
     StartHof(u64, u64),
+    MatchPat(u64, MatchPat, u64, u64),
+    MatchFail,
     Return,
 }
 

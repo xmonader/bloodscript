@@ -34,6 +34,24 @@ pub struct MapLitEntry {
     pub span: Span,
 }
 
+pub enum MatchPat {
+    LitInt(i64),
+    LitFloat(f64),
+    LitStr(str),
+    LitBool(bool),
+    LitUnit,
+    Range(i64, i64, bool),
+    Bind(str),
+    Wildcard,
+}
+
+pub struct MatchArmAst {
+    pub patterns: Vec<MatchPat>,
+    pub guard: Option<u64>,
+    pub body: Vec<u64>,
+    pub span: Span,
+}
+
 pub enum ExprKind {
     Int(i64),
     Float(f64),
@@ -56,6 +74,7 @@ pub enum ExprKind {
     Loop(Vec<u64>),
     Closure(Vec<Param>, Vec<u64>),
     CallExpr(u64, Vec<u64>),
+    Match(u64, Vec<MatchArmAst>),
 }
 
 pub struct Expr {

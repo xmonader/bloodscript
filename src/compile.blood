@@ -324,6 +324,13 @@ fn walk_units_in_expr(eid: u64, ast: Ast, parent_u: u64, mut units: Vec<FnUnit>,
             walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units)
         },
         .Loop(body) => walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+        .Match(scr, arms) => {
+            walk_units_in_expr(scr, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+            for i in 0..arms.len() {
+                if arms[i].guard is .Some(g) { walk_units_in_expr(g, ast, parent_u, mut units, mut stmt_units, mut expr_units) }
+                walk_units_in_stmts(arms[i].body, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+            }
+        },
         _ => (),
     }
 }
@@ -395,6 +402,8 @@ fn op_stack_delta(op: Op, tables: LookupTables, places: [PlaceSpec]) -> i64 {
         .CallValue(argc) => 0 - argc.to_i64(),
         .CallCode(_, argc, _) => 1 - argc.to_i64(),
         .StartHof(_, argc) => 0 - argc.to_i64(),
+        .MatchPat(_, _, _, _) => 0,
+        .MatchFail => 0,
     }
 }
 
@@ -434,6 +443,18 @@ fn patch_range_end(mut code: Vec<Instr>, idx: u64, target: u64) {
                 .ForRangeNext(a, b, ls, _) => code[idx].op = Op.ForRangeNext(a, b, ls, target),
                 _ => (),
             }
+        }
+    }
+}
+
+fn patch_match_target(mut code: Vec<Instr>, idx: u64, target: u64) {
+    if idx < code.len() {
+        if code[idx].op is .MatchPat {
+            let nop: Op = match code[idx].op {
+                .MatchPat(s, pat, b, _) => Op.MatchPat(s, pat.clone(), b, target),
+                _ => Op.MatchFail,
+            }
+            code[idx].op = nop
         }
     }
 }
@@ -1017,6 +1038,9 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         .Loop(body) => {
             compile_loop_expr(body, sp, ast, mut code, mut c, tables, mut places)?
         },
+        .Match(scr, arms) => {
+            compile_match(scr, arms, sp, ast, mut code, mut c, tables, mut places)?
+        },
         .Closure(_, _) => {
             let .Some(ui) = tables.expr_units.get_cloned(eid) else {
                 fail cerr("internal closure unit missing", sp)
@@ -1032,6 +1056,78 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
             emit_c(mut code, Op.CallValue(cargs.len()), sp, mut c, tables, places)
         },
     }
+}
+
+fn opt_name_eq(a: Option<str>, b: Option<str>) -> bool {
+    if a is .Some(x) { return b is .Some(y) && x == y }
+    b is .None
+}
+
+fn arm_bind_name(patterns: [MatchPat], arm_sp: Span) -> Option<str> fails { ScriptError } {
+    if patterns.len() == 0 { fail cerr("match arm has no patterns", arm_sp) }
+    let first: Option<str> = match patterns[0] {
+        .Bind(nm) => .Some(nm.clone()),
+        _ => .None,
+    }
+    for i in 1..patterns.len() {
+        let cur: Option<str> = match patterns[i] {
+            .Bind(nm) => .Some(nm.clone()),
+            _ => .None,
+        }
+        if !opt_name_eq(first, cur) {
+            fail cerr("all '|' alternatives in an arm must bind the same variable", arm_sp)
+        }
+    }
+    first
+}
+
+fn compile_match(scrut: u64, arms: [MatchArmAst], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    let base_d = c.stack_depth
+    compile_expr(scrut, ast, mut code, mut c, tables, mut places)?
+    let scrut_slot = alloc_slot(mut c, tables.limits, sp)?
+    emit_c(mut code, Op.StoreLocal(scrut_slot), sp, mut c, tables, places)
+    let end_jumps: Vec<u64> = []
+    let pending_next: Vec<u64> = []
+    for k in 0..arms.len() {
+        patch_list(mut code, pending_next, code.len())
+        pending_next = []
+        c.stack_depth = base_d
+        let bn = arm_bind_name(arms[k].patterns, arms[k].span)?
+        let bind_slot: u64 = if bn is .Some { alloc_slot(mut c, tables.limits, sp)? } else { 18_446_744_073_709_551_615 }
+        let saved_arm_locals = c.locals.len()
+        let saved_arm_fn = c.fn_locals.len()
+        if bn is .Some(bnv) { declare_local(mut c, bnv, bind_slot, tables.limits, arms[k].span)? }
+        let pat_jumps: Vec<u64> = []
+        for j in 0..arms[k].patterns.len() {
+            let pi = code.len()
+            emit_c(mut code, Op.MatchPat(scrut_slot, arms[k].patterns[j].clone(), bind_slot, 0), sp, mut c, tables, places)
+            pat_jumps.push(pi)
+        }
+        let skip_j = code.len()
+        emit_c(mut code, Op.Jump(0), sp, mut c, tables, places)
+        pending_next.push(skip_j)
+        let body_label = code.len()
+        for j in 0..pat_jumps.len() { patch_match_target(mut code, pat_jumps[j], body_label) }
+        if arms[k].guard is .Some(gid) {
+            compile_expr(gid, ast, mut code, mut c, tables, mut places)?
+            let jf = code.len()
+            emit_c(mut code, Op.JumpIfFalse(0), arms[k].span, mut c, tables, places)
+            pending_next.push(jf)
+        }
+        c.stack_depth = base_d
+        compile_stmt_list(arms[k].body, true, ast, mut code, mut c, tables, mut places, false)?
+        c.stack_depth = base_d + 1
+        let ej = code.len()
+        emit_c(mut code, Op.Jump(0), sp, mut c, tables, places)
+        end_jumps.push(ej)
+        leave_scope(mut c, saved_arm_locals, saved_arm_fn)
+    }
+    patch_list(mut code, pending_next, code.len())
+    c.stack_depth = base_d
+    emit_c(mut code, Op.MatchFail, sp, mut c, tables, places)
+    let end_label = code.len()
+    patch_list(mut code, end_jumps, end_label)
+    c.stack_depth = base_d + 1
 }
 
 priv fn compile_stmt_list(stmts: [u64], want_value: bool, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>, top_list: bool) fails { ScriptError } {
@@ -1182,6 +1278,13 @@ fn count_var_names_expr(eid: u64, ast: Ast, mut map: std.SecureMap<str, u64>, ad
             count_var_names_in_stmts(body, ast, mut map, add)
         },
         .Loop(body) => count_var_names_in_stmts(body, ast, mut map, add),
+        .Match(scr, arms) => {
+            count_var_names_expr(scr, ast, mut map, add)
+            for i in 0..arms.len() {
+                if arms[i].guard is .Some(g) { count_var_names_expr(g, ast, mut map, add) }
+                count_var_names_in_stmts(arms[i].body, ast, mut map, add)
+            }
+        },
         .Closure(_, body) => count_var_names_in_stmts(body, ast, mut map, add),
         _ => (),
     }
@@ -1224,6 +1327,7 @@ fn expr_has_loop(eid: u64, ast: Ast) -> bool {
     match ast.exprs[eid].kind {
         .While(_, _) => true,
         .Loop(_) => true,
+        .Match(_, _) => true,
         .Closure(_, _) => false,
         .Unary(_, a) => expr_has_loop(a, ast),
         .Binary(_, l, r) => expr_has_loop(l, ast) || expr_has_loop(r, ast),
@@ -1423,6 +1527,13 @@ fn direct_calls_expr(eid: u64, ast: Ast, mut m: std.SecureMap<str, u64>) {
         .If(cond, tb, eb) => { direct_calls_expr(cond, ast, mut m); direct_calls_stmts(tb, ast, mut m); direct_calls_stmts(eb, ast, mut m) },
         .While(cond, body) => { direct_calls_expr(cond, ast, mut m); direct_calls_stmts(body, ast, mut m) },
         .Loop(body) => direct_calls_stmts(body, ast, mut m),
+        .Match(scr, arms) => {
+            direct_calls_expr(scr, ast, mut m)
+            for i in 0..arms.len() {
+                if arms[i].guard is .Some(g) { direct_calls_expr(g, ast, mut m) }
+                direct_calls_stmts(arms[i].body, ast, mut m)
+            }
+        },
         _ => (),
     }
 }

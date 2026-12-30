@@ -90,6 +90,18 @@ fn expr_kind_height(p: Parser, kind: ExprKind) -> u64 {
         .Method(r, _, args) => max2(expr_height_at(p, r), args_height(p, args)) + 1,
         .Closure(_, body) => stmts_height(p, body) + 1,
         .CallExpr(c, args) => max2(expr_height_at(p, c), args_height(p, args)) + 1,
+        .Match(s, arms) => {
+            let h = expr_height_at(p, s)
+            for i in 0..arms.len() {
+                let bh = stmts_height(p, arms[i].body)
+                if bh > h { h = bh }
+                if arms[i].guard is .Some(g) {
+                    let gh = expr_height_at(p, g)
+                    if gh > h { h = gh }
+                }
+            }
+            h + 1
+        },
         .If(cond, tb, eb) => {
             let t = max2(expr_height_at(p, cond), stmts_height(p, tb))
             max2(t, stmts_height(p, eb)) + 1
@@ -505,6 +517,124 @@ fn parse_closure_lit(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
     add_expr(mut p, ExprKind.Closure(params, stmts), sp)?
 }
 
+fn skip_arm_seps(mut p: Parser) {
+    while p_is(p, TokenKind.Newline) || p_is(p, TokenKind.Comma) {
+        let _ = p_bump(mut p)
+    }
+}
+
+fn parse_pat_int(mut p: Parser, sp: Span) -> i64 fails { ScriptError } {
+    p_skip_nl(mut p)
+    let neg = p_is(p, TokenKind.Minus)
+    if neg { let _ = p_bump(mut p); p_skip_nl(mut p) }
+    let t = p_bump(mut p)
+    if t.kind is .Int(u) {
+        if neg {
+            if u > 9223372036854775808 { fail err_at("integer literal out of range", t.span) }
+            return if u == 9223372036854775808 { std.i64.MIN } else { 0 - u.to_i64() }
+        }
+        if u > 9223372036854775807 { fail err_at("integer literal out of range", t.span) }
+        return u.to_i64()
+    }
+    fail err_at("expected integer pattern bound", sp)
+}
+
+fn parse_match_pat(mut p: Parser) -> MatchPat fails { ScriptError } {
+    p_skip_nl(mut p)
+    let t = p_peek(p)
+    if t.kind == TokenKind.Ident("_") {
+        let _ = p_bump(mut p)
+        return MatchPat.Wildcard
+    }
+    if t.kind is .Ident(nm) {
+        let _ = p_bump(mut p)
+        return MatchPat.Bind(nm.clone())
+    }
+    if t.kind is .Int(_) || t.kind == TokenKind.Minus {
+        let n = parse_pat_int(mut p, t.span)?
+        if p_is(p, TokenKind.DotDot) || p_is(p, TokenKind.DotDotEq) {
+            let incl = p_is(p, TokenKind.DotDotEq)
+            let _ = p_bump(mut p)
+            let hi = parse_pat_int(mut p, t.span)?
+            return MatchPat.Range(n, hi, incl)
+        }
+        return MatchPat.LitInt(n)
+    }
+    if t.kind is .Float(f) {
+        let _ = p_bump(mut p)
+        return MatchPat.LitFloat(f)
+    }
+    if t.kind is .Str(s) {
+        let _ = p_bump(mut p)
+        return MatchPat.LitStr(s.clone())
+    }
+    if t.kind is .Bool(b) {
+        let _ = p_bump(mut p)
+        return MatchPat.LitBool(b)
+    }
+    if t.kind == TokenKind.LParen {
+        let _ = p_bump(mut p)
+        p_skip_nl(mut p)
+        let _ = p_expect(mut p, TokenKind.RParen, "')' in unit pattern")?
+        return MatchPat.LitUnit
+    }
+    fail err_at("expected pattern in match arm", t.span)
+}
+
+fn parse_match_after_kw(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
+    let scrut = parse_expr(mut p)?
+    let open = p_expect(mut p, TokenKind.LBrace, "'{' after match scrutinee")?
+    let _ = open
+    p_enter(mut p)?
+    let arms: Vec<MatchArmAst> = []
+    skip_arm_seps(mut p)
+    loop {
+        let t = p_peek(p)
+        if t.kind == TokenKind.RBrace {
+            let _ = p_bump(mut p)
+            break
+        }
+        if t.kind == TokenKind.Eof {
+            fail err_at("unclosed match: expected '}'", sp)
+        }
+        let arm_sp = t.span
+        let patterns: Vec<MatchPat> = []
+        patterns.push(parse_match_pat(mut p)?)
+        p_skip_nl(mut p)
+        while p_is(p, TokenKind.Pipe) {
+            let _ = p_bump(mut p)
+            p_skip_nl(mut p)
+            patterns.push(parse_match_pat(mut p)?)
+            p_skip_nl(mut p)
+        }
+        let guard: Option<u64> = if p_is(p, TokenKind.If) {
+            let _ = p_bump(mut p)
+            .Some(parse_expr(mut p)?)
+        } else {
+            .None
+        }
+        let _ = p_expect(mut p, TokenKind.FatArrow, "'=>' in match arm")?
+        p_skip_nl(mut p)
+        let body: Vec<u64> = []
+        if p_is(p, TokenKind.LBrace) {
+            let (bs, _) = parse_block(mut p)?
+            body = bs
+        } else {
+            let e = parse_expr(mut p)?
+            let sid = add_stmt(mut p, StmtKind.Expr(e), arm_sp)?
+            body.push(sid)
+        }
+        arms.push(MatchArmAst { patterns: patterns, guard: guard, body: body, span: arm_sp })
+        if p_is(p, TokenKind.Newline) || p_is(p, TokenKind.Comma) {
+            skip_arm_seps(mut p)
+        } else if !p_is(p, TokenKind.RBrace) {
+            fail err_at("expected newline or ',' between match arms", p_peek(p).span)
+        }
+    }
+    p_leave(mut p)
+    add_expr(mut p, ExprKind.Match(scrut, arms), sp)?
+}
+
 fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
     p_skip_nl(mut p)
     let t = p_bump(mut p)
@@ -547,6 +677,9 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
     }
     if t.kind == TokenKind.If {
         return parse_if_body(mut p, t.span)?
+    }
+    if t.kind == TokenKind.Match {
+        return parse_match_after_kw(mut p, t.span)?
     }
     if t.kind == TokenKind.Loop {
         let (body, _) = parse_block(mut p)?

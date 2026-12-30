@@ -1,0 +1,39 @@
+namespace bloodscript
+
+pub fn match_pat_test(v: Val, pat: MatchPat) -> bool {
+    match pat {
+        .LitInt(n) => {
+            if v is .Int(x) { return x == n }
+            if v is .Float(f) { return compare_int_f64(n, f) == 0 }
+            false
+        },
+        .LitFloat(f) => {
+            if v is .Float(x) { return x == f }
+            if v is .Int(n) { return compare_int_f64(n, f) == 0 }
+            false
+        },
+        .LitStr(s) => {
+            if v is .Text(sv) { return sv == s }
+            false
+        },
+        .LitBool(b) => {
+            if v is .Bool(bv) { return bv == b }
+            false
+        },
+        .LitUnit => v is .Unit,
+        .Range(lo, hi, incl) => {
+            if v is .Int(x) {
+                if incl { return x >= lo && x <= hi }
+                return x >= lo && x < hi
+            }
+            false
+        },
+        .Bind(_) => true,
+        .Wildcard => true,
+    }
+}
+
+pub fn match_pat_str_cost(pat: MatchPat) -> u64 {
+    if pat is .LitStr(s) { return s.len() / 32 + 1 }
+    1
+}

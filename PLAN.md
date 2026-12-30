@@ -353,6 +353,16 @@ every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_dep
      outer index increases monotonically to `n` and inner index only decreases to `0`, so even an inconsistent
      comparator terminates within bounded steps without trapping or hanging.
 
+8. `match` expressions (milestone 3):
+   - Syntax `match scrut { pat1 | pat2 if guard => body, ... }`. Patterns: int, float, string and bool
+     literals (using value equality rules), unit `()`, integer ranges `lo..hi` and `lo..=hi` (only `i64`
+     values match ranges), a binding name binding the scrutinee copy into an arm-local variable visible in
+     guard and body, and `_`. Multiple `|` alternatives are allowed if they all bind the same variable
+     name or none (otherwise compile error). Arm bodies are a single expression or `{ ... }` block; arms
+     are separated by newline, `;` or `,`. Scrutinee evaluated exactly once into a hidden slot. `match` is
+     an expression yielding the chosen arm's value. If no pattern (with guard) matches, a script error
+     `no matching arm in match expression` is raised at the `match` keyword line/column.
+
 ## Status
 
 ### Milestone 1 (walking skeleton): done, review defects fixed

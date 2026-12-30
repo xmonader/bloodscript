@@ -811,6 +811,24 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                     fail vm_err("range loop bounds must be integers", sp)
                 }
             },
+            .MatchPat(slot, pat, bind_slot, target) => {
+                if slot >= vm.frames[ti].slots.len() { fail vm_err("match slot out of range", sp) }
+                charge_steps(mut vm, match_pat_str_cost(pat), sp)?
+                if match_pat_test(vm.frames[ti].slots[slot], pat) {
+                    if pat is .Bind {
+                        if bind_slot >= vm.frames[ti].slots.len() { fail vm_err("match bind slot out of range", sp) }
+                        let bmem = val_mem(vm.frames[ti].slots[slot])
+                        check_mem_fits(vm, bmem, sp)?
+                        let bc = vm.frames[ti].slots[slot].clone()
+                        store_slot_accounted(mut vm, ti, bind_slot, move bc, sp)?
+                    }
+                    if target >= script.code.len() { fail vm_err("match jump target out of range", sp) }
+                    vm.frames[ti].ip = target
+                }
+            },
+            .MatchFail => {
+                fail vm_err("no matching arm in match expression", sp)
+            },
             .DropTo(target) => {
                 if vm.frames[ti].stack.len() < target { fail vm_err("stack underflow on loop control jump", sp) }
                 while vm.frames[ti].stack.len() > target {

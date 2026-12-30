@@ -1,0 +1,52 @@
+namespace bloodscript
+
+test "match literal types wildcard and alternatives" {
+    assert run_plain_int("match 2 {\n 1 | 3 => 10\n 2 => 42\n _ => 0\n}")? == 42
+    assert val_eq(run_plain("match \"hi\" { \"no\" => 1, \"hi\" => \"yes\", _ => \"other\" }")?, .Text("yes"))
+    assert val_eq(run_plain("match 1.5 { 1.5 => \"f\", _ => \"o\" }")?, .Text("f"))
+    assert val_eq(run_plain("match true { true => 11, false => 0 }")?, .Int(11))
+    assert run_plain_int("match () { () => 7, _ => 0 }")? == 7
+    assert run_plain_int("match 99 { 1 => 1\n _ => 55\n}")? == 55
+}
+
+test "match bindings guards and integer ranges" {
+    assert run_plain_int("match 42 { x if x > 100 => 1, x if x > 10 => x * 2, _ => 0 }")? == 84
+    assert run_plain_int("match 4 {\n 1..=5 => 100\n 6..10 => 200\n _ => 0\n}")? == 100
+    assert run_plain_int("match 10 {\n 1..5 => 1\n 5..=10 => 2\n _ => 3\n}")? == 2
+    assert run_plain_int("match -3 { -10..=-1 => 7\n _ => 0 }")? == 7
+    assert run_plain_int("let v = match 15 { 0 | 1 => 0\n n => n + 1\n}\nv + 5")? == 21
+    assert run_plain_int("match 3 {\n 3 => {\n  let a = 10\n  a * 3\n }\n _ => 0\n}")? == 30
+}
+
+test "match no match is a script error with position and binding scope clean" {
+    let e = run_plain_err("let v = 1\nmatch v {\n 2 => 10\n}")
+    assert e.line == 2 && e.col == 1
+    assert e.msg.contains("match") || e.msg.contains("Match")
+    // binding name scoped to arm only: undefined outside
+    let ce = compile_err_limits("match 1 { x => x }\nx", Limits.default())
+    assert ce.msg == "undefined variable 'x'"
+}
+
+fn m_once(mut h: TestHost, mut c: Call) {
+    h.hits += 1
+    c.ret = .Int(3)
+}
+
+test "match scrutinee evaluated once and arm closures capture pattern binding" {
+    let e = Engine.create<TestHost>()
+    e.register("scrut", 0, m_once)
+    let s = e.compile("match scrut() { 1 => 10, 2 => 20, n => n * 100 }")?
+    let h = TestHost { hits: 0, acc: 0 }
+    let v = e.run(s, mut h)?
+    assert val_eq(v, .Int(300))
+    assert h.hits == 1
+
+    assert run_plain_int("let f = match 7 { n => { { => n * 2 } } }\nf()")? == 14
+}
+
+test "match alternative binding consistency and no arms error" {
+    let e1 = compile_err_limits("match 1 { a | 2 => a }", Limits.default())
+    assert e1.msg.contains("bind")
+    let e2 = run_plain_err("match 9 { }")
+    assert e2.msg.contains("match")
+}
