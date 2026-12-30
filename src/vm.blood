@@ -109,6 +109,34 @@ fn store_slot_accounted(mut vm: Vm, ti: u64, slot: u64, move v: Val, sp: Span) f
     vm.mem_bytes += vmem
 }
 
+
+fn pop_vec_in_order(mut vm: Vm, n: u64, sp: Span) -> Vec<Val> fails { ScriptError } {
+    let out: Vec<Val> = Vec.filled<Val>(n, .Unit)
+    for k in 0..n {
+        let dst = n - 1 - k
+        let v = pop_val(mut vm, sp)?
+        if dst < out.len() { out[dst] = v }
+    }
+    out
+}
+
+fn place_indices_pop(mut vm: Vm, n: u64, sp: Span) -> Vec<Val> fails { ScriptError } {
+    pop_vec_in_order(mut vm, n, sp)?
+}
+
+fn place_indices_peek(vm: Vm, n: u64) -> Vec<Val> {
+    let out: Vec<Val> = []
+    if vm.frames.len() == 0 { return out }
+    let ti = vm.frames.len() - 1
+    let slen = vm.frames[ti].stack.len()
+    if slen < n { return out }
+    for j in 0..n {
+        let pos = slen - n + j
+        if pos < slen { out.push(vm.frames[ti].stack[pos].clone()) }
+    }
+    out
+}
+
 fn bin_arith(op: BinOp, a: Val, b: Val, sp: Span) -> Val fails { ScriptError } {
     if op == BinOp.Eq { return .Bool(val_eq(a, b)) }
     if op == BinOp.Ne { return .Bool(!val_eq(a, b)) }
@@ -383,6 +411,102 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                     push_val(mut vm, .Float(f), sp)?
                 } else {
                     fail vm_err("to_float requires a number", sp)
+                }
+            },
+            .MakeArray(n) => {
+                if vm.frames[ti].stack.len() < n { fail vm_err("stack underflow in array literal", sp) }
+                let abase = vm.frames[ti].stack.len() - n
+                for j in 0..n {
+                    if abase + j < vm.frames[ti].stack.len() {
+                        let d = val_depth_of(vm.frames[ti].stack[abase + j], vm.max_value_depth)
+                        if d >= vm.max_value_depth { fail vm_err("value nesting limit exceeded", sp) }
+                    }
+                }
+                check_mem_fits(vm, n * 64 + 64, sp)?
+                charge_steps(mut vm, n + 1, sp)?
+                let elems = pop_vec_in_order(mut vm, n, sp)?
+                push_val(mut vm, Val.Arr(elems), sp)?
+            },
+            .MakeMap(keys) => {
+                let n = keys.len()
+                if vm.frames[ti].stack.len() < n { fail vm_err("stack underflow in map literal", sp) }
+                let mbase = vm.frames[ti].stack.len() - n
+                for j in 0..n {
+                    if mbase + j < vm.frames[ti].stack.len() {
+                        let d = val_depth_of(vm.frames[ti].stack[mbase + j], vm.max_value_depth)
+                        if d >= vm.max_value_depth { fail vm_err("value nesting limit exceeded", sp) }
+                    }
+                }
+                check_mem_fits(vm, n * 96 + 64, sp)?
+                charge_steps(mut vm, n * 2 + 1, sp)?
+                let vals = pop_vec_in_order(mut vm, n, sp)?
+                let fields: Vec<MapField> = []
+                for i in 0..n {
+                    if i < vals.len() && i < keys.len() {
+                        map_set_in_place(mut fields, keys[i], std.mem.replace(mut vals[i], Val.Unit))
+                    }
+                }
+                push_val(mut vm, Val.Obj(fields), sp)?
+            },
+            .LoadIndex => {
+                let ix = pop_val(mut vm, sp)?
+                let target = pop_val(mut vm, sp)?
+                push_val(mut vm, move index_get_value(target, ix, sp)?, sp)?
+            },
+            .LoadField(fname) => {
+                let target = pop_val(mut vm, sp)?
+                push_val(mut vm, move field_get_value(target, fname, sp)?, sp)?
+            },
+            .LoadPlace(pid) => {
+                if pid >= script.places.len() { fail vm_err("place id out of range", sp) }
+                let root_slot = script.places[pid].root_slot
+                let nix = script.places[pid].n_indices
+                if root_slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
+                if vm.frames[ti].stack.len() < nix { fail vm_err("index stack underflow", sp) }
+                let idx_vals = place_indices_pop(mut vm, nix, sp)?
+                let root_mem = val_mem(vm.frames[ti].slots[root_slot])
+                check_mem_fits(vm, root_mem, sp)?
+                let out_v = place_read(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_vals)?
+                push_val(mut vm, move out_v, sp)?
+            },
+            .LoadPlaceKeep(pid) => {
+                if pid >= script.places.len() { fail vm_err("place id out of range", sp) }
+                let root_slot = script.places[pid].root_slot
+                let nix = script.places[pid].n_indices
+                if root_slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
+                if vm.frames[ti].stack.len() < nix { fail vm_err("index stack underflow", sp) }
+                let idx_vals = place_indices_peek(vm, nix)
+                let root_mem = val_mem(vm.frames[ti].slots[root_slot])
+                check_mem_fits(vm, root_mem, sp)?
+                let out_v = place_read(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_vals)?
+                push_val(mut vm, move out_v, sp)?
+            },
+            .StorePlace(pid) => {
+                if pid >= script.places.len() { fail vm_err("place id out of range", sp) }
+                let root_slot = script.places[pid].root_slot
+                let nix = script.places[pid].n_indices
+                if root_slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
+                if vm.frames[ti].stack.len() < nix + 1 { fail vm_err("store stack underflow", sp) }
+                let new_v = pop_val(mut vm, sp)?
+                let idx_vals = place_indices_pop(mut vm, nix, sp)?
+                let vmem = val_mem(new_v)
+                if !val_within_limits(new_v, vm.max_string_len, vm.max_value_depth) {
+                    fail vm_err("value exceeds string or nesting limits", sp)
+                }
+                let path_depth = script.places[pid].steps.len()
+                if val_depth_of(new_v, vm.max_value_depth + 1) + path_depth > vm.max_value_depth + 1 {
+                    fail vm_err("value nesting limit exceeded", sp)
+                }
+                check_mem_fits(vm, vmem + 64, sp)?
+                let before_mem = val_mem(vm.frames[ti].slots[root_slot])
+                let mut_root = std.mem.replace(mut vm.frames[ti].slots[root_slot], Val.Unit)
+                place_store(mut mut_root, script.places[pid].steps, idx_vals, move new_v)? // root taken; write back below
+                vm.frames[ti].slots[root_slot] = mut_root
+                let after_mem = val_mem(vm.frames[ti].slots[root_slot])
+                if after_mem > before_mem {
+                    vm.mem_bytes += after_mem - before_mem
+                } else {
+                    release_mem(mut vm, before_mem - after_mem)
                 }
             },
             .Return => {

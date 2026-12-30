@@ -153,6 +153,26 @@ Later: script modules, optional optimiser passes, `lsp`.
    - Float to int conversion (`to_int(x)` free function, and `x.to_int()` method) truncates toward zero,
      saturates to `i64` range (`±inf` become `i64` bounds) and maps `NaN` to `0` using Blood's `f64.to_i64()`,
      which never traps. `to_float` converts `i64` to `f64` and passes `f64` through.
+4. Maps, places and value depth (milestone 2):
+   - Map representation is a **sorted `Vec<MapField>`** kept ordered by key (`map_search` binary search).
+     Lookup is `O(log n)` and insert/delete `O(n)`. It uses **no hashing at all**, so hash flooding from
+     untrusted keys is impossible by construction and `SecureMap.new()`'s `std.sys.Random` requirement is
+     avoided in a `caps: []` library (a hardcoded SipKey would be offline-attackable in a public library,
+     and `now_ns()` seeding is unnecessary when there is no hash table). Keys iterate in sorted order, so
+     `keys` and `values` are deterministic and aligned. Measured against `pkg/lua` tables below.
+   - Indexing: `a[i]` on arrays requires an `i64` index in `0..a.len()`, else `index out of range` at the
+     `[` span. `m.key` and `m["key"]` read map fields; a missing key is a `missing key '...'` script error
+     at the field/index span. Indexing non-containers is a positioned script error.
+   - Assignment to a place (`x`, `m.f`, `a[i]`, chains like `a.b[2].c`) mutates in place with
+     `std.mem.replace` take-edit-put-back on each container along the path, moving `Vec` handles instead of
+     cloning containers. Plain `=` and compound `+= -= *= /= %=` evaluate dynamic index expressions once,
+     left-to-right, before the right-hand side. `=` on an existing field/index updates it; assigning to a
+     missing map key or out-of-range array index is an error (use `insert` to add a map key). Reading a
+     field, index, or variable yields a value copy; `let`, assignment and call arguments copy containers.
+   - Value nesting depth is capped by `max_value_depth` (default 64, hard ceiling 512). Script array and map
+     literals and stores check depth before constructing; native return values are checked at the VM
+     boundary (`Vm.resume_host`). `val_eq` and `val_display` are depth-bounded, and Blood's own `clone` and
+     drop of recursive enums are stackless.
 
 ## Status
 

@@ -28,6 +28,12 @@ pub struct Param {
     pub span: Span,
 }
 
+pub struct MapLitEntry {
+    pub key: str,
+    pub val: u64,
+    pub span: Span,
+}
+
 pub enum ExprKind {
     Int(i64),
     Float(f64),
@@ -37,10 +43,14 @@ pub enum ExprKind {
     Var(str),
     Unary(UnOp, u64),
     Binary(BinOp, u64, u64),
-    Assign(str, u64),
+    Assign(u64, u64, Option<BinOp>),
     Call(str, Vec<u64>),
     If(u64, Vec<u64>, Vec<u64>),
     While(u64, Vec<u64>),
+    ArrayLit(Vec<u64>),
+    MapLit(Vec<MapLitEntry>),
+    Index(u64, u64),
+    Field(u64, str),
 }
 
 pub struct Expr {

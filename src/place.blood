@@ -1,0 +1,154 @@
+namespace bloodscript
+
+fn place_err(msg: str, sp: Span) -> ScriptError {
+    ScriptError { msg: msg.clone(), line: sp.line, col: sp.col }
+}
+
+fn step_index(iv: Val, sp: Span) -> u64 fails { ScriptError } {
+    if iv is .Int(n) {
+        if n < 0 { fail place_err("index out of range", sp) }
+        return n.to_u64()
+    }
+    fail place_err("array index must be an integer", sp)
+}
+
+fn read_steps(v: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> Val fails { ScriptError } {
+    if sidx >= steps.len() { return v.clone() }
+    if sidx > 1024 { fail place_err("place path too deep", v_span_fallback(steps, sidx)) }
+    let sp = step_span_at(steps, sidx)
+    match steps[sidx] {
+        .Field(key, _) => {
+            if v is .Obj(fs) {
+                let (idx, found) = map_search(fs, key)
+                if !found || idx >= fs.len() {
+                    fail place_err("missing key '$key'", sp)
+                }
+                return read_steps(fs[idx].val, steps, sidx + 1, idx_vals)?
+            }
+            fail place_err("field access requires a map", sp)
+        },
+        .At(dpos, _) => {
+            if dpos >= idx_vals.len() { fail place_err("index operand missing", sp) }
+            if v is .Arr(xs) {
+                let u = step_index(idx_vals[dpos], sp)?
+                if u >= xs.len() { fail place_err("index out of range", sp) }
+                return read_steps(xs[u], steps, sidx + 1, idx_vals)?
+            }
+            if v is .Obj(fs) {
+                if idx_vals[dpos] is .Text(ik) {
+                    let (idx, found) = map_search(fs, ik)
+                    if !found || idx >= fs.len() { fail place_err("missing key '$ik'", sp) }
+                    return read_steps(fs[idx].val, steps, sidx + 1, idx_vals)?
+                }
+                fail place_err("map index must be a string", sp)
+            }
+            fail place_err("indexing requires an array or map", sp)
+        },
+    }
+}
+
+pub fn place_read(v: Val, steps: [PlaceStep], idx_vals: [Val]) -> Val fails { ScriptError } {
+    read_steps(v, steps, 0, idx_vals)?
+}
+
+fn v_span_fallback(steps: [PlaceStep], sidx: u64) -> Span {
+    step_span_at(steps, sidx)
+}
+
+fn step_span_at(steps: [PlaceStep], sidx: u64) -> Span {
+    if sidx < steps.len() {
+        match steps[sidx] {
+            .Field(_, sp) => sp,
+            .At(_, sp) => sp,
+        }
+    } else {
+        Span { line: 1, col: 1 }
+    }
+}
+
+fn store_steps(mut root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val], move new_v: Val) fails { ScriptError } {
+    if sidx >= steps.len() {
+        root = new_v
+        return
+    }
+    if sidx > 1024 { fail place_err("place path too deep", step_span_at(steps, sidx)) }
+    let sp = step_span_at(steps, sidx)
+    match move std.mem.replace(mut root, .Unit) {
+        .Arr(xs) => {
+            if steps[sidx] is .At(dpos, _) {
+                if dpos >= idx_vals.len() { root = .Arr(xs); fail place_err("index operand missing", sp) }
+                let u = step_index(idx_vals[dpos], sp)?
+                if u >= xs.len() {
+                    root = .Arr(xs)
+                    fail place_err("index out of range", sp)
+                }
+                store_steps(mut xs[u], steps, sidx + 1, idx_vals, move new_v)?
+                root = .Arr(xs)
+                return
+            }
+            root = .Arr(xs)
+            fail place_err("cannot assign field on array", sp)
+        },
+        .Obj(fs) => {
+            if steps[sidx] is .Field(key, _) {
+                let (idx, found) = map_search(fs, key)
+                if !found || idx >= fs.len() {
+                    root = .Obj(fs)
+                    fail place_err("missing key '$key'", sp)
+                }
+                store_steps(mut fs[idx].val, steps, sidx + 1, idx_vals, move new_v)?
+                root = .Obj(fs)
+                return
+            }
+            if steps[sidx] is .At(dpos, _) {
+                if dpos < idx_vals.len() && idx_vals[dpos] is .Text(ik) {
+                    let (idx, found) = map_search(fs, ik)
+                    if !found || idx >= fs.len() {
+                        root = .Obj(fs)
+                        fail place_err("missing key '$ik'", sp)
+                    }
+                    store_steps(mut fs[idx].val, steps, sidx + 1, idx_vals, move new_v)?
+                    root = .Obj(fs)
+                    return
+                }
+            }
+            root = .Obj(fs)
+            fail place_err("map assignment requires an existing string key", sp)
+        },
+        other => {
+            root = other
+            fail place_err("cannot assign through non-container value", sp)
+        },
+    }
+}
+
+pub fn place_store(mut root: Val, steps: [PlaceStep], idx_vals: [Val], move new_v: Val) fails { ScriptError } {
+    store_steps(mut root, steps, 0, idx_vals, move new_v)?
+}
+
+pub fn index_get_value(target: Val, index: Val, sp: Span) -> Val fails { ScriptError } {
+    if target is .Arr(xs) {
+        if index is .Int(n) && n >= 0 {
+            let u = n.to_u64()
+            if u < xs.len() { return xs[u].clone() }
+        }
+        fail place_err("index out of range", sp)
+    }
+    if target is .Obj(fs) {
+        if index is .Text(k) {
+            let v = map_get_cloned(fs, k)
+            if v is .Some(out) { return out }
+            fail place_err("missing key '$k'", sp)
+        }
+        fail place_err("map index must be a string", sp)
+    }
+    fail place_err("indexing requires an array or map", sp)
+}
+
+pub fn field_get_value(target: Val, key: str, sp: Span) -> Val fails { ScriptError } {
+    if target is .Obj(fs) {
+        if map_get_cloned(fs, key) is .Some(out) { return out }
+        fail place_err("missing key '$key'", sp)
+    }
+    fail place_err("field access requires a map", sp)
+}

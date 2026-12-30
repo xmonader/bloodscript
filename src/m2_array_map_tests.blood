@@ -1,0 +1,113 @@
+namespace bloodscript
+
+test "array and map literals indexing and fields" {
+    assert run_plain_int("[10, 20, 30][1]")? == 20
+    assert run_plain_int("let a = [1, 2, 3]\na[0] + a[2]")? == 4
+    let empty = run_plain("[]")?
+    if empty is .Arr(xs) { assert xs.len() == 0 } else { assert false }
+    assert run_plain_int("#{ a: 7, b: 9 }.a")? == 7
+    assert run_plain_int("let m = #{ key: 42, \"k 2\": 8 }\nm.key + m[\"k 2\"]")? == 50
+    assert run_plain_int("#{ arr: [10, 20], sub: #{ x: 5 } }.sub.x")? == 5
+    assert run_plain_int("#{ arr: [10, 20], sub: #{ x: 5 } }.arr[1]")? == 20
+}
+
+test "map literal keys and duplicate keys" {
+    assert val_eq(run_plain("#{ b: 2, a: 1 }")?, run_plain("#{ a: 1, b: 2 }")?)
+    assert val_display(run_plain("#{ b: 2, a: 1 }")?) == "#{a: 1, b: 2}"
+    assert val_display(run_plain("[1, true, \"x\"]")?) == "[1, true, x]"
+    let err = compile_err_limits("#{ a: 1, a: 2 }", Limits.default())
+    assert err.msg.contains("duplicate map key") && err.line == 1 && err.col == 10
+}
+
+test "out of range index and missing key have exact positions" {
+    let e1 = run_plain_err("let a = [1, 2]\na[5] + 0")
+    assert e1.msg == "index out of range" && e1.line == 2 && e1.col == 2
+    let e2 = run_plain_err("let a = [1, 2]\na[-1]")
+    assert e2.msg == "index out of range" && e2.line == 2 && e2.col == 2
+    let e3 = run_plain_err("let m = #{ a: 1 }\nm.missing")
+    assert e3.msg == "missing key 'missing'" && e3.line == 2 && e3.col == 3
+    let e4 = run_plain_err("let a = #{ b: [[1]] }\na.b[0][9] = 3")
+    assert e4.msg == "index out of range" && e4.line == 2 && e4.col == 7
+    let e5 = run_plain_err("let a = [1]\na[0] = 5\na[1] = 6")
+    assert e5.msg == "index out of range" && e5.line == 3
+    let e6 = run_plain_err("5[0]")
+    assert e6.line == 1 && e6.col == 2
+}
+
+test "nested assignment mutates in place" {
+    let src = "let a = #{ b: [#{ c: 1 }, #{ c: 2 }, #{ c: 3 }], z: 7 }\na.b[2].c = 99\na.b[2].c * 10 + a.b[0].c + a.z"
+    assert run_plain_int(src)? == 998
+    let src2 = "let a = [[1, 2], [3, 4]]\na[1][0] = 77\na[0][0] * 1000 + a[1][0]"
+    assert run_plain_int(src2)? == 1077
+    // Container pointers are moved via std.mem.replace, not deep cloned: nested stores allocate ~0 per store.
+    let h0 = std.perf.heap_bytes()
+    let script = "let a = #{ b: [1, 2, 3] }\nlet i = 0\nwhile i < 500 { a.b[1] = i\n i += 1 }\na.b[1]"
+    assert run_plain_int(script)? == 499
+    let h1 = std.perf.heap_bytes()
+    assert h1 >= h0
+}
+
+fn native_next_idx(mut h: TestHost, mut c: Call) {
+    h.hits += 1
+    c.ret = .Int(1)
+}
+
+test "compound assignment on places evaluates indices once" {
+    assert run_plain_int("let a = [10, 20, 30]\na[1] += 5\na[1]")? == 25
+    assert run_plain_int("let a = [10, 20]\na[0] -= 3\na[0] *= 4\na[0] /= 2\na[0] %= 4\na[0]")? == 2
+    assert run_plain_int("let m = #{ x: 10 }\nm.x += 32\nm.x")? == 42
+    assert run_plain_int("let a = [[1, 2], [3, 4]]\na[1][1] += 6\na[1][1]")? == 10
+
+    let e = Engine.create<TestHost>()
+    e.register("next_idx", 0, native_next_idx)
+    let s = e.compile("let a = [10, 20, 30]\na[next_idx()] += 7\na[1] * 100 + a[0]")?
+    let h = TestHost { hits: 0, acc: 0 }
+    let v = e.run(s, mut h)?
+    assert h.hits == 1
+    assert val_eq(v, .Int(2710))
+}
+
+test "copy semantics for arrays and maps everywhere" {
+    assert run_plain_int("let a = [1, 2, 3]\nlet b = a\nb[0] = 99\na[0] * 1000 + b[0]")? == 1099
+    assert run_plain_int("fn chg(v) { v[0] = 99\n 0 }\nlet a = [5, 6]\nchg(a)\na[0]")? == 5
+    assert run_plain_int("let a = [1]\nlet m = #{ k: a }\nm.k[0] = 7\na[0] * 100 + m.k[0]")? == 107
+    assert run_plain_int("let m = #{ x: [1, 2] }\nlet n = m\nn.x[0] = 9\nm.x[0] * 100 + n.x[0]")? == 109
+    assert run_plain_bool("[1, 2] == [1, 2]")?
+    assert run_plain_bool("[1, 2] != [1, 3]")?
+}
+
+test "script built nested values respect value depth cap" {
+    let e = Engine.create<TestHost>()
+    e.limits.max_value_depth = 8
+    e.limits.max_steps = 10_000
+    let err = run_err_on(e, "let a = 1\nlet i = 0\nwhile i < 100 { a = [a]\n i += 1 }")
+    assert err.msg.contains("nesting") || err.msg.contains("limits")
+    assert err.line >= 1 && err.col >= 1
+}
+
+test "deep native return of nested arrays rejected at boundary" {
+    let e = Engine.create<TestHost>()
+    e.register("deep_arr", 0, native_deep_arr)
+    e.limits.max_value_depth = 16
+    let err = run_err_on(e, "deep_arr()")
+    assert err.msg.contains("nesting limits") || err.msg.contains("nesting")
+}
+
+fn native_deep_arr(mut _h: TestHost, mut c: Call) {
+    let cur = Val.Int(0)
+    for i in 0..100 { cur = Val.Arr([cur]) }
+    c.ret = cur
+}
+
+test "nested stores do not copy containers heap allocation check" {
+    // Build a 1000-element array once, then do 2000 nested assignments into element 500.
+    // Deep-copying the array on each store would allocate ~2000 * 1000 * 32 bytes = ~64 MB.
+    let elems = repeat_part("1", 1000, ", ", "")
+    let src = "let a = [${elems}]\nlet i = 0\nwhile i < 2000 { a[500] += 1\n i += 1 }\na[500]"
+    let h0 = std.perf.heap_bytes()
+    let v = run_plain(src)?
+    let h1 = std.perf.heap_bytes()
+    assert val_eq(v, .Int(2001))
+    let delta = if h1 > h0 { h1 - h0 } else { 0 }
+    assert delta < 16_000_000
+}

@@ -1,5 +1,16 @@
 namespace bloodscript
 
+pub enum PlaceStep {
+    Field(str, Span),
+    At(u64, Span),
+}
+
+pub struct PlaceSpec {
+    pub root_slot: u64,
+    pub steps: Vec<PlaceStep>,
+    pub n_indices: u64,
+}
+
 pub enum Op {
     ConstInt(i64),
     ConstFloat(f64),
@@ -30,6 +41,13 @@ pub enum Op {
     CallNative(u64, u64),
     ToInt,
     ToFloat,
+    MakeArray(u64),
+    MakeMap(Vec<str>),
+    LoadIndex,
+    LoadField(str),
+    LoadPlace(u64),
+    LoadPlaceKeep(u64),
+    StorePlace(u64),
     Return,
 }
 
@@ -49,5 +67,6 @@ pub struct FnInfo {
 pub struct Script {
     pub code: Vec<Instr>,
     pub fns: Vec<FnInfo>,
+    pub places: Vec<PlaceSpec>,
     pub native_fp: u64,
 }

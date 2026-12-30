@@ -53,10 +53,6 @@ fn expr_height_at(p: Parser, id: u64) -> u64 {
     if id < p.exprs.len() { p.exprs[id].height } else { 1 }
 }
 
-fn expr_span(p: Parser, id: u64) -> Span {
-    if id < p.exprs.len() { p.exprs[id].span } else { Span { line: 1, col: 1 } }
-}
-
 fn stmts_height(p: Parser, stmts: [u64]) -> u64 {
     let h: u64 = 0
     for i in 0..stmts.len() {
@@ -70,16 +66,26 @@ fn max2(a: u64, b: u64) -> u64 {
     if a > b { a } else { b }
 }
 
+fn args_height(p: Parser, args: [u64]) -> u64 {
+    let h: u64 = 0
+    for i in 0..args.len() { h = max2(h, expr_height_at(p, args[i])) }
+    h
+}
+
 fn expr_kind_height(p: Parser, kind: ExprKind) -> u64 {
     match kind {
         .Unary(_, a) => expr_height_at(p, a) + 1,
         .Binary(_, l, r) => max2(expr_height_at(p, l), expr_height_at(p, r)) + 1,
-        .Assign(_, v) => expr_height_at(p, v) + 1,
-        .Call(_, args) => {
+        .Assign(t, v, _) => max2(expr_height_at(p, t), expr_height_at(p, v)) + 1,
+        .Call(_, args) => args_height(p, args) + 1,
+        .ArrayLit(elems) => args_height(p, elems) + 1,
+        .MapLit(entries) => {
             let h: u64 = 0
-            for i in 0..args.len() { h = max2(h, expr_height_at(p, args[i])) }
+            for i in 0..entries.len() { h = max2(h, expr_height_at(p, entries[i].val)) }
             h + 1
         },
+        .Index(t, ix) => max2(expr_height_at(p, t), expr_height_at(p, ix)) + 1,
+        .Field(t, _) => expr_height_at(p, t) + 1,
         .If(cond, tb, eb) => {
             let t = max2(expr_height_at(p, cond), stmts_height(p, tb))
             max2(t, stmts_height(p, eb)) + 1
@@ -147,6 +153,16 @@ fn bin_info(kind: TokenKind) -> Option<(BinOp, u64)> {
     }
 }
 
+fn is_assign_target(p: Parser, id: u64) -> bool {
+    if id >= p.exprs.len() { return false }
+    match p.exprs[id].kind {
+        .Var(_) => true,
+        .Index(_, _) => true,
+        .Field(_, _) => true,
+        _ => false,
+    }
+}
+
 fn parse_expr(mut p: Parser) -> u64 fails { ScriptError } {
     p_enter(mut p)?
     let out = parse_assign(mut p)?
@@ -171,25 +187,18 @@ fn parse_assign(mut p: Parser) -> u64 fails { ScriptError } {
         .None
     }
     if t.kind == TokenKind.Assign {
-        let name = match p.exprs[lhs].kind {
-            .Var(n) => n.clone(),
-            _ => fail err_at("invalid assignment target", t.span),
-        }
+        if !is_assign_target(p, lhs) { fail err_at("invalid assignment target", t.span) }
         let _ = p_bump(mut p)
         p_skip_nl(mut p)
         let rhs = parse_expr(mut p)?
-        return add_expr(mut p, ExprKind.Assign(name, rhs), t.span)?
+        return add_expr(mut p, ExprKind.Assign(lhs, rhs, .None), t.span)?
     }
     if compound is .Some(op) {
-        let name = match p.exprs[lhs].kind {
-            .Var(n) => n.clone(),
-            _ => fail err_at("invalid assignment target", t.span),
-        }
+        if !is_assign_target(p, lhs) { fail err_at("invalid assignment target", t.span) }
         let _ = p_bump(mut p)
         p_skip_nl(mut p)
         let rhs = parse_expr(mut p)?
-        let bin = add_expr(mut p, ExprKind.Binary(op, lhs, rhs), t.span)?
-        return add_expr(mut p, ExprKind.Assign(name, bin), t.span)?
+        return add_expr(mut p, ExprKind.Assign(lhs, rhs, compound), t.span)?
     }
     lhs
 }
@@ -246,10 +255,10 @@ fn parse_unary_body(mut p: Parser) -> u64 fails { ScriptError } {
         let arg = parse_unary(mut p)?
         return add_expr(mut p, ExprKind.Unary(UnOp.Not, arg), t.span)?
     }
-    parse_primary(mut p)?
+    parse_postfix(mut p)?
 }
 
-fn parse_call_args(mut p: Parser) -> Vec<u64> fails { ScriptError } {
+fn parse_expr_list(mut p: Parser) -> Vec<u64> fails { ScriptError } {
     let args: Vec<u64> = []
     p_skip_nl(mut p)
     if p_is(p, TokenKind.RParen) {
@@ -269,6 +278,59 @@ fn parse_call_args(mut p: Parser) -> Vec<u64> fails { ScriptError } {
     }
     let _ = p_expect(mut p, TokenKind.RParen, "')' after arguments")?
     args
+}
+
+fn parse_array_lit(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
+    let elems: Vec<u64> = []
+    p_skip_nl(mut p)
+    if p_is(p, TokenKind.RBracket) {
+        let _ = p_bump(mut p)
+        return add_expr(mut p, ExprKind.ArrayLit(elems), sp)?
+    }
+    loop {
+        elems.push(parse_expr(mut p)?)
+        p_skip_nl(mut p)
+        if p_is(p, TokenKind.Comma) {
+            let _ = p_bump(mut p)
+            p_skip_nl(mut p)
+            if p_is(p, TokenKind.RBracket) { break }
+        } else {
+            break
+        }
+    }
+    let _ = p_expect(mut p, TokenKind.RBracket, "']' after array elements")?
+    add_expr(mut p, ExprKind.ArrayLit(elems), sp)?
+}
+
+fn parse_map_lit(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
+    let entries: Vec<MapLitEntry> = []
+    p_skip_nl(mut p)
+    if p_is(p, TokenKind.RBrace) {
+        let _ = p_bump(mut p)
+        return add_expr(mut p, ExprKind.MapLit(entries), sp)?
+    }
+    loop {
+        p_skip_nl(mut p)
+        let kt = p_bump(mut p)
+        let key = match kt.kind {
+            .Ident(nm) => { nm.clone() },
+            .Str(s) => { s.clone() },
+            _ => fail err_at("expected map key (identifier or string)", kt.span),
+        }
+        let _ = p_expect(mut p, TokenKind.Colon, "':' after map key")?
+        let val = parse_expr(mut p)?
+        entries.push(MapLitEntry { key: key, val: val, span: kt.span })
+        p_skip_nl(mut p)
+        if p_is(p, TokenKind.Comma) {
+            let _ = p_bump(mut p)
+            p_skip_nl(mut p)
+            if p_is(p, TokenKind.RBrace) { break }
+        } else {
+            break
+        }
+    }
+    let _ = p_expect(mut p, TokenKind.RBrace, "'}' after map entries")?
+    add_expr(mut p, ExprKind.MapLit(entries), sp)?
 }
 
 fn parse_block(mut p: Parser) -> (Vec<u64>, Span) fails { ScriptError } {
@@ -328,6 +390,27 @@ fn parse_if_inner(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
     add_expr(mut p, ExprKind.If(cond, then_b, else_b), sp)?
 }
 
+fn parse_postfix(mut p: Parser) -> u64 fails { ScriptError } {
+    let base = parse_primary(mut p)?
+    loop {
+        let t = p_peek(p)
+        if t.kind == TokenKind.LBracket {
+            let _ = p_bump(mut p)
+            p_skip_nl(mut p)
+            let ix = parse_expr(mut p)?
+            let _ = p_expect(mut p, TokenKind.RBracket, "']' after index")?
+            base = add_expr(mut p, ExprKind.Index(base, ix), t.span)?
+        } else if t.kind == TokenKind.Dot {
+            let _ = p_bump(mut p)
+            let (fname, fspan) = p_ident(mut p)?
+            base = add_expr(mut p, ExprKind.Field(base, fname), fspan)?
+        } else {
+            break
+        }
+    }
+    base
+}
+
 fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
     p_skip_nl(mut p)
     let t = p_bump(mut p)
@@ -343,7 +426,7 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
     if t.kind is .Ident(name) {
         if p_is(p, TokenKind.LParen) {
             let _ = p_bump(mut p)
-            let args = parse_call_args(mut p)?
+            let args = parse_expr_list(mut p)?
             return add_expr(mut p, ExprKind.Call(name.clone(), args), t.span)?
         }
         return add_expr(mut p, ExprKind.Var(name.clone()), t.span)?
@@ -357,6 +440,12 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
         let inner = parse_expr(mut p)?
         let _ = p_expect(mut p, TokenKind.RParen, "')'")?
         return inner
+    }
+    if t.kind == TokenKind.LBracket {
+        return parse_array_lit(mut p, t.span)?
+    }
+    if t.kind == TokenKind.HashBrace {
+        return parse_map_lit(mut p, t.span)?
     }
     if t.kind == TokenKind.If {
         return parse_if_body(mut p, t.span)?

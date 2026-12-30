@@ -38,6 +38,13 @@ pub enum TokenKind {
     LBrace,
     RBrace,
     Comma,
+    Dot,
+    DotDot,
+    DotDotEq,
+    LBracket,
+    RBracket,
+    Colon,
+    HashBrace,
     Let,
     If,
     Else,
@@ -229,6 +236,30 @@ fn lex_at(src: str, start_line: u64, start_col: u64) -> Vec<Token> fails { Scrip
             }
             continue
         }
+        if b == '#' && byte_at(src, i + 1) == '{' {
+            tokens.push(Token { kind: .HashBrace, span: span })
+            i += 2
+            col += 2
+            continue
+        }
+        if b == '.' {
+            if byte_at(src, i + 1) == '.' {
+                if byte_at(src, i + 2) == '=' {
+                    tokens.push(Token { kind: .DotDotEq, span: span })
+                    i += 3
+                    col += 3
+                } else {
+                    tokens.push(Token { kind: .DotDot, span: span })
+                    i += 2
+                    col += 2
+                }
+            } else {
+                tokens.push(Token { kind: .Dot, span: span })
+                i += 1
+                col += 1
+            }
+            continue
+        }
         if b == '"' {
             let (text, next_i, next_line, next_col) = scan_string(src, tok_line, tok_col, i + 1, line, col + 1)?
             i = next_i
@@ -299,6 +330,12 @@ fn lex_at(src: str, start_line: u64, start_col: u64) -> Vec<Token> fails { Scrip
             .RBrace
         } else if b == ',' {
             .Comma
+        } else if b == '[' {
+            .LBracket
+        } else if b == ']' {
+            .RBracket
+        } else if b == ':' {
+            .Colon
         } else {
             fail ScriptError { msg: "unexpected character in source", line: tok_line, col: tok_col }
         }
