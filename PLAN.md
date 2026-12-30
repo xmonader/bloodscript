@@ -122,7 +122,7 @@ Each ends with `blood check`, `blood lint` and `blood test` clean.
 6. **Library and docs.** Built-ins, REPL, golden example programs as in `bloodscm`, a guide, and
    benchmarks against `pkg/lua`.
 
-Later: script modules, optional optimiser passes, `lsp`.
+Later: optional optimiser passes and `lsp` (script modules are delivered in milestone 6).
 
 ## Risks
 
@@ -459,7 +459,7 @@ every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_dep
      and after `blood pkg lock` passes `blood check` and `blood test` in an external package (`caps: []` for the
      dep). Bare `blood pkg add github:xmonader/bloodscript` without `--branch`/`--tag`/`--rev` is refused by `blood pkg` (`requires a revision selector`). Root `package.blood` has `src: "src"` so workspace membership of `cli`, `examples/embed`, etc. does
      not pull examples or CLI into consumers. Doc code blocks in `docs/embedding.md` are verified verbatim by
-     extracting all 8 `blood` blocks into standalone package files and running `blood check` and `blood test`.
+     extracting every `blood` block into standalone package files and running `blood check` and `blood test`.
 
 11. Container memory byte cache and step-cost rules (round-4 Part 1):
    - Design choice: keep `Val` variants unchanged (`Val.Arr(Vec<Val>)`, `Val.Obj(Vec<MapField>)`) so the public
@@ -678,25 +678,14 @@ What works now (tested across the workspace including `spikes/embedding` and ben
 - Benchmark suite in `bench/` (`blood bench`) compared with pure-Blood `pkg/lua`; sorted-Vec map choice
   benchmarked and justified. `README.md` documents usage.
 
-Known gaps (not in milestone 2, deferred to milestones 3–6):
-
-- Milestone 3 and milestone 4 features are delivered (see the Milestone 3 and Milestone 4 sections).
-- No labelled `break`/`continue`; `for` iterates arrays and
-  integer ranges, not map keys directly (use `m.keys()` with `for`). Maps have string keys only.
-- Built-ins beyond the required list (e.g. higher-order `map`/`filter`/`sort`, numeric library) are not
-  added yet (library milestone 6); method calls to user natives or script functions pass receiver by value.
-- Move-on-last-use is deliberately conservative (only non-loop top-level statements, Var name count 1 in
-  remaining statements); other copies remain value copies via `LoadLocal` cloning.
-- Property/fuzz testing (`blood test --fuzz`) and hostile-input fuzzing of lexer/parser/compiler are
-  milestone 5 (milestone 4 embedding APIs are delivered below). CLI REPL and golden example programs
-  (beyond `examples/embed`) are milestone 6.
-- Method syntax for registered natives and script functions exists by value; only VM built-ins write
-  mutations back through a place reference.
+Historical milestone-2 deferrals are all closed by milestones 3–6 (labelled loops, map iteration, HOF and
+numeric library, fuzzing, REPL and examples are all delivered). Still-true design choices: maps have string
+keys only; user/native method sugar passes the receiver by value; move-on-last-use is conservative.
 
 ### Milestone 3 (control and errors): done, review hardening applied
 
-What works now (145 tests passing across the workspace including `cli`, `bench` parity and
-`spikes/embedding`; `blood check`, `blood lint` and `blood test` clean):
+Delivered features (verified by workspace tests across the library, `cli`, `bench` parity and
+`spikes/embedding`, with `blood check`, `blood lint` and `blood test` clean):
 
 - Closures `{ x => ... }`, `{ a, b => ... }`, `{ => ... }` with value capture at creation, nested and multi-level
   captures, closures stored in variables/arrays/maps, passed and returned; named functions as values;
@@ -724,18 +713,11 @@ Review Part 1 hardening also completed in this round (each with regression tests
   loops hit the default step limit in well under a second.
 - Leaf missing map keys insert on `=`; exact mixed `i64`/`f64` `==`/`!=` and orderings without 2^53 rounding;
   strict non-trapping `to_int`; overflow-safe inclusive `..=` ranges; `loop` as an expression with
-  `break value`; strings quoted and escaped inside container display; built-in name collision compile
-  error; CLI `--max-steps N` and `max_source_len`.
+  `break value`; strings quoted and escaped inside container display; built-in name collision rule for
+  `const` (user `fn` shadowing on free calls was added in round 7); CLI `--max-steps N` and `max_source_len`.
 
-Known gaps after milestone 3 (embedding gaps now closed by milestone 4 below):
-- Higher-order methods iterate snapshot copies and are pure with respect to the input array (mutations
-  inside callbacks via captures do not write back to outer variables because captures are by value).
-- Native/script method sugar `x.f(y)` outside built-ins passes the receiver by value (only VM built-ins on
-  place receivers mutate through a place reference).
-- Property/fuzz campaign (`blood test --fuzz` hostile lexer/parser/compiler runs) and formal fuzzing
-  harnesses are milestone 5 hardening work; manual hostile-limit and 15,000-script fuzz checks plus the
-  regression suites pass. `to_int` on NaN/inf/out-of-range is a catchable runtime error by design.
-- REPL and golden example programs are milestone 6.
+Milestone-3 embedding, fuzzing and REPL gaps were closed in milestones 4–6. Remaining HOF and method-sugar
+semantics are listed once in the current tradeoffs section below.
 
 ### Milestone 4 (embedding): done, third-review hardening applied
 
@@ -765,7 +747,7 @@ that failed before the fix (internal `Vm.work_units` container-slot walk counter
   closure parameter list (`{ => ...` or `ident (, ident)* =>`); `{ => { c += 1` newline `c } }` now works and
   returns 1. `{ }` evaluates to unit `()`.
 
-What works now (173 workspace tests passing in `blood test`, plus 8 doc-block tests verified separately):
+Delivered features (verified by workspace `blood test` suites and doc-block tests):
 
 - Pure and `Host` service natives mixed in one script (`run_with_host`, `needs { bloodscript.Host }`); host
   service errors and `c.err` errors catchable at exact call-site line/column; limit errors never catchable.
@@ -784,18 +766,9 @@ What works now (173 workspace tests passing in `blood test`, plus 8 doc-block te
 - Library usable as Git dependency via `blood pkg add github:xmonader/bloodscript --branch main` (selector required by Blood; tested against GitHub
   `branch: "main"` and locally against a commit SHA `file://` URL with `blood pkg lock`/`check`/`test`).
 
-Historical gaps recorded at milestone 4 completion (milestone 5 and 6 later delivered below):
+Fuzzing, REPL and golden example gaps recorded at milestone 4 completion were delivered in milestones 5 and 6.
 
-- Formal fuzzing campaign (`blood test --fuzz` hostile lexer/parser/compiler seeds, `Verify` properties) is
-  milestone 5. Hard depth, memory, string, parameter, argument, slot and source limits exist and are tested.
-- CLI REPL (built on `Scope`) and full standard-library polish / golden example programs are milestone 6
-  (built-ins and higher-order methods from milestones 2–3 are present; `examples/embed` is a rules engine,
-  not a golden teaching set). `cli/` runs files and `-e EXPR` only.
-- Non-capturing top-level `fn` declarations (global or in a `Scope`) do not close over top-level `let` global
-  slots; closures stored in globals (`let f = { ... }`) or parameters/constants provide captured state.
-  Handle method sugar requires a registered native with matching `argc + 1` arity at compile time.
-
-### Milestone 5 (hardening): done (milestone 6 not started)
+### Milestone 5 (hardening): done
 
 - Part 1 round-4 fixes landed before milestone 5 work (`dd1f72e`): parallel frame byte caches
   `slot_bytes`/`stack_bytes` keep `val_mem` O(1) at slot/stack ops; local array push direct fast path;
@@ -819,13 +792,8 @@ Historical gaps recorded at milestone 4 completion (milestone 5 and 6 later deli
 - Display of `$` inside nested strings now uses `$$` escaping; re-parsing a displayed array or map
   yields an equal `Val` (top-level string display still raw per Decision 6).
 
-Historical gaps recorded at milestone 5 completion (milestone 6 delivered below):
-
-- CLI REPL and milestone-6 library polish and golden example set are not started. `cli/` runs a file or
-  `-e EXPR` (with `--max-steps` / `--max-memory`) and has no interactive REPL yet.
-- Non-capturing top-level `fn` functions still cannot read top-level `let` slots (by design); closures in
-  globals capture. Handle methods use registered native sugar by value. Sorted-map inserts shift in O(n)
-  real moves (`O(n/64)` charged shift steps), a documented tradeoff of hash-flood-free maps.
+REPL and milestone-6 library gaps recorded at milestone 5 completion were delivered in milestone 6; the CLI
+runs files, `-e EXPR`, stdin, scripts with shebangs and an interactive/piped REPL.
 
 ### Part 1 round-6 regression fixes (fib12 calls and stack trace attribution)
 
@@ -1019,8 +987,9 @@ Historical gaps recorded at milestone 5 completion (milestone 6 delivered below)
 - Docs delivered: one-screen `README.md` with Apache-2.0 license note, install/embed/run steps; `docs/tutorial.md`,
   `docs/language.md` (complete reference with EBNF grammar), `docs/stdlib.md`, updated `docs/security.md` and
   `docs/embedding.md` (including exact Git `Dep` manifest and `blood pkg add` command). `scripts/check_docs.py`
-  compiles and tests all **11** `blood` blocks (`docs/embedding.md` + `README.md`) and executes all **18** `bs`
-  blocks paired with `out` blocks asserting exact stdout and exit code 0, and runs in `make check`.
+  compiles and tests all **11** `blood` blocks (`docs/embedding.md` + `README.md`), executes all **18** `bs`
+  blocks paired with `out` blocks asserting exact stdout and exit code 0, and runs all **3** `sh` blocks
+  against the built CLI asserting exact output; it runs in `make check`.
 - **License: Apache-2.0** — decided and committed in `LICENSE`. No open license question remains.
 - `make install` builds release CLI and installs `~/.local/bin/bloodscript`; tested `bloodscript --version` and
   direct execution of a `#!/usr/bin/env bloodscript` script through `PATH`.
@@ -1049,7 +1018,10 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
 - `import` is top-level only (static module graph resolved at compile time); modules run once per script run,
   not cached across separate `Engine.run` invocations of the same `Script`. Module `fn`s compile as closure
   units inside their module wrapper (so calls to sibling module functions go through closure values rather
-  than global direct-call slots). Plain script top-level `fn`s still do not read top-level `let` locals by design.
+  than global direct-call slots). Plain script top-level `fn`s still do not read top-level `let` locals by design (use `const`, parameters or closures).
+- Higher-order methods iterate snapshot copies and leave their input array unchanged; closure captures are by
+  value at creation, so callback reassignment does not write back to outer variables. Native/user `x.f(y)`
+  method sugar passes the receiver by value (handle methods additionally require a matching registered native arity).
 - `<<=` and `>>=` compound assignment tokens are not included (use `x = x << n`); `&=`, `|=`, `^=` are included.
   Block comments `/* ... */` are not supported (comments are `//` to end of line).
 - `group_by` requires a callback returning string keys (maps have string keys only). `flatten` is one-level
@@ -1155,3 +1127,13 @@ numbers were 123,594 ns vs 82,099 ns (`1.51x` full suite) and 108,524 ns vs 80,5
 - Lexer guidance errors: `"""` fails at first quote with "use backticks (`...`) for multi-line strings, not
   triple quotes"; adjacent `**` fails at first star with "operator '**' is not supported; use pow(a, b)".
   Removed the 6 round-7 `needless_clone` lint advice instances (compiler and capture tests).
+
+### Round-8 follow-up notes
+
+- Replaced the four wall-clock test assertions in `src/p3_step_charges_tests.blood` and
+  `src/part1_ast_params_tests.blood` with deterministic step-limit, work-growth (2k vs 4k ratios) and exact
+  cap-position checks; removed wall-clock pass/fail checks from `scripts/hostile_smoke.py` (subprocess
+  timeouts remain generous hang guards only).
+- Module cycle and nested syntax errors now use clean relative/user-typed display paths and print the full
+  cycle chain; missing-module messages list each tried path once. Lexer gives targeted hints for triple-quote
+  strings and `**`. Cleaned stale deferral notes above and added the project website link to `README.md`.

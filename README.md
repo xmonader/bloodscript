@@ -5,6 +5,8 @@ Scripts compile to bytecode and run on a resumable stack VM with its own frame s
 grow the host stack, and CPU, memory, call depth, string size and source size limits are enforced before
 work is done. License: **Apache-2.0** (see `LICENSE`).
 
+Website and live playground: https://xmonader.github.io/bloodscript/
+
 - Rich language: `i64`, `f64`, bool, unit, UTF-8 strings, arrays, maps, closures, higher-order methods,
   `match`, `throw`/`try/catch`, `const`, labels, bit operations, string slicing and string interpolation.
 - Standard library and JSON: string, array, map, numeric and JSON built-ins, all step- and memory-charged.
