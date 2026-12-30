@@ -30,6 +30,14 @@ run_job() {
     return 0
 }
 
+# Build the shared CLI binary once before parallel wave 1 jobs so hostile timing and Python checks
+# do not contend on three duplicate Blood builds at the same time.
+SHARED_BIN="$ROOT/.work/bs-check"
+if ! blood build bloodscript_cli.main -o "$SHARED_BIN"; then
+    echo "make check: failed to build CLI binary" >&2
+    exit 1
+fi
+
 echo "== wave 1: parallel check, lint, tests, fuzz and seed sweeps, hostile smoke, CLI integration, 33 golden examples =="
 run_job check blood check &
 P1=$!
@@ -41,11 +49,11 @@ run_job fuzz blood test --fuzz "${FUZZ_CANDIDATES:-200}" -k "tape fuzz" &
 P4=$!
 run_job seeds bash -c "blood test --seeds 100 -k 'compiler and VM fuzz' && blood test --seeds 100 -k 'random pause and resume' && blood test --seeds 100 -k 'displayed containers parse back'" &
 P5=$!
-run_job hostile bash -c "blood build bloodscript_cli.main -o .work/bs-check && python3 scripts/hostile_smoke.py .work/bs-check" &
+run_job hostile python3 scripts/hostile_smoke.py "$SHARED_BIN" &
 P6=$!
-run_job cli_it bash -c "blood build bloodscript_cli.main -o .work/bs-cli-check && python3 scripts/cli_integration.py .work/bs-cli-check" &
+run_job cli_it python3 scripts/cli_integration.py "$SHARED_BIN" &
 P7=$!
-run_job examples bash -c "blood build bloodscript_cli.main -o .work/bs-examples-check && python3 scripts/verify_examples.py .work/bs-examples-check" &
+run_job examples python3 scripts/verify_examples.py "$SHARED_BIN" &
 P8=$!
 
 FAIL=0
