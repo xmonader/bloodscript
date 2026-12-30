@@ -135,6 +135,24 @@ Later: script modules, optional optimiser passes, `lsp`.
 
 1. Syntax is Blood-like, not Rhai-compatible.
 2. Closures capture by value; there is no garbage collector.
+3. Milestone 2 numeric rules (`f64` alongside `i64`):
+   - Literals: digits with a fractional part (`1.5`, `0.25`) or exponent (`1e3`, `2.5e-1`). A `.` must be
+     followed by a digit to belong to a float, so `0..n` stays an integer range start. Unparseable or
+     out-of-range float literals fail with a positioned script error.
+   - Int/float mixing in `+ - * / %` and `< <= > >=`: allowed, promoting the `i64` operand to `f64`
+     (integers above 2^53 lose precision when promoted in a mixed expression). Two `i64` operands always
+     stay integer for arithmetic and exact `i64` comparison.
+   - Division and remainder: `i64 / i64` is truncating checked integer division and `i64 % i64` is checked
+     integer remainder (`division by zero` and `MIN / -1` are script errors). Division or remainder with
+     any `f64` operand is IEEE-754 floating point: `x / 0.0` gives `±inf`, `0.0 / 0.0` gives `NaN`, and
+     float `% 0.0` gives `NaN` without trapping. Float overflow to infinity is IEEE `inf`, not an error.
+     Integer overflow and integer `MIN % -1` remain script errors.
+   - NaN and comparisons: `< <= > >=` with a `NaN` operand are all `false` (IEEE). `==` and `!=` use strict
+     value equality: types must match (`1 == 1.0` is `false`, `1 != 1.0` is `true`), `Float` uses IEEE `==`
+     so `NaN == NaN` is `false` and `NaN != NaN` is `true`, and containers compare element-wise.
+   - Float to int conversion (`to_int(x)` free function, and `x.to_int()` method) truncates toward zero,
+     saturates to `i64` range (`±inf` become `i64` bounds) and maps `NaN` to `0` using Blood's `f64.to_i64()`,
+     which never traps. `to_float` converts `i64` to `f64` and passes `f64` through.
 
 ## Status
 

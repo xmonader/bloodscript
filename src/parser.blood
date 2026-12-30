@@ -337,6 +337,7 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
         }
         return add_expr(mut p, ExprKind.Int(u.to_i64()), t.span)?
     }
+    if t.kind is .Float(f) { return add_expr(mut p, ExprKind.Float(f), t.span)? }
     if t.kind is .Bool(b) { return add_expr(mut p, ExprKind.Bool(b), t.span)? }
     if t.kind is .Str(s) { return add_expr(mut p, ExprKind.Str(s.clone()), t.span)? }
     if t.kind is .Ident(name) {

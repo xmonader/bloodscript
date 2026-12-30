@@ -142,10 +142,29 @@ fn bin_arith(op: BinOp, a: Val, b: Val, sp: Span) -> Val fails { ScriptError } {
         if op == BinOp.Ge { return .Bool(x >= y) }
         fail vm_err("invalid integer operator", sp)
     }
-    if op == BinOp.Lt || op == BinOp.Le || op == BinOp.Gt || op == BinOp.Ge {
-        fail vm_err("comparison requires two integers", sp)
+    let fa = val_as_f64(a)
+    let fb = val_as_f64(b)
+    if fa is .Some(xf) && fb is .Some(yf) {
+        if op == BinOp.Add { return .Float(xf + yf) }
+        if op == BinOp.Sub { return .Float(xf - yf) }
+        if op == BinOp.Mul { return .Float(xf * yf) }
+        if op == BinOp.Div { return .Float(xf / yf) }
+        if op == BinOp.Rem { return .Float(xf % yf) }
+        if op == BinOp.Lt { return .Bool(xf < yf) }
+        if op == BinOp.Le { return .Bool(xf <= yf) }
+        if op == BinOp.Gt { return .Bool(xf > yf) }
+        if op == BinOp.Ge { return .Bool(xf >= yf) }
     }
-    fail vm_err("arithmetic requires two integers", sp)
+    if op == BinOp.Lt || op == BinOp.Le || op == BinOp.Gt || op == BinOp.Ge {
+        fail vm_err("comparison requires integers or floats", sp)
+    }
+    fail vm_err("arithmetic requires integers or floats", sp)
+}
+
+fn val_as_f64(v: Val) -> Option<f64> {
+    if v is .Int(n) { return .Some(n.to_f64()) }
+    if v is .Float(f) { return .Some(f) }
+    .None
 }
 
 fn add_values(mut vm: Vm, a: Val, b: Val, sp: Span) -> Val fails { ScriptError } {
@@ -177,6 +196,7 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
         vm.frames[ti].ip = ip + 1
         match script.code[ip].op {
             .ConstInt(n) => push_val(mut vm, .Int(n), sp)?,
+            .ConstFloat(f) => push_val(mut vm, .Float(f), sp)?,
             .ConstBool(b) => push_val(mut vm, .Bool(b), sp)?,
             .ConstStr(s) => {
                 if s.len() > vm.max_string_len { fail vm_err("string length limit exceeded", sp) }
@@ -263,8 +283,10 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 if v is .Int(n) {
                     let r = n.checked_neg() catch { std.Overflow {} => fail vm_err("integer overflow", sp) }
                     push_val(mut vm, .Int(r), sp)?
+                } else if v is .Float(f) {
+                    push_val(mut vm, .Float(-f), sp)?
                 } else {
-                    fail vm_err("unary '-' requires an integer", sp)
+                    fail vm_err("unary '-' requires an integer or float", sp)
                 }
             },
             .Not => {
@@ -342,6 +364,26 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                     if dst < args.len() { args[dst] = arg }
                 }
                 return .HostCall(ni, args, sp)
+            },
+            .ToInt => {
+                let v = pop_val(mut vm, sp)?
+                if v is .Int(n) {
+                    push_val(mut vm, .Int(n), sp)?
+                } else if v is .Float(f) {
+                    push_val(mut vm, .Int(f.to_i64()), sp)?
+                } else {
+                    fail vm_err("to_int requires a number", sp)
+                }
+            },
+            .ToFloat => {
+                let v = pop_val(mut vm, sp)?
+                if v is .Int(n) {
+                    push_val(mut vm, .Float(n.to_f64()), sp)?
+                } else if v is .Float(f) {
+                    push_val(mut vm, .Float(f), sp)?
+                } else {
+                    fail vm_err("to_float requires a number", sp)
+                }
             },
             .Return => {
                 let ret = if vm.frames[ti].stack.len() > 0 { pop_val(mut vm, sp)? } else { Val.Unit }

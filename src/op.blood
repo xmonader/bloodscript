@@ -2,6 +2,7 @@ namespace bloodscript
 
 pub enum Op {
     ConstInt(i64),
+    ConstFloat(f64),
     ConstBool(bool),
     ConstStr(str),
     ConstUnit,
@@ -27,6 +28,8 @@ pub enum Op {
     Pop,
     CallScript(u64),
     CallNative(u64, u64),
+    ToInt,
+    ToFloat,
     Return,
 }
 

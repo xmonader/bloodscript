@@ -9,6 +9,7 @@ pub struct Span {
 @derive(Eq)
 pub enum TokenKind {
     Int(u64),
+    Float(f64),
     Str(str),
     Ident(str),
     Bool(bool),
@@ -134,11 +135,15 @@ fn scan_string(src: str, tok_line: u64, tok_col: u64, i0: u64, line0: u64, col0:
 }
 
 pub fn lex(src: str) -> Vec<Token> fails { ScriptError } {
+    lex_at(src, 1, 1)?
+}
+
+fn lex_at(src: str, start_line: u64, start_col: u64) -> Vec<Token> fails { ScriptError } {
     let tokens: Vec<Token> = []
     let n = src.len()
     let i: u64 = 0
-    let line: u64 = 1
-    let col: u64 = 1
+    let line: u64 = start_line
+    let col: u64 = start_col
     while i < n {
         let b = byte_at(src, i)
         if b == ' ' || b == '\t' {
@@ -187,12 +192,41 @@ pub fn lex(src: str) -> Vec<Token> fails { ScriptError } {
             while i < n && is_digit(byte_at(src, i)) {
                 i += 1
             }
+            let is_float = false
+            if byte_at(src, i) == '.' && is_digit(byte_at(src, i + 1)) {
+                is_float = true
+                i += 1
+                while i < n && is_digit(byte_at(src, i)) {
+                    i += 1
+                }
+            }
+            let eb = byte_at(src, i)
+            if eb == 'e' || eb == 'E' {
+                let mut_e = i + 1
+                if byte_at(src, mut_e) == '+' || byte_at(src, mut_e) == '-' {
+                    mut_e += 1
+                }
+                if is_digit(byte_at(src, mut_e)) {
+                    is_float = true
+                    i = mut_e
+                    while i < n && is_digit(byte_at(src, i)) {
+                        i += 1
+                    }
+                }
+            }
             col += i - start
             let text: str = src[start..i].clone()
-            let val = text.parse_u64() catch {
-                _ => fail ScriptError { msg: "integer literal is too large", line: tok_line, col: tok_col },
+            if is_float {
+                let fv = std.num.parse_f64(text) catch {
+                    std.Malformed {} => fail ScriptError { msg: "invalid float literal", line: tok_line, col: tok_col },
+                }
+                tokens.push(Token { kind: .Float(fv), span: span })
+            } else {
+                let val = text.parse_u64() catch {
+                    _ => fail ScriptError { msg: "integer literal is too large", line: tok_line, col: tok_col },
+                }
+                tokens.push(Token { kind: .Int(val), span: span })
             }
-            tokens.push(Token { kind: .Int(val), span: span })
             continue
         }
         if b == '"' {

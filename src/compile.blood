@@ -147,6 +147,7 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
     let sp = ast.exprs[eid].span
     match ast.exprs[eid].kind {
         .Int(n) => { emit(mut code, Op.ConstInt(n), sp) },
+        .Float(f) => { emit(mut code, Op.ConstFloat(f), sp) },
         .Bool(b) => { emit(mut code, Op.ConstBool(b), sp) },
         .Unit => { emit(mut code, Op.ConstUnit, sp) },
         .Str(s) => {
@@ -227,6 +228,14 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
             emit(mut code, Op.ConstUnit, sp)
         },
         .Call(name, args) => {
+            if name == "to_int" || name == "to_float" {
+                if args.len() != 1 {
+                    fail cerr(arity_msg(name, 1, args.len()), sp)
+                }
+                compile_expr(args[0], ast, mut code, mut c, tables)?
+                if name == "to_int" { emit(mut code, Op.ToInt, sp) } else { emit(mut code, Op.ToFloat, sp) }
+                return
+            }
             if args.len() > tables.limits.max_args {
                 fail cerr("too many call arguments (limit ${tables.limits.max_args})", sp)
             }

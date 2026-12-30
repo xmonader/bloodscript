@@ -1,19 +1,85 @@
 namespace bloodscript
 
+pub struct MapField {
+    pub key: str,
+    pub val: Val,
+}
+
 pub enum Val {
     Unit,
     Int(i64),
+    Float(f64),
     Bool(bool),
     Text(str),
+    Arr(Vec<Val>),
+    Obj(Vec<MapField>),
+}
+
+pub fn map_search(fields: [MapField], key: str) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi: u64 = fields.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if fields[mid].key < key {
+            lo = mid + 1
+        } else if fields[mid].key == key {
+            return (mid, true)
+        } else {
+            hi = mid
+        }
+    }
+    (lo, false)
+}
+
+pub fn map_get_cloned(fields: [MapField], key: str) -> Option<Val> {
+    let (idx, found) = map_search(fields, key)
+    if found && idx < fields.len() { return .Some(fields[idx].val.clone()) }
+    .None
+}
+
+pub fn map_set_in_place(mut fields: Vec<MapField>, key: str, move val: Val) -> bool {
+    let (idx, found) = map_search(fields, key)
+    if found && idx < fields.len() {
+        fields[idx].val = val
+        return true
+    }
+    if idx <= fields.len() {
+        fields.insert(idx, MapField { key: key.clone(), val: val }) catch { std.NotFound {} => return false }
+        return true
+    }
+    false
 }
 
 fn val_eq_depth(a: Val, b: Val, depth: u64) -> bool {
-    if depth > 128 { return false }
+    if depth > 512 { return false }
     match a {
         .Unit => b is .Unit,
         .Int(x) => b is .Int(y) && x == y,
+        .Float(x) => b is .Float(y) && x == y,
         .Bool(x) => b is .Bool(y) && x == y,
         .Text(x) => b is .Text(y) && x == y,
+        .Arr(xs) => {
+            if b is .Obj(_) { return false }
+            if b is .Arr(ys) {
+                if xs.len() != ys.len() { return false }
+                for i in 0..xs.len() {
+                    if !val_eq_depth(xs[i], ys[i], depth + 1) { return false }
+                }
+                return true
+            }
+            false
+        },
+        .Obj(fs) => {
+            if b is .Obj(gs) {
+                if fs.len() != gs.len() { return false }
+                for i in 0..fs.len() {
+                    if fs[i].key != gs[i].key { return false }
+                    if !val_eq_depth(fs[i].val, gs[i].val, depth + 1) { return false }
+                }
+                return true
+            }
+            false
+        },
     }
 }
 
@@ -21,18 +87,58 @@ pub fn val_eq(a: Val, b: Val) -> bool {
     val_eq_depth(a, b, 0)
 }
 
-fn val_display_depth(v: Val, depth: u64) -> str {
-    if depth > 128 { return "..." }
+fn push_limited(mut out: str, piece: str, max_len: u64, line: u64, col: u64) fails { ScriptError } {
+    if piece.len() > max_len || out.len() > max_len - piece.len() {
+        fail ScriptError { msg: "string length limit exceeded", line: line, col: col }
+    }
+    out.push(piece)
+}
+
+fn display_into(mut out: str, v: Val, max_len: u64, depth: u64, line: u64, col: u64) fails { ScriptError } {
+    if depth > 512 {
+        fail ScriptError { msg: "value nesting limit exceeded in display", line: line, col: col }
+    }
     match v {
-        .Unit => "()",
-        .Int(n) => "$n",
-        .Bool(b) => if b { "true" } else { "false" },
-        .Text(s) => s.clone(),
+        .Unit => push_limited(mut out, "()", max_len, line, col)?,
+        .Int(n) => {
+            let s = "$n"
+            push_limited(mut out, s, max_len, line, col)?
+        },
+        .Float(f) => {
+            let s = "$f"
+            push_limited(mut out, s, max_len, line, col)?
+        },
+        .Bool(b) => push_limited(mut out, if b { "true" } else { "false" }, max_len, line, col)?,
+        .Text(s) => push_limited(mut out, s, max_len, line, col)?,
+        .Arr(xs) => {
+            push_limited(mut out, "[", max_len, line, col)?
+            for i in 0..xs.len() {
+                if i > 0 { push_limited(mut out, ", ", max_len, line, col)? }
+                display_into(mut out, xs[i], max_len, depth + 1, line, col)?
+            }
+            push_limited(mut out, "]", max_len, line, col)?
+        },
+        .Obj(fs) => {
+            push_limited(mut out, "#{", max_len, line, col)?
+            for i in 0..fs.len() {
+                if i > 0 { push_limited(mut out, ", ", max_len, line, col)? }
+                push_limited(mut out, fs[i].key, max_len, line, col)?
+                push_limited(mut out, ": ", max_len, line, col)?
+                display_into(mut out, fs[i].val, max_len, depth + 1, line, col)?
+            }
+            push_limited(mut out, "}", max_len, line, col)?
+        },
     }
 }
 
+pub fn val_to_string_limited(v: Val, max_len: u64, line: u64, col: u64) -> str fails { ScriptError } {
+    let out: str = ""
+    display_into(mut out, v, max_len, 0, line, col)?
+    out
+}
+
 pub fn val_display(v: Val) -> str {
-    val_display_depth(v, 0)
+    val_to_string_limited(v, 1_073_741_824, 1, 1) ?? "..."
 }
 
 pub fn val_mem(v: Val) -> u64 {
@@ -48,23 +154,80 @@ fn val_mem_depth(v: Val, depth: u64) -> u64 {
     match v {
         .Unit => 32,
         .Int(n) => 32,
+        .Float(f) => 32,
         .Bool(b) => 32,
         .Text(s) => sat_add(32, s.len()),
+        .Arr(xs) => {
+            let total: u64 = 64
+            for i in 0..xs.len() {
+                total = sat_add(total, val_mem_depth(xs[i], depth + 1))
+            }
+            total
+        },
+        .Obj(fs) => {
+            let total: u64 = 64
+            for i in 0..fs.len() {
+                total = sat_add(total, sat_add(val_mem_depth(fs[i].val, depth + 1), sat_add(fs[i].key.len(), 24)))
+            }
+            total
+        },
+    }
+}
+
+pub fn val_depth_of(v: Val, cap: u64) -> u64 {
+    val_depth_bounded(v, cap, 1)
+}
+
+fn val_depth_bounded(v: Val, cap: u64, depth: u64) -> u64 {
+    if depth > cap { return depth }
+    if depth > 513 { return depth }
+    match v {
+        .Arr(xs) => {
+            let d = depth
+            for i in 0..xs.len() {
+                let cd = val_depth_bounded(xs[i], cap, depth + 1)
+                if cd > d { d = cd }
+            }
+            d
+        },
+        .Obj(fs) => {
+            let d = depth
+            for i in 0..fs.len() {
+                let cd = val_depth_bounded(fs[i].val, cap, depth + 1)
+                if cd > d { d = cd }
+            }
+            d
+        },
+        _ => depth,
     }
 }
 
 pub fn val_within_limits(v: Val, max_string_len: u64, max_value_depth: u64) -> bool {
-    val_within_depth(v, max_string_len, max_value_depth, 0)
+    let cap = if max_value_depth < 512 { max_value_depth } else { 512 }
+    val_depth_of(v, cap + 1) <= cap && val_within_depth(v, max_string_len, cap, 1)
 }
 
-fn val_within_depth(v: Val, max_string_len: u64, max_value_depth: u64, depth: u64) -> bool {
-    if depth > max_value_depth { return false }
-    if depth > 256 { return false }
+fn val_within_depth(v: Val, max_string_len: u64, cap: u64, depth: u64) -> bool {
+    if depth > cap { return false }
     match v {
         .Unit => true,
         .Int(n) => true,
+        .Float(f) => true,
         .Bool(b) => true,
         .Text(s) => s.len() <= max_string_len,
+        .Arr(xs) => {
+            for i in 0..xs.len() {
+                if !val_within_depth(xs[i], max_string_len, cap, depth + 1) { return false }
+            }
+            true
+        },
+        .Obj(fs) => {
+            for i in 0..fs.len() {
+                if fs[i].key.len() > max_string_len { return false }
+                if !val_within_depth(fs[i].val, max_string_len, cap, depth + 1) { return false }
+            }
+            true
+        },
     }
 }
 
@@ -79,6 +242,14 @@ pub fn Call.int(mut c: Call, i: u64) -> Option<i64> {
         if c.args[i] is .Int(n) { return .Some(n) }
     }
     c.err = .Some("argument $i must be an integer")
+    .None
+}
+
+pub fn Call.float(mut c: Call, i: u64) -> Option<f64> {
+    if i < c.args.len() {
+        if c.args[i] is .Float(f) { return .Some(f) }
+    }
+    c.err = .Some("argument $i must be a float")
     .None
 }
 
