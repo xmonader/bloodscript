@@ -1137,3 +1137,19 @@ numbers were 123,594 ns vs 82,099 ns (`1.51x` full suite) and 108,524 ns vs 80,5
 - Module cycle and nested syntax errors now use clean relative/user-typed display paths and print the full
   cycle chain; missing-module messages list each tried path once. Lexer gives targeted hints for triple-quote
   strings and `**`. Cleaned stale deferral notes above and added the project website link to `README.md`.
+
+### Load-independent comparison with `pkg/lua`
+
+Measured by instructions per iteration (`blood bench --hw --samples 9 --warmup-ms 30 --min-ms 50`), because
+wall time on a busy host varied too much to trust (`fib12` measured 1.50x and 2.09x in two runs). Both runs
+gave the same instruction ratios. `pkg/lua` is the Lua interpreter written in Blood, not the C one.
+
+| Benchmark | bloodscript / `pkg/lua` instructions |
+|---|---|
+| `array_build_3000` | 0.47x |
+| `loop_20k` | 0.81x |
+| `nested_store_10k` | 0.98x |
+| `fib12` (recursive calls) | 1.20x |
+| `array_iter_1500` | 1.35x |
+
+Instructions are not time: the least loaded of the two runs had `fib12` at 1.50x and `array_iter_1500` at 1.63x by wall time.
