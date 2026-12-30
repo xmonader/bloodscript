@@ -2,9 +2,11 @@
 
 All built-ins live in the pure library (`caps: []`), need no imports and are resolved at compile time.
 Calling one with the wrong argument count is a compile error; type, range, bounds, string-length,
-step and memory failures are positioned script errors. Built-in names (plus the higher-order names
-below) are reserved: declaring a script `fn` with a built-in name is a compile error, so a script
-function never silently shadows or gets ignored by a built-in.
+step and memory failures are positioned script errors. Built-in names (and higher-order method names)
+are NOT reserved for user functions: a user `fn` (global or nested), local function variable or host
+native with the same name shadows the built-in on **free calls** in its scope (`sum(xs)` or `len(x)`).
+Method calls `x.f(...)` always use the higher-order or built-in method `f` for receivers that have one
+(`[1, 2].sum()` and `x.len()` still use the built-ins even if a user `sum` or `len` exists).
 
 Method and free-call forms both work: `s.trim()` and `trim(s)` are the same call (`receiver` below is the
 first argument in free calls). Most built-ins are **pure**: they return a new value and leave their

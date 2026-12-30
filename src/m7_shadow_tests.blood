@@ -1,0 +1,41 @@
+namespace bloodscript
+
+fn sh_native_len(mut h: u64, mut c: Call) {
+    let _ = h
+    c.ret = .Int(999)
+}
+
+layer ShadowModLoader: ModuleLoader {
+    fn load(path: str, importer: str) -> ModuleFile fails { ScriptError } {
+        let _ = importer
+        if path == "statsmod" {
+            return ModuleFile { path: "statsmod", source: "fn sum(xs) {\n let t = 0\n for x in xs { t += x }\n t * 10\n}\nfn total(xs) { sum(xs) }\n" }
+        }
+        fail ScriptError { msg: "not found", line: 0, col: 0 }
+    }
+}
+
+test "m7 user fn shadows built-in on free calls while methods keep built-in" {
+    assert run_plain_int("fn sum(xs) { let t = 0\n for x in xs { t += x }\n t * 10 }\nsum([1,2,3])")? == 60
+    assert run_plain_int("fn sum(xs) { 777 }\nlet a = sum([1,2,3])\nlet b = [1,2,3].sum()\na + b")? == 783
+    assert run_plain_int("fn outer() { fn sum(a) { a * 100 }\n sum(3) }\nouter()")? == 300
+    assert run_plain_int("fn len(x) { 42 }\nlet a = len([1,2])\nlet b = [1,2].len()\na + b")? == 44
+    assert run_plain_int("fn map(x) { x + 5 }\nlet a = map(5)\nlet b = [1].map({ v => v })\na + b[0]")? == 11
+    // Shadow is scoped: another function without shadow still sees built-in free len/sum.
+    assert run_plain_int("fn f1() { fn sum(x) { 1 }\n sum(0) }\nfn f2(xs) { sum(xs) }\nf1() + f2([4,5])")? == 10
+}
+
+test "m7 host native shadows built-in on free calls while method keeps built-in" {
+    let e = Engine.create<u64>()
+    e.register("len", 1, sh_native_len)
+    let s = e.compile("let a = len([1,2,3])\nlet b = [1,2,3].len()\na * 10 + b")?
+    let h: u64 = 0
+    assert val_eq(e.run(s, mut h)?, .Int(9993))
+}
+
+test "m7 module defining fn sum compiles and uses it internally" {
+    let e = Engine.create<u64>()
+    let s = provide { ShadowModLoader } { e.compile_modules("import \"statsmod\" as st\nst.total([1,2,3])", "main.bs")? }
+    let h: u64 = 0
+    assert val_eq(e.run(s, mut h)?, .Int(60))
+}

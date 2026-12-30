@@ -82,13 +82,14 @@ missing intermediate keys, or `m.x += 1` on a missing key are script errors.
   or multi-statement blocks. Named functions themselves are first-class values (`let f = square`).
 - Calling any function value (`f(1)`, `m.handler(1)`, `a[0](1)`) checks arity at run time and reports a
   script error on mismatch. Function equality compares function identity plus captured values.
-- Function names must not use reserved built-in or higher-order method names.
+- User `fn` names may match built-in or higher-order names: the user function (or host native, or local function variable) shadows the built-in on **free calls** in its scope. Method calls `x.f(...)` keep using the built-in/HOF method for receivers that have one.
 
 ### Method dispatch `target.f(args)`
 
 1. Higher-order methods (`map`, `filter`, `reduce`, `each`, `any`, `all`, `find`, `sort`, `sort_by`,
    `map_values`, `group_by`) run as VM higher-order frames (`find` also handles string receivers).
 2. Built-ins run as built-ins (`docs/stdlib.md`); mutating built-ins modify place receivers in place.
+   Method lookup always prefers HOF/built-ins for receivers that have them, regardless of user `fn` names.
 3. Otherwise if a script global `fn` or native named `f` exists, `target.f(a, b)` is sugar for calling
    `f(target, a, b)` **by value** (the receiver is not mutated in place).
 4. Otherwise `target.f(a, b)` reads field `f` of `target` and calls that function value with `(a, b)`

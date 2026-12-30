@@ -963,6 +963,10 @@ fn compile_user_or_native_call(name: str, args: [u64], sp: Span, ast: Ast, mut c
 }
 
 fn compile_free_call(name: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    if lookup_local(c, name).is_some() || tables.sigs_by_name.contains(name) || tables.native_by_name.contains(name) || c.fn_by_name.contains(name) {
+        compile_user_or_native_call(name, args, sp, ast, mut code, mut c, tables, mut places)?
+        return
+    }
     if hof_by_name(name) is .Some(hid) {
         let want = hof_want_args(hid)
         if args.len() != want + 1 {
@@ -2015,9 +2019,6 @@ fn validate_unit_decl(ui: u64, units: [FnUnit], limits: Limits, native_by_name: 
     if !units[ui].is_closure {
         let uname = units[ui].name
         if !units[ui].is_global {
-            if is_builtin_name_reserved(uname) {
-                fail cerr("function name '${uname}' conflicts with a built-in", units[ui].name_span)
-            }
             if native_by_name.contains(uname) {
                 fail cerr("function name '${uname}' conflicts with a native", units[ui].name_span)
             }
@@ -2056,9 +2057,6 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
                     }
                     if native_by_name.contains(name) {
                         fail cerr("function name '${name}' conflicts with a native", nspan)
-                    }
-                    if is_builtin_name_reserved(name) {
-                        fail cerr("function name '${name}' conflicts with a built-in", nspan)
                     }
                     units.push(FnUnit { name: name.clone(), name_span: nspan, params: params.clone(), body: body.clone(), span: ast.stmts[sid].span, is_global: true, is_closure: false, is_main: false, parent_unit: 18_446_744_073_709_551_615, captures: [] })
                     let ui = units.len() - 1

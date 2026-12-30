@@ -191,12 +191,12 @@ Later: script modules, optional optimiser passes, `lsp`.
      Free function form `f(x, y)` behaves the same (`push(a, 1)` mutates `a` if `a` is a place).
      For a script function or registered native with matching name and arity `argc + 1`, `x.f(y)` is
      syntactic sugar for `f(x, y)` (native `Call` args remain by-value copies). Unknown methods and
-     wrong method arity are compile errors at the method name span. Rule for name collisions:
-     a script `fn` declaration whose name equals a built-in or higher-order built-in method name is a
-     compile error (`function name '...' conflicts with a built-in`) at the function name span, so user
-     definitions are never silently ignored by method dispatch (local function-value variables are a
-     separate namespace for values).
-   - Built-ins now (`x` is receiver, total arg counts include `x`): `len(x)` (`str` byte length, array or
+     wrong method arity are compile errors at the method name span. Rule for name collisions (updated round 7):
+     a user `fn` (top-level or nested), local function variable or registered native shadows a built-in
+     or higher-order name on FREE calls in its scope (`sum(xs)` calls user `sum`); method calls `x.sum()`
+     still use the built-in/HOF method for receivers that have one. No compile error is raised for `fn`
+     names that match built-ins.
+   - Built-ins now (`x` is receiver, total arg counts include `x`): `len(x)` (`str` character length, array or
      map length), `push(x, v)` (appends to array or appends string to string; returns unit), `pop(x)`
      (removes and returns last array element; `pop on empty array` is a positioned script error),
      `insert(x, k, v)` (array: insert at `0 <= i <= len` else `insert index out of range`; map: string key
@@ -1075,3 +1075,9 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
   `path` (no absolute canonical path in displayed errors). Unit metadata validation errors tag `units[ui].file`,
   and `compile_modules` never substitutes main script `src` for a module error's `source_text`. Missing script
   files on the CLI print a clear stderr message naming the file and exit 1.
+
+- Built-in name shadowing (item 6 rule change): `is_builtin_name_reserved` no longer rejects user `fn`
+  names. `compile_free_call` checks local bindings / user global fns / natives (`lookup_local`,
+  `sigs_by_name`, `native_by_name`, `fn_by_name`) before HOF and built-in dispatch. `compile_method_call`
+  keeps HOF/built-in methods first, so method calls on receivers that have them are unaffected. `fn sum`
+  now compiles in scripts and modules without errors.

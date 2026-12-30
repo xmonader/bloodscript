@@ -1,20 +1,10 @@
 namespace bloodscript
 
-test "p3 user fn reusing built-in name is a compile error not silently ignored" {
-    let e1 = compile_err_limits("fn len(a) { 99 }\nlet a = [1]\na.len()", Limits.default())
-    assert e1.msg == "function name 'len' conflicts with a built-in"
-    assert e1.line == 1 && e1.col == 4
-
-    let e2 = compile_err_limits("fn push(a, b) { a }", Limits.default())
-    assert e2.msg == "function name 'push' conflicts with a built-in" && e2.col == 4
-
-    let e3 = compile_err_limits("fn map(a, b) { a }", Limits.default())
-    assert e3.msg == "function name 'map' conflicts with a built-in"
-
-    let e4 = compile_err_limits("fn sort_by(a, b) { a }", Limits.default())
-    assert e4.msg == "function name 'sort_by' conflicts with a built-in"
-
-    // ordinary names and built-in methods both work
-    assert run_plain_int("fn my_len(a) { a.len() }\nmy_len([1, 2, 3])")? == 3
-    assert run_plain_int("let a = [1]\na.len()")? == 1
+test "user fn reusing built-in name shadows on free calls and methods keep built-in" {
+    assert run_plain_int("fn len(a) { 99 }\nlen([1])")? == 99
+    assert run_plain_int("fn len(a) { 99 }\nlet a = [1]\na.len()")? == 1
+    assert run_plain_int("fn push(a, b) { 50 }\npush(1, 2)")? == 50
+    assert run_plain_int("fn map(a, b) { 7 }\nmap(1, 2)")? == 7
+    assert run_plain_int("fn sort_by(a, b) { 11 }\nsort_by(1, 2)")? == 11
+    assert run_plain_int("let l = 1\nfn my_len(a) { a.len() }\nmy_len([1, 2, 3])")? == 3
 }
