@@ -1,0 +1,31 @@
+namespace bloodscript
+
+layer ExtFallbackLoader: ModuleLoader {
+    fn load(path: str, importer: str) -> ModuleFile fails { ScriptError } {
+        let _ = importer
+        if path == "lib/stats.bs" {
+            return ModuleFile { path: "lib/stats.bs", source: "let base = 5\nfn plus(x) { x + base }\n" }
+        }
+        fail ScriptError { msg: "missing module file ${path}", line: 0, col: 0 }
+    }
+}
+
+test "m7 module import without .bs extension finds .bs module" {
+    let e = Engine.create<u64>()
+    let s = provide { ExtFallbackLoader } { e.compile_modules("import \"lib/stats\" as st\nst.plus(7) + st.base", "app/main.bs")? }
+    let h: u64 = 0
+    assert val_eq(e.run(s, mut h)?, .Int(17))
+}
+
+test "m7 missing module error lists all tried paths" {
+    let e = Engine.create<u64>()
+    let err = provide { ExtFallbackLoader } {
+        match try e.compile_modules("let a = 1\nimport \"lib/absent\" as m\n", "app/main.bs") {
+            .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 },
+            .Err(se) => se,
+        }
+    }
+    assert err.file == "app/main.bs" && err.line == 2 && err.col == 8
+    assert err.msg.contains("lib/absent") && err.msg.contains("lib/absent.bs")
+    assert err.msg.contains("tried")
+}

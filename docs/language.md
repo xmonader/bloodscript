@@ -223,7 +223,9 @@ zero small huge mid
 
 ## Modules
 
-`import "path" as name` is top-level only (nested `import` is a parse error with position).
+`import "path" as name` is top-level only (nested `import` is a parse error with position). If `path` has no
+`.bs` extension and loading `path` fails, the compiler also tries `path + ".bs"`; a load failure error
+message lists all paths tried.
 
 - Library entry points `e.compile_modules(src, importer_name)` and `e.run_modules(src, importer_name, ctx)`
   (`needs { bloodscript.ModuleLoader }`) resolve all imports through the supplied `ModuleLoader` service

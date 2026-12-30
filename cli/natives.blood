@@ -254,7 +254,7 @@ layer CliModuleFiles: bloodscript.ModuleLoader needs { std.sys.Fs } {
         let clean_full = cli_clean_path(full)
         let resolved = std.sys.Fs.resolve(clean_full) catch { std.sys.IoError { .. } => clean_full.clone() }
         let text = std.sys.Fs.read_text(resolved) catch {
-            std.sys.IoError { .. } => fail host_err("cannot read module file '${clean_full}'"),
+            std.sys.IoError { .. } => fail host_err("cannot read module file '${clean_full}' (resolved path '${resolved}')"),
             std.Malformed { .. } => fail host_err("module file '${clean_full}' is not valid UTF-8"),
         }
         bloodscript.ModuleFile { path: resolved, source: text, display: clean_full }

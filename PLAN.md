@@ -1092,3 +1092,7 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
 - Labels: `outer: for ...` bare identifier labels supported alongside `'outer:` on `for`/`while`/`loop`;
   `continue outer` and `break outer [value]` resolve active labels via `Parser.label_names` stack (so a
   non-label variable `break n` remains a value break). Innermost matching label wins.
+
+- Module `.bs` fallback: `load_module_candidates` in `src/module.blood` tries the exact import path first
+  and then `path + ".bs"` when path lacks `.bs`; failure message lists both tried request paths and both
+  loader error details. CLI loader error names clean and resolved tried file path.

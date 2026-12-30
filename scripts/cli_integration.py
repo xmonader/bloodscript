@@ -83,6 +83,14 @@ def main():
     rc, out, err = run([WORK / "top.bs"])
     check((rc, out) == (0, "22\n"), "nested relative modules", f"{out} {err}")
 
+    (WORK / "lib").mkdir(exist_ok=True)
+    (WORK / "lib" / "stats.bs").write_text("let v = 40\n")
+    (WORK / "noext.bs").write_text('import "lib/stats" as st\nprint(st.v + 2)\n')
+    rc, out, err = run([".work/cli-it/noext.bs"])
+    check((rc, out) == (0, "42\n"), "import without .bs finds .bs on disk", f"{rc} {out} {err}")
+    rc, out, err = run(["-e", 'import "lib/absent_zz" as m\nprint(1)'])
+    check(rc == 1 and "lib/absent_zz" in err and "lib/absent_zz.bs" in err and "tried" in err, "missing module lists tried paths", err)
+
     # Module error includes file, line, col.
     (WORK / "sub" / "boom.bs").write_text('fn go() {\n  1 / 0\n}\n')
     (WORK / "boomtop.bs").write_text('import "./sub/boom.bs" as b\nb.go()\n')

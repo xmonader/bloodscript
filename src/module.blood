@@ -146,6 +146,26 @@ fn load_mod_service(path: str, importer: str) -> ModuleFile needs { ModuleLoader
     ModuleLoader.load(path, importer)?
 }
 
+struct LoadedMod { file: ModuleFile }
+
+fn load_module_candidates(path: str, from_canon: str) -> LoadedMod needs { ModuleLoader } fails { ScriptError } {
+    let r1 = try load_mod_service(path, from_canon)
+    match r1 {
+        .Ok(f1) => LoadedMod { file: f1 },
+        .Err(e1) => {
+            if path.ends_with(".bs") {
+                fail ScriptError { msg: "module '${path}' failed to load (tried '${path}': ${e1.msg})", line: 0, col: 0 }
+            }
+            let alt = "${path}.bs"
+            let r2 = try load_mod_service(alt, from_canon)
+            match r2 {
+                .Ok(f2) => LoadedMod { file: f2 },
+                .Err(e2) => fail ScriptError { msg: "module '${path}' not found; tried '${path}' and '${alt}' (first: ${e1.msg}; second: ${e2.msg})", line: 0, col: 0 },
+            }
+        },
+    }
+}
+
 fn wrap_module_err(err: ScriptError, file: str, sp: Span, msg: str, sources: std.SecureMap<str, str>) -> ScriptError {
     let e2 = err.clone()
     e2.msg = msg.clone()
@@ -195,9 +215,10 @@ fn check_mod_names(ast: Ast, file: str, sources: std.SecureMap<str, str>, is_roo
 
 fn visit_module(path: str, from_canon: str, from_disp: str, sp: Span, depth: u64, mut g: ModGraph, limits: Limits) -> u64 needs { ModuleLoader } fails { ScriptError } {
     if depth > 64 { fail module_err("module dependency chain too deep (limit 64)", from_disp, sp, g.sources) }
-    let mf = load_mod_service(path, from_canon) catch { e => {
+    let lmod = load_module_candidates(path, from_canon) catch { e => {
         fail wrap_module_err(e, from_disp, sp, "cannot load module '${path}' (imported by ${from_disp}): ${e.msg}", g.sources)
     } }
+    let mf = lmod.file
     let cp = if mf.path.len() > 0 { mf.path.clone() } else { path }
     let disp = if mf.display.len() > 0 { mf.display.clone() } else { cp.clone() }
     let st = g.state.get_cloned(cp) ?? 0
