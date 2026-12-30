@@ -4,6 +4,7 @@ pub enum VmExit {
     Done(Val),
     HostCall(u64, Vec<Val>, Span),
     Failed(ScriptError),
+    Yield,
 }
 
 enum StepOut {
@@ -11,6 +12,7 @@ enum StepOut {
     Done(Val),
     HostCall(u64, Vec<Val>, Span),
     Thrown(Val, Span),
+    Yield,
 }
 
 enum HostReply {
@@ -46,6 +48,10 @@ pub struct Vm {
     handlers: Vec<TryHandler>,
     host_reply: Option<HostReply>,
     pub work_units: u64,
+    pub peak_mem_bytes: u64,
+    out_globals: Vec<Val>,
+    scope_global_count: u64,
+    slice_budget: u64,
 }
 
 @inline
@@ -57,12 +63,38 @@ fn vm_err(msg: str, sp: Span) -> ScriptError {
     ScriptError { msg: msg.clone(), line: sp.line, col: sp.col }
 }
 
+fn base_vm(limits: Limits, move frames: Vec<Frame>, init_mem: u64, global_count: u64) -> Vm {
+    let m = init_mem
+    Vm { frames: frames, steps: 0, max_steps: limits.max_steps, max_call_depth: limits.max_call_depth, max_memory: limits.max_memory, max_string_len: limits.max_string_len, max_value_depth: limits.max_value_depth, mem_bytes: m, limits: limits, handlers: [], host_reply: .None, work_units: 0, peak_mem_bytes: m, out_globals: [], scope_global_count: global_count, slice_budget: 18_446_744_073_709_551_615 }
+}
+
 pub fn Vm.create(limits: Limits, script: Script) -> Vm {
     let slots: Vec<Val> = if script.fns.len() > 0 { Vec.filled<Val>(script.fns[0].n_slots, .Unit) } else { [] }
     let start = if script.fns.len() > 0 { script.fns[0].start } else { 0 }
-    let init_slots = slots.len()
+    let init_mem = slots.len() * 32
     let frames: Vec<Frame> = [Frame { fn_index: 0, ip: start, slots: slots, stack: [], hof: .None }]
-    Vm { frames: frames, steps: 0, max_steps: limits.max_steps, max_call_depth: limits.max_call_depth, max_memory: limits.max_memory, max_string_len: limits.max_string_len, max_value_depth: limits.max_value_depth, mem_bytes: init_slots * 32, limits: limits, handlers: [], host_reply: .None, work_units: 0 }
+    base_vm(limits, move frames, init_mem, 0)
+}
+
+pub fn Vm.create_at(limits: Limits, script: Script, entry_fn: u64, move slots: Vec<Val>, global_count: u64) -> Vm {
+    if entry_fn >= script.fns.len() { return Vm.create(limits, script) }
+    let start = script.fns[entry_fn].start
+    let init_mem: u64 = 0
+    for i in 0..slots.len() { init_mem += val_mem(slots[i]) }
+    let frames: Vec<Frame> = [Frame { fn_index: entry_fn, ip: start, slots: slots, stack: [], hof: .None }]
+    base_vm(limits, move frames, init_mem, global_count)
+}
+
+pub fn Vm.create_empty(limits: Limits) -> Vm {
+    base_vm(limits, [], 0, 0)
+}
+
+pub fn Vm.steps_used(vm: Vm) -> u64 { vm.steps }
+pub fn Vm.memory_used(vm: Vm) -> u64 { vm.mem_bytes }
+pub fn Vm.out_globals_of(vm: Vm) -> Vec<Val> { vm.out_globals.clone() }
+
+pub fn Vm.start_function(mut vm: Vm, script: Script, fn_index: u64, move args: Vec<Val>, move caps: Vec<Val>, sp: Span) fails { ScriptError } {
+    push_script_frame(mut vm, script, fn_index, move args, move caps, sp)?
 }
 
 pub fn Vm.resume_host(mut vm: Vm, move v: Val, sp: Span) {
@@ -79,6 +111,7 @@ fn charge_mem(mut vm: Vm, extra: u64, sp: Span) fails { ScriptError } {
         fail limit_script_err("memory limit exceeded", sp.line, sp.col)
     }
     vm.mem_bytes += extra
+    if vm.mem_bytes > vm.peak_mem_bytes { vm.peak_mem_bytes = vm.mem_bytes }
 }
 
 @inline
@@ -99,6 +132,7 @@ fn charge_steps(mut vm: Vm, extra: u64, sp: Span) fails { ScriptError } {
         fail limit_script_err("step limit exceeded", sp.line, sp.col)
     }
     vm.steps += extra
+    if vm.mem_bytes > vm.peak_mem_bytes { vm.peak_mem_bytes = vm.mem_bytes }
 }
 
 @inline
@@ -319,6 +353,7 @@ fn push_script_frame(mut vm: Vm, script: Script, fn_idx: u64, move args: Vec<Val
 
 fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
     loop {
+        if vm.steps >= vm.slice_budget { return .Yield }
         if vm.frames.len() == 0 { return .Done(Val.Unit) }
         let ti = vm.frames.len() - 1
         if vm.frames[ti].hof is .Some(_) {
@@ -941,6 +976,12 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
             },
             .Return => {
                 let ret = if vm.frames[ti].stack.len() > 0 { pop_val(mut vm, sp)? } else { Val.Unit }
+                if vm.frames.len() == 1 && vm.scope_global_count > 0 {
+                    let og: Vec<Val> = []
+                    let maxn = if vm.scope_global_count < vm.frames[ti].slots.len() { vm.scope_global_count } else { vm.frames[ti].slots.len() }
+                    for k in 0..maxn { og.push(vm.frames[ti].slots[k].clone()) }
+                    vm.out_globals = og
+                }
                 let leftover: u64 = 0
                 for s in 0..vm.frames[ti].slots.len() {
                     leftover = leftover + val_mem(vm.frames[ti].slots[s])
@@ -1097,6 +1138,7 @@ pub fn Vm.run(mut vm: Vm, script: Script) -> VmExit {
                     .Done(v) => return .Done(v),
                     .HostCall(ni, args, sp) => return .HostCall(ni, args, sp),
                     .Next => (),
+                    .Yield => return .Yield,
                     .Thrown(v, tsp) => {
                         if vm.handlers.len() == 0 {
                             let d = val_display(v)

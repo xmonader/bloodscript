@@ -9,6 +9,7 @@ fn scaling_meter(src: str) -> (Val, u64) fails { ScriptError } {
             .Done(v) => return (v, vm.work_units),
             .Failed(err) => fail err,
             .HostCall(ni, args, sp) => fail ScriptError { msg: "unexpected host call", line: sp.line, col: sp.col },
+            .Yield => fail ScriptError { msg: "unexpected yield", line: 0, col: 0 },
         }
     }
 }
@@ -56,6 +57,7 @@ test "hostile non-constant ops stop fast under default step limit" {
             .Done(v) => { exited = "done"; break },
             .HostCall(ni, args, sp) => { exited = "host"; break },
             .Failed(err) => { exited = err.msg; break },
+            .Yield => { exited = "yield"; break },
         }
     }
     assert exited == "step limit exceeded"

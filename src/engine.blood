@@ -114,6 +114,7 @@ fn invoke_pure_native<C>(n: Native<C>, move args: Vec<Val>, mut ctx: C) -> (Val,
 fn drive_pure<C>(e: Engine<C>, move vm: Vm, script: Script, mut ctx: C) -> (Val, Vm) fails { ScriptError } {
     loop {
         match vm.run(script) {
+            .Yield => (),
             .Done(v) => return (v, vm),
             .Failed(err) => fail err,
             .HostCall(ni, args, sp) => {
@@ -159,6 +160,7 @@ pub fn Engine.run_with_host<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val 
     let vm = Vm.create(e.limits, script)
     loop {
         match vm.run(script) {
+            .Yield => (),
             .Done(v) => return v,
             .Failed(err) => fail err,
             .HostCall(ni, args, sp) => {
@@ -176,6 +178,208 @@ pub fn Engine.run_with_host<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val 
                         vm.resume_host_err(msg, sp)
                     } else {
                         vm.resume_host(move ret, sp)
+                    }
+                }
+            },
+        }
+    }
+}
+
+
+pub struct RunStats {
+    pub steps: u64,
+    pub memory_bytes: u64,
+    pub peak_memory_bytes: u64,
+}
+
+pub fn Engine.run_with_stats<C>(e: Engine<C>, script: Script, mut ctx: C, lim: Limits) -> (Val, RunStats) fails { ScriptError } {
+    check_native_fp(e, script)?
+    let vm = Vm.create(lim, script)
+    let (v, done_vm) = drive_pure(e, move vm, script, mut ctx)?
+    let st = RunStats { steps: done_vm.steps_used(), memory_bytes: done_vm.memory_used(), peak_memory_bytes: done_vm.peak_mem_bytes }
+    (v, st)
+}
+
+pub fn Engine.call<C>(e: Engine<C>, script: Script, name: str, move args: Vec<Val>, mut ctx: C) -> Val fails { ScriptError } {
+    check_native_fp(e, script)?
+    let found: Option<u64> = .None
+    for i in 0..script.fns.len() {
+        if script.fns[i].name == name { found = .Some(i) }
+    }
+    let .Some(fi) = found else {
+        fail ScriptError { msg: "unknown script function '$name'", line: 1, col: 1 }
+    }
+    let vm = Vm.create_empty(e.limits)
+    let nocaps: Vec<Val> = []
+    let sp = Span { line: 1, col: 1 }
+    vm.start_function(script, fi, move args, move nocaps, sp)?
+    let (v, _) = drive_pure(e, move vm, script, mut ctx)?
+    v
+}
+
+pub fn Engine.call_val<C>(e: Engine<C>, script: Script, fn_val: Val, move args: Vec<Val>, mut ctx: C) -> Val fails { ScriptError } {
+    check_native_fp(e, script)?
+    if fn_val is .Func(fv) {
+        let sp = Span { line: 1, col: 1 }
+        if fv.fn_index >= script.fns.len() { fail ScriptError { msg: "function value index out of range", line: 1, col: 1 } }
+        let vm = Vm.create_empty(e.limits)
+        let caps = fv.captures.clone()
+        vm.start_function(script, fv.fn_index, move args, move caps, sp)?
+        let (v, _) = drive_pure(e, move vm, script, mut ctx)?
+        return v
+    }
+    fail ScriptError { msg: "expected a function value", line: 1, col: 1 }
+}
+
+pub struct Scope {
+    slots: Vec<Val>,
+    names: Vec<str>,
+    by_name: std.SecureMap<str, u64>,
+    sigs: Vec<FnSig>,
+    code: Vec<Instr>,
+    places: Vec<PlaceSpec>,
+    fns: Vec<FnInfo>,
+    native_fp: u64,
+}
+
+pub fn Scope.set_global(mut s: Scope, name: str, v: Val) {
+    if s.by_name.get_cloned(name) is .Some(slot) {
+        if slot < s.slots.len() { s.slots[slot] = v.clone() }
+        return
+    }
+    let slot = s.slots.len()
+    s.slots.push(v.clone())
+    s.names.push(name.clone())
+    s.by_name.insert(name.clone(), slot)
+}
+
+pub fn Scope.get_global(s: Scope, name: str) -> Option<Val> {
+    if s.by_name.get_cloned(name) is .Some(slot) {
+        if slot < s.slots.len() { return .Some(s.slots[slot].clone()) }
+    }
+    .None
+}
+
+pub fn Engine.create_scope<C>(e: Engine<C>) -> Scope {
+    Scope { slots: [], names: [], by_name: new_str_u64_map(), sigs: [], code: [], places: [], fns: [], native_fp: native_registry_fp(e.natives) }
+}
+
+fn scope_native_infos<C>(e: Engine<C>) -> Vec<NativeInfo> {
+    let infos: Vec<NativeInfo> = []
+    for i in 0..e.natives.len() {
+        infos.push(NativeInfo { name: e.natives[i].name.clone(), arity: e.natives[i].arity })
+    }
+    infos
+}
+
+pub fn Engine.compile_in_scope<C>(mut e: Engine<C>, mut scope: Scope, src: str) -> Script fails { ScriptError } {
+    if scope.native_fp != native_registry_fp(e.natives) {
+        fail ScriptError { msg: "native registry mismatch", line: 1, col: 1 }
+    }
+    if src.len() > e.limits.max_source_len {
+        fail limit_script_err("source length limit exceeded", 1, 1)
+    }
+    let ast = parse_ast(src, e.limits.max_parse_depth)?
+    for i in 0..ast.root.len() {
+        let sid = ast.root[i]
+        if sid < ast.stmts.len() {
+            if ast.stmts[sid].kind is .Let(nm, _) {
+                if !scope.by_name.contains(nm) {
+                    scope.set_global(nm, Val.Unit)
+                }
+            }
+        }
+    }
+    let init_slots: Vec<u64> = []
+    for i in 0..scope.names.len() {
+        let sl = scope.by_name.get_cloned(scope.names[i]) ?? i
+        init_slots.push(sl)
+    }
+    let app = ScopeAppend { active: true, code: scope.code.clone(), places: scope.places.clone(), fns: scope.fns.clone(), sigs: scope.sigs.clone(), init_names: scope.names.clone(), init_slots: init_slots, global_count: scope.slots.len() }
+    let infos = scope_native_infos(e)
+    let (script, new_sigs) = compile_full(ast, infos, e.limits, scope.native_fp, e.consts, app)?
+    scope.code = script.code.clone()
+    scope.places = script.places.clone()
+    scope.fns = script.fns.clone()
+    for i in 0..new_sigs.len() { scope.sigs.push(new_sigs[i].clone()) }
+    script
+}
+
+pub fn Engine.run_scope<C>(e: Engine<C>, mut scope: Scope, script: Script, mut ctx: C) -> Val fails { ScriptError } {
+    check_native_fp(e, script)?
+    if script.entry_fn >= script.fns.len() {
+        fail ScriptError { msg: "scope script entry out of range", line: 1, col: 1 }
+    }
+    let nslots = script.fns[script.entry_fn].n_slots
+    let slots: Vec<Val> = Vec.filled<Val>(nslots, Val.Unit)
+    for i in 0..scope.slots.len() {
+        if i < slots.len() { slots[i] = scope.slots[i].clone() }
+    }
+    let gcount = scope.slots.len()
+    let vm = Vm.create_at(e.limits, script, script.entry_fn, move slots, gcount)
+    let (v, done_vm) = drive_pure(e, move vm, script, mut ctx)?
+    let outg = done_vm.out_globals_of()
+    for i in 0..scope.slots.len() {
+        if i < outg.len() { scope.slots[i] = outg[i].clone() }
+    }
+    v
+}
+
+pub fn Engine.eval_scope<C>(mut e: Engine<C>, mut scope: Scope, src: str, mut ctx: C) -> Val fails { ScriptError } {
+    let script = e.compile_in_scope(mut scope, src)?
+    e.run_scope(mut scope, script, mut ctx)?
+}
+
+pub enum RunProgress {
+    Paused,
+    Done(Val),
+}
+
+pub struct Runner<C> {
+    pub vm: Vm,
+    pub script: Script,
+    pub ctx: C,
+}
+
+pub fn Engine.runner<C>(e: Engine<C>, script: Script, move ctx: C) -> Runner<C> {
+    e.runner_with_limits(script, move ctx, e.limits)
+}
+
+pub fn Engine.runner_with_limits<C>(e: Engine<C>, script: Script, move ctx: C, lim: Limits) -> Runner<C> {
+    Runner { vm: Vm.create(lim, script), script: script.clone(), ctx: ctx }
+}
+
+pub fn Runner.run_for<C>(mut r: Runner<C>, e: Engine<C>, budget: u64) -> RunProgress fails { ScriptError } {
+    let maxu: u64 = 18_446_744_073_709_551_615
+    let target = if budget > maxu - r.vm.steps_used() { maxu } else { r.vm.steps_used() + budget }
+    r.vm.slice_budget = target
+    loop {
+        match r.vm.run(r.script) {
+            .Yield => {
+                r.vm.slice_budget = maxu
+                return .Paused
+            },
+            .Done(v) => {
+                r.vm.slice_budget = maxu
+                return .Done(v)
+            },
+            .Failed(err) => {
+                r.vm.slice_budget = maxu
+                fail err
+            },
+            .HostCall(ni, args, sp) => {
+                if ni >= e.natives.len() {
+                    r.vm.slice_budget = maxu
+                    fail ScriptError { msg: "native index out of range", line: sp.line, col: sp.col }
+                }
+                if e.natives[ni].is_service {
+                    r.vm.resume_host_err("host function '${e.natives[ni].name}' requires run_with_host", sp)
+                } else {
+                    let (ret, cerr) = invoke_pure_native(e.natives[ni], move args, mut r.ctx)
+                    if cerr is .Some(msg) {
+                        r.vm.resume_host_err(msg, sp)
+                    } else {
+                        r.vm.resume_host(move ret, sp)
                     }
                 }
             },

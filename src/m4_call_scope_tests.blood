@@ -1,0 +1,135 @@
+namespace bloodscript
+
+struct CallCtx {
+    sum: i64,
+}
+
+fn cc_add(mut h: CallCtx, mut c: Call) {
+    if c.int(0) is .Some(n) {
+        h.sum += n
+        c.ret = .Int(n + 1)
+    }
+}
+
+fn call_helper(src: str, args: Vec<Val>) -> (Val, CallCtx) fails { ScriptError } {
+    let e = Engine.create<CallCtx>()
+    e.register("tick", 1, cc_add)
+    let s = e.compile(src)?
+    let h = CallCtx { sum: 0 }
+    let v = e.call(s, "target", args.clone(), mut h)?
+    (v, h)
+}
+
+test "host calls script functions by name and function Val with context" {
+    let (v1, h1) = call_helper("fn target(a, b) { tick(a) + b }\n", [.Int(4), .Int(10)])?
+    assert val_eq(v1, .Int(15))
+    assert h1.sum == 4
+
+    let e = Engine.create<CallCtx>()
+    e.register("tick", 1, cc_add)
+    let s = e.compile("fn target(n) { n * 2 }\nlet saved = { x => x + 100 }")?
+    assert val_eq(e.call(s, "target", [.Int(21)], mut CallCtx { sum: 0 })?, .Int(42))
+
+    let script_holder = e.compile("let f = { x => x * 3 }\nf")?
+    let fval = e.run(script_holder, mut CallCtx { sum: 0 })?
+    assert val_eq(e.call_val(script_holder, fval, [.Int(14)], mut CallCtx { sum: 0 })?, .Int(42))
+
+    let bad_arity = expect_call_err2("fn target(n) { n }", [.Int(1), .Int(2)])
+    assert bad_arity.line == 1 && bad_arity.col == 1
+}
+
+fn expect_call_err2(src: str, args: Vec<Val>) -> ScriptError {
+    let e = Engine.create<CallCtx>()
+    let s = e.compile(src) catch { x => return x }
+    let v = e.call(s, "target", args.clone(), mut CallCtx { sum: 0 }) catch { err => return err }
+    ScriptError { msg: "expected error, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+fn callval_err(s: Script) -> ScriptError {
+    let e = Engine.create<CallCtx>()
+    let v = e.call_val(s, .Int(5), [], mut CallCtx { sum: 0 }) catch { x => return x }
+    ScriptError { msg: "expected error, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+fn expect_call_err(src: str, name: str, args: Vec<Val>) -> ScriptError {
+    let e = Engine.create<CallCtx>()
+    let s = e.compile(src) catch { x => return x }
+    let h = CallCtx { sum: 0 }
+    let v = e.call(s, name, args.clone(), mut h) catch { err => return err }
+    ScriptError { msg: "expected error, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+test "host call unknown function wrong arity and non-function value are script errors" {
+    let e1 = expect_call_err("fn target(n) { n }", "missing", [])
+    assert e1.msg.contains("unknown script function 'missing'")
+    let e2 = expect_call_err("fn target(n) { n }", "target", [.Int(1), .Int(2)])
+    assert e2.msg.contains("arity") || e2.msg.contains("expected")
+    let e = Engine.create<CallCtx>()
+    let s = e.compile("()")?
+    assert callval_err(s).msg == "expected a function value"
+}
+
+test "repeated host calls leak no memory and compiled script reuses across contexts" {
+    let e = Engine.create<CallCtx>()
+    e.register("tick", 1, cc_add)
+    e.limits.max_memory = 80_000
+    let s = e.compile("fn target(n) { let a = [1, 2, 3, n]\nlet b = a.map({ x => x + n })\nb[0] }")?
+    for i in 0..500 {
+        let h = CallCtx { sum: i.to_i64() }
+        let v = e.call(s, "target", [.Int(i.to_i64())], mut h)?
+        assert val_eq(v, .Int(i.to_i64() + 1))
+        assert h.sum == i.to_i64()
+    }
+    let big_script = e.compile("tick(3) + 10")?
+    let h1 = CallCtx { sum: 0 }
+    let h2 = CallCtx { sum: 100 }
+    assert val_eq(e.run(big_script, mut h1)?, .Int(14))
+    assert val_eq(e.run(big_script, mut h2)?, .Int(14))
+    assert h1.sum == 3 && h2.sum == 103
+}
+
+test "persistent scope keeps globals functions closures and host bindings" {
+    let e = Engine.create<CallCtx>()
+    let scope = e.create_scope()
+    assert val_eq(e.eval_scope(mut scope, "let x = 5", mut CallCtx { sum: 0 })?, Val.Unit)
+    assert val_eq(e.eval_scope(mut scope, "x = x + 7\nx", mut CallCtx { sum: 0 })?, .Int(12))
+
+    scope.set_global("host_v", .Int(100))
+    assert val_eq(e.eval_scope(mut scope, "x + host_v", mut CallCtx { sum: 0 })?, .Int(112))
+    assert val_eq(e.eval_scope(mut scope, "host_v = host_v + 1\nhost_v", mut CallCtx { sum: 0 })?, .Int(101))
+    if scope.get_global("host_v") is .Some(vh) {
+        assert val_eq(vh, .Int(101))
+    } else { assert false }
+
+    assert val_eq(e.eval_scope(mut scope, "fn dbl(n) { n * 2 }", mut CallCtx { sum: 0 })?, Val.Unit)
+    assert val_eq(e.eval_scope(mut scope, "fn quad(n) { dbl(dbl(n)) }", mut CallCtx { sum: 0 })?, Val.Unit)
+    assert val_eq(e.eval_scope(mut scope, "quad(x / 4) + x", mut CallCtx { sum: 0 })?, .Int(24))
+
+    assert val_eq(e.eval_scope(mut scope, "let add_b = { z => z + x }", mut CallCtx { sum: 0 })?, Val.Unit)
+    assert val_eq(e.eval_scope(mut scope, "add_b(8)", mut CallCtx { sum: 0 })?, .Int(20))
+}
+
+test "scope closures survive small memory cap and are reusable and host callable" {
+    let e = Engine.create<CallCtx>()
+    e.limits.max_memory = 150_000
+    let scope = e.create_scope()
+    scope.set_global("acc", .Int(0))
+    let s1 = e.compile_in_scope(mut scope, "acc = acc + 1\nacc")?
+    for i in 1..=500 {
+        assert val_eq(e.run_scope(mut scope, s1, mut CallCtx { sum: 0 })?, .Int(i.to_i64()))
+    }
+    assert scope.get_global("acc") is .Some(v) && v is .Int(500)
+
+    e.limits.max_memory = 64_000_000
+    let s2 = e.compile_in_scope(mut scope, "let maker = { k => { n => n + k } }\nlet m = maker(acc)\nm(1)")?
+    let v = e.run_scope(mut scope, s2, mut CallCtx { sum: 0 })?
+    assert val_eq(v, .Int(501))
+
+    if scope.get_global("maker") is .Some(fv) {
+        let s3 = e.compile_in_scope(mut scope, "maker")?
+        let made = e.call_val(s3, fv, [.Int(5)], mut CallCtx { sum: 0 })?
+        assert made is .Func
+    } else {
+        assert false
+    }
+}

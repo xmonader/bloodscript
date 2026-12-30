@@ -250,6 +250,7 @@ test "VM core is directly resumable across HostCall events" {
                 ri += 1
             },
             .Failed(err) => fail err,
+            .Yield => fail ScriptError { msg: "unexpected yield", line: 0, col: 0 },
         }
     }
     assert ri == 2

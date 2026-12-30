@@ -1,0 +1,70 @@
+namespace bloodscript
+
+struct RunHost {
+    calls: u64,
+}
+
+fn rh_inc(mut h: RunHost, mut c: Call) {
+    h.calls += 1
+    c.ret = .Int(1)
+}
+
+fn run_lim_err(e: Engine<RunHost>, s: Script, lim: Limits) -> ScriptError {
+    let h = RunHost { calls: 0 }
+    let v = e.run_with_limits(s, mut h, lim) catch { x => return x }
+    ScriptError { msg: "expected error, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+test "per-run limits do not mutate engine limits and stats are readable" {
+    let e = Engine.create<RunHost>()
+    let s = e.compile("let a = [1, 2, 3]\nfor i in 0..100 { a.push(i) }\na.len()")?
+    let lim = Limits.default()
+    lim.max_steps = 50
+    let err = run_lim_err(e, s, lim)
+    assert err.limit_error && err.msg == "step limit exceeded"
+
+    assert val_eq(e.run(s, mut RunHost { calls: 0 })?, .Int(103))
+    let (v, st) = e.run_with_stats(s, mut RunHost { calls: 0 }, Limits.default())?
+    assert val_eq(v, .Int(103))
+    assert st.steps > 100 && st.peak_memory_bytes > 0 && st.peak_memory_bytes >= st.memory_bytes
+}
+
+fn run_for_err(e: Engine<RunHost>, mut r: Runner<RunHost>, n: u64) -> ScriptError {
+    let v = r.run_for(e, n) catch { x => return x }
+    let _ = v
+    ScriptError { msg: "expected limit error", line: 0, col: 0 }
+}
+
+test "pausable run slices by N steps and resumes to exact result" {
+    let src = "let a = []\nfor i in 0..300 { a.push(i * 2) }\nlet r = a.reduce(0, { acc, x => acc + x })\ntick(5) + r"
+    let e1 = Engine.create<RunHost>()
+    e1.register("tick", 1, rh_inc)
+    let s = e1.compile(src)?
+    let expected = e1.run(s, mut RunHost { calls: 0 })?
+
+    let r = e1.runner(s, RunHost { calls: 0 })
+    let slices: u64 = 0
+    let paused_first = false
+    loop {
+        slices += 1
+        match r.run_for(e1, 120)? {
+            .Paused => {
+                if slices == 1 { paused_first = true }
+                if slices > 5_000 { assert false; break }
+            },
+            .Done(v) => {
+                assert val_eq(v, expected)
+                break
+            },
+        }
+    }
+    assert paused_first
+    assert slices > 10
+    assert r.ctx.calls == 1
+    assert r.vm.steps_used() > 1_000
+
+    let lim = Limits.default()
+    lim.max_steps = 1_000
+    let r2 = e1.runner_with_limits(e1.compile("while true {}")?, RunHost { calls: 0 }, lim)
+    assert run_for_err(e1, mut r2, 50_000).msg == "step limit exceeded"
+}

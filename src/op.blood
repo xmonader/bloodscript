@@ -94,4 +94,5 @@ pub struct Script {
     pub places: Vec<PlaceSpec>,
     pub native_fp: u64,
     pub consts: Vec<Val> = [],
+    pub entry_fn: u64 = 0,
 }
