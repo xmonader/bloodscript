@@ -2,7 +2,7 @@
 
 An embeddable, sandboxed scripting language for Blood programs (targeting Blood `0.0.25`, pure Blood,
 `caps: []`, no FFI). `PLAN.md` is the specification, decisions, benchmark results and roadmap; this
-repository currently delivers milestones 1 and 2 plus the milestone-1 hardening review fixes.
+repository delivers milestones 1, 2 and 3 plus the milestone review hardening fixes.
 
 ## Layout
 
@@ -33,8 +33,9 @@ Run the CLI directly:
 .work/bloodscript --max-steps 10000 -e 'while true {}'
 ```
 
-The CLI prints non-unit results to stdout, errors to stderr with line and column, and exits `0` on
-success, `1` on script/IO errors and `2` on bad CLI arguments. `--max-steps N` can appear before or after `-e` or the file path.
+The CLI prints non-unit results to stdout, errors to stderr with line, column and a bounded call stack
+trace (`at NAME (line L, col C)`), and exits `0` on success, `1` on script/IO errors and `2` on bad CLI
+arguments. `--max-steps N` can appear before or after `-e` or the file path.
 
 ## Embedding
 
@@ -64,17 +65,28 @@ error goes in `c.err`. `Script` records a fingerprint of the engine's native nam
 time: `Engine.run` refuses a script on a different native registry or after new registrations (returns a
 `native registry mismatch` error). Re-registering a name replaces its arity and function in place at its
 existing index. Host return values are checked against string-length and value-nesting limits on entry.
+Errors set in `c.err` (including `c.int`/`c.text` type errors) are catchable by script `try/catch` when the
+script runs under `Engine.run`; sandbox limit errors (steps, memory, call depth, string/value size) are
+never catchable.
 
-## Language (milestones 1–2)
+## Language (milestones 1–3)
 
 - Values: unit `()`, `bool`, `i64`, `f64`, strings with escapes (`\n`, `\r`, `\t`, `\\`, `\"`, `\0`),
   arrays `[1, 2]` and string-keyed maps `#{ key: value, "k 2": value }`.
 - `let`, assignment (`=` and `+= -= *= /= %=`), value-copy semantics (`let b = a` copies containers; nested
   stores `a.b[2].c = x` mutate in place without deep-copying containers; compound place assignment
-  evaluates index expressions once). Out-of-range indices and missing keys are positioned script errors.
-- `if/else` expressions (including `else if` and omitted `else`), `while`, `loop`, `for x in array`,
-  `for i in a..b` and `a..=b`, `break`, `continue`, `return`.
+  evaluates index expressions once). Plain `=` to a missing map key (`m.x = 1`, `m["x"] = 1`) inserts it;
+  out-of-range indices, missing-key reads and missing intermediate steps are positioned script errors.
+- `if/else` expressions (including `else if` and omitted `else`), `while`, `loop` (also an expression
+  yielding `break value`), `for x in array`, `for i in a..b` and `a..=b` (safe at `i64::MAX`), `break`/`break value`,
+  `continue`, `return`.
 - `fn` with recursion and mutual recursion, calls, last expression is the script result.
+- Closures `{ x => body }` capturing by value at creation, named functions as values, runtime arity checks
+  when calling function values, and higher-order methods `map`, `filter`, `reduce`, `each`, `any`, `all`,
+  `find`, `sort`, `sort_by` (input arrays are not mutated).
+- `match` expressions with literals, `|` alternatives, ranges, binding names, `_` and `if` guards.
+- `throw value` and `try { ... } catch (e) { ... }`: runtime errors and native `c.err` errors arrive as a
+  `{message, line, col}` map, thrown values arrive as themselves, and limit errors are never catchable.
 - Comparison (`== != < <= > >=`), short-circuit `&& ||`, `!`; checked integer arithmetic and IEEE float
   arithmetic with mixing rules in `PLAN.md`. `to_int`/`to_float` conversions never trap.
 - String interpolation `"$x ${expr}"` with real error positions inside `${...}` and `$$` for a literal `$`.
@@ -91,7 +103,7 @@ existing index. Host return values are checked against string-length and value-n
 | `max_call_depth` | 128 | VM script frame depth (host stack is never used for script calls) |
 | `max_parse_depth` | 256 | Parser recursion and AST node height (hard ceiling 512) |
 | `max_string_len` | 1,048,576 | Max bytes of one string (literals, `+`, interpolation, `push`, `to_string`) |
-| `max_memory` | 67,108,864 | Budgeted live memory in slots, stack and built-in container growth |
+| `max_memory` | 67,108,864 | Budgeted live memory in slots, operand stack, captures, HOF frames and containers |
 | `max_value_depth` | 64 | Container nesting depth (hard ceiling 512; enforced for host values too) |
 | `max_params` | 255 | Max parameters per function |
 | `max_args` | 255 | Max call arguments |
@@ -99,4 +111,4 @@ existing index. Host return values are checked against string-length and value-n
 | `max_source_len` | 1,048,576 | Max source bytes (checked before lexing/parsing) |
 
 `max_value_depth` is capped at 512 internally; parser recursion is hard-capped at 512 frames even if
-`max_parse_depth` is raised. `PLAN.md` Status lists remaining milestone 3–6 gaps.
+`max_parse_depth` is raised. `PLAN.md` Status lists remaining milestone 4–6 gaps.

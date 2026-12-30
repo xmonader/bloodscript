@@ -173,12 +173,14 @@ Later: script modules, optional optimiser passes, `lsp`.
    - Assignment to a place (`x`, `m.f`, `a[i]`, chains like `a.b[2].c`) mutates in place with
      `std.mem.replace` take-edit-put-back on each container along the path, moving `Vec` handles instead of
      cloning containers. Plain `=` and compound `+= -= *= /= %=` evaluate dynamic index expressions once,
-     left-to-right, before the right-hand side. `=` on an existing field/index updates it; assigning to a
-     missing map key or out-of-range array index is an error (use `insert` to add a map key). Reading a
-     field, index, or variable yields a value copy; `let`, assignment and call arguments copy containers.
+     left-to-right, before the right-hand side. `=` on an existing field/index updates it; plain `=` to a missing map key at the **last** place step
+     (`m.x = 1`, `m["x"] = 1`) inserts the key. Assigning to an out-of-range array index, reading a missing
+     key, `m.missing += 1` on a missing key or any **missing intermediate** place step (`m.a.b = 1` when `a`
+     is absent) remains a positioned script error. Reading a field, index, or variable yields a value copy;
+     `let`, assignment and call arguments copy containers.
    - Value nesting depth is capped by `max_value_depth` (default 64, hard ceiling 512). Script array and map
      literals and stores check depth before constructing; native return values are checked at the VM
-     boundary (`Vm.resume_host`). `val_eq` and `val_display` are depth-bounded, and Blood's own `clone` and
+     boundary (`Vm.run` on host resume). `val_eq` and `val_display` are depth-bounded, and Blood's own `clone` and
      drop of recursive enums are stackless.
 
 5. Methods and built-ins (milestone 2):
@@ -203,17 +205,21 @@ Later: script modules, optional optimiser passes, `lsp`.
      map key membership or string substring), `keys(m)` and `values(m)` (arrays in sorted key order;
      values deep-copied), `to_string(x)` (top-level `Text` raw, numbers/bools formatted, arrays `[a, b]` and maps
      `#{"k": v}` with strings inside containers quoted and escaped; string limit checked before every append), `type_of(x)` (`unit`, `int`, `float`, `bool`,
-     `string`, `array`, `map`), `to_int` and `to_float`. Built-ins check `max_string_len`, `max_value_depth`
+     `string`, `array`, `map`, plus `function` for function values), `to_int` and `to_float`. Built-ins check `max_string_len`, `max_value_depth`
      and memory headroom before allocating.
    - Map keys are strings (`insert` with non-string key is a script error; map literals accept identifier
      or quoted string keys, duplicate literal keys are compile errors).
 6. Loops and interpolation (milestone 2):
    - `for x in array` iterates a snapshot copy of the array made once before the loop; `x` is a fresh value
      copy per iteration scoped to the loop. `for i in a..b` (exclusive) and `a..=b` (inclusive) evaluate
-     `a` and `b` once; non-integer bounds fail with a positioned script error. `loop { ... }` runs until
-     `break`. Bare `break` and `continue` apply to the innermost `while`, `for` or `loop` (outside a loop
-     they are compile errors). `break`/`continue` emit `DropTo(loop_base_stack)` so operand stack unwinds
-     cleanly even inside expression blocks (`return` pops the return value and drops the whole frame).
+     `a` and `b` once; non-integer bounds fail with a positioned script error. Inclusive `a..=b` loops step
+     with `ForRangeNext` on a back-edge so `9223372036854775805..=i64::MAX` runs its 3 iterations without
+     overflow. `loop { ... }` is an expression that runs until `break`; `break value` yields `value` (bare
+     `break` yields `()`, `while`/`for` yield `()`) through a per-loop result slot. `break` and `continue`
+     apply to the innermost `while`, `for` or `loop` (outside a loop they are compile errors; labelled breaks
+     are not supported). `break`/`continue` emit `DropTo(loop_base_stack)` (and `UnwindTry` for any `try`
+     handlers opened inside the loop) so the operand stack and handler stack unwind cleanly even inside
+     expression blocks (`return` pops the return value and drops the whole frame).
    - Interpolation `"$x ${expr}"`: `$name` interpolates a variable; `${expr}` parses one expression with
      real source line/column spans so syntax, compile and runtime errors inside braces carry exact inner
      positions; `$$` is a literal `$`, and `$` before anything else is a literal `$`. Strings format raw;
@@ -415,16 +421,15 @@ regression tests (and pre-fix failures/crashes reproduced):
 
 ### Milestone 2 (values): done
 
-What works now (all tested, 93 tests passing across the workspace including `spikes/embedding` and
-benchmark parity tests):
+What works now (tested across the workspace including `spikes/embedding` and benchmark parity tests):
 
 - Values: `unit`, `bool`, `i64`, `f64` (rules in Decisions 3), strings with escapes and `+` concatenation,
   arrays `[...]` and object maps `#{ key: val, "k 2": val }` (`Val.Arr`, `Val.Obj` with sorted keys).
 - Indexing `a[i]` (and `m["key"]`), fields `m.key`, nested in-place assignment `a.b[2].c = x` and compound
   `+= -= *= /= %=` with index expressions evaluated exactly once; out-of-range index and missing key are
   script errors with exact line/column. Copy semantics on `let`, assignment, storage and call arguments.
-- `for x in array`, `for i in a..b` and `a..=b`, `while`, `loop`, bare `break` and `continue`, `fn` with
-  recursion, `return`, last expression result; operand stack stays balanced across jumps inside
+- `for x in array`, `for i in a..b` and `a..=b`, `while`, `loop`, `break` and `continue` (value `break` added
+  in milestone 3 hardening), `fn` with recursion, `return`, last expression result; operand stack stays balanced across jumps inside
   expressions. String interpolation `"$x ${expr}"` with inner positions and `$$` escape.
 - Method calls `x.f(y)` with by-reference place receivers (`a.push(1)`, `m.items.push(1)` mutate in place
   without copying containers) and non-place value receivers; built-ins `len`, `push`, `pop`, `insert`,
@@ -440,9 +445,9 @@ benchmark parity tests):
 
 Known gaps (not in milestone 2, deferred to milestones 3–6):
 
-- Milestone 3 features are not started: no closures, `match`, `throw`/`try`/`catch` or script stack traces.
-  Script type/runtime errors and native `c.err` errors end the run and cannot be caught by the script.
-- No labeled or value-carrying `break`/`continue` (bare `break`/`continue` only); `for` iterates arrays and
+- Milestone 3 features are delivered (see the Milestone 3 section below). Milestone 4 embedding APIs are
+  still pending.
+- No labelled `break`/`continue`; `for` iterates arrays and
   integer ranges, not map keys directly (use `m.keys()` with `for`). Maps have string keys only.
 - Built-ins beyond the required list (e.g. higher-order `map`/`filter`/`sort`, numeric library) are not
   added yet (library milestone 6); method calls to user natives or script functions pass receiver by value.
@@ -454,3 +459,50 @@ Known gaps (not in milestone 2, deferred to milestones 3–6):
   are milestone 6.
 - Method syntax for registered natives and script functions exists by value; only VM built-ins write
   mutations back through a place reference.
+
+### Milestone 3 (control and errors): done, review hardening applied
+
+What works now (145 tests passing across the workspace including `cli`, `bench` parity and
+`spikes/embedding`; `blood check`, `blood lint` and `blood test` clean):
+
+- Closures `{ x => ... }`, `{ a, b => ... }`, `{ => ... }` with value capture at creation, nested and multi-level
+  captures, closures stored in variables/arrays/maps, passed and returned; named functions as values;
+  runtime arity/type checks for `f(1)`, `m.handler(1)`, `a[0](1)` and field-value calls; captured data in
+  memory accounting; function equality (`fn_index` + captures) and display (`<fn NAME>`) tested.
+- Higher-order methods `map`, `filter`, `reduce`, `each`, `any`, `all`, `find`, `sort`, `sort_by` as VM frames
+  with no host recursion; callbacks that throw, return early or nest higher-order calls work; inconsistent
+  comparators terminate without trapping.
+- `match` expressions with literal/unit patterns, `|` alternatives, integer ranges, binding names, `_` and
+  `if` guards; non-match is a positioned script error.
+- `throw`/`try`/`catch` as specified in Decision 9: runtime and host errors catchable as `{message, line, col}`
+  maps, thrown values arriving as themselves, limit errors never catchable, operand stack/locals/frames/
+  memory accounting restored on unwind. Verified with 50,000 throws from nested expressions, loops,
+  callbacks and nested tries under a 60 KB `max_memory` cap matching the result of an uncapped-memory run,
+  plus 2,000 unwinds out of HOF callbacks under an 80 KB cap.
+- `ScriptError.trace` bounded to 32 `TraceFrame { name, line, col }` entries (innermost first) on uncaught
+  script errors, host errors and limit errors; `display()` formats `at NAME (line L, col C)` lines and the
+  CLI prints them to stderr (verified with the built CLI binary on stderr and exit code 1).
+
+Review Part 1 hardening also completed in this round (each with regression tests):
+- 1- to 4-byte UTF-8 characters safe across strings, escapes, interpolation, map keys, comments and columns
+  (width decode masks fixed; `push_src_slice` char-boundary guarded).
+- Size-proportional pre-work step charges on all non-constant-time ops and built-ins (`insert`, `remove`,
+  `keys`, `values`, `contains`, equality, display, concat, interpolation, place walks), so unbounded shifting
+  loops hit the default step limit in well under a second.
+- Leaf missing map keys insert on `=`; exact mixed `i64`/`f64` `==`/`!=` and orderings without 2^53 rounding;
+  strict non-trapping `to_int`; overflow-safe inclusive `..=` ranges; `loop` as an expression with
+  `break value`; strings quoted and escaped inside container display; built-in name collision compile
+  error; CLI `--max-steps N` and `max_source_len`.
+
+Known gaps (deferred to milestones 4–6; milestone 4 NOT started):
+
+- No `Host` service API, script `Handle` values, host-to-script function calls or persistent script scope
+  (milestone 4). Top-level `fn` names are visible as function values and calls from script only.
+- Higher-order methods iterate snapshot copies and are pure with respect to the input array (mutations
+  inside callbacks via captures do not write back to outer variables because captures are by value).
+- Native/script method sugar `x.f(y)` outside built-ins passes the receiver by value (only VM built-ins on
+  place receivers mutate through a place reference).
+- Property/fuzz campaign (`blood test --fuzz` hostile lexer/parser/compiler runs) and formal fuzzing
+  harnesses are milestone 5 hardening work; manual hostile-limit and 15,000-script fuzz checks plus the
+  regression suites pass. `to_int` on NaN/inf/out-of-range is a catchable runtime error by design.
+- REPL and golden example programs are milestone 6.
