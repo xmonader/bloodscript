@@ -327,7 +327,7 @@ regression tests (and pre-fix failures/crashes reproduced):
 
 ### Milestone 2 (values): done
 
-What works now (all tested, 92 tests passing across the workspace including `spikes/embedding` and
+What works now (all tested, 93 tests passing across the workspace including `spikes/embedding` and
 benchmark parity tests):
 
 - Values: `unit`, `bool`, `i64`, `f64` (rules in Decisions 3), strings with escapes and `+` concatenation,
