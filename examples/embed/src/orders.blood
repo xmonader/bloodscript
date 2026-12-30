@@ -1,0 +1,169 @@
+namespace example_orders
+
+pub struct OrderHost {
+    pub customers: bloodscript.HandleTable,
+    pub names: Vec<str>,
+    pub tiers: Vec<str>,
+    pub approved: Vec<i64>,
+    pub native_calls: u64,
+}
+
+pub fn OrderHost.new() -> OrderHost {
+    OrderHost { customers: bloodscript.HandleTable.create(), names: [], tiers: [], approved: [], native_calls: 0 }
+}
+
+fn open_customer(mut h: OrderHost, mut c: bloodscript.Call) {
+    h.native_calls += 1
+    let .Some(nm) = c.text(0) else { return }
+    let .Some(tier) = c.text(1) else { return }
+    h.names.push(nm)
+    h.tiers.push(tier)
+    c.ret = h.customers.alloc("Customer")
+}
+
+fn tier(mut h: OrderHost, mut c: bloodscript.Call) {
+    h.native_calls += 1
+    let .Some(id) = c.check_handle(h.customers, 0, "Customer") else { return }
+    if id >= 1 && id <= h.tiers.len() {
+        c.ret = .Text(h.tiers[id - 1].clone())
+    } else {
+        c.err = .Some("customer backing row missing")
+    }
+}
+
+fn close_customer(mut h: OrderHost, mut c: bloodscript.Call) {
+    h.native_calls += 1
+    let .Some(id) = c.handle_id(0, "Customer") else { return }
+    if !h.customers.free("Customer", id) {
+        c.err = .Some("customer already closed")
+        return
+    }
+    c.ret = .Bool(true)
+}
+
+fn record_approval(mut h: OrderHost, mut c: bloodscript.Call) {
+    h.native_calls += 1
+    let .Some(amount) = c.int(0) else { return }
+    h.approved.push(amount)
+    c.set(amount > 0)
+}
+
+fn sum_lines(mut h: OrderHost, mut c: bloodscript.Call) {
+    h.native_calls += 1
+    let .Some(vals) = c.array(0) else { return }
+    if bloodscript.from_val<Vec<i64>>(bloodscript.Val.Arr(vals)) is .Some(nums) {
+        let total: i64 = 0
+        for n in nums { total += n }
+        c.set(total)
+    } else {
+        c.err = .Some("sum_lines: lines must all be ints")
+    }
+}
+
+fn order_flags(mut h: OrderHost, mut c: bloodscript.Call) {
+    h.native_calls += 1
+    let .Some(vip) = c.bool(0) else { return }
+    let .Some(opts) = c.arg<Map<str, i64>>(1, "a string-to-int map") else { return }
+    let out: Map<str, i64> = Map.new<str, i64>()
+    for (k, v) in opts.entries() { out.insert(k.clone(), v) }
+    let bonus = if vip { 10 } else { 0 }
+    out.insert("bonus", bonus)
+    c.set(out)
+}
+
+layer Host.OrderAudit: bloodscript.Host {
+    fn call(name: str, args: [bloodscript.Val]) -> bloodscript.Val fails { bloodscript.ScriptError } {
+        if name == "audit_event" {
+            if args.len() == 2 {
+                return bloodscript.Val.Bool(true)
+            }
+            fail bloodscript.ScriptError { msg: "audit_event expects 2 args", line: 0, col: 0 }
+        }
+        if name == "gateway_authorize" {
+            if args.len() == 1 && args[0] is .Int(n) {
+                if n > 50_000 {
+                    fail bloodscript.ScriptError { msg: "gateway declined: over ceiling", line: 0, col: 0 }
+                }
+                let code: i64 = n * 2 + 1
+                return bloodscript.Val.Int(code)
+            }
+            fail bloodscript.ScriptError { msg: "gateway_authorize expects int", line: 0, col: 0 }
+        }
+        fail bloodscript.ScriptError { msg: "unknown host op '${name}'", line: 0, col: 0 }
+    }
+}
+
+pub fn build_engine() -> bloodscript.Engine<OrderHost> {
+    let e = bloodscript.Engine.create<OrderHost>()
+    e.register("open_customer", 2, open_customer, "open_customer(name, tier) -> Customer handle")
+    e.register("tier", 1, tier, "tier(handle) -> customer tier (also cust.tier())")
+    e.register("close_customer", 1, close_customer, "close_customer(handle) -> bool")
+    e.register("record_approval", 1, record_approval, "record_approval(total) -> bool")
+    e.register("sum_lines", 1, sum_lines, "sum_lines(array) -> int")
+    e.register("apply_opts", 2, order_flags, "apply_opts(bool, map) -> map")
+    e.register_host("audit_event", 2, "audit_event(id, amount) -> bool via Host service")
+    e.register_host("gateway_authorize", 1, "gateway_authorize(amount) -> code via Host service")
+    e.set_const("TAX_RATE", .Float(0.05))
+    e.set_const("MAX_DISCOUNT", .Int(50))
+    e
+}
+
+pub fn order_script() -> str {
+    r#"fn rate_for(tier_name) {
+    if tier_name == "gold" { 10 } else { 0 }
+}
+let cust = open_customer("Ada", "gold")
+let lines = [120, 80, 30]
+let sub = sum_lines(lines)
+let sub_total = sub + MAX_DISCOUNT - MAX_DISCOUNT
+let auth = try {
+    audit_event(7, sub_total)
+    gateway_authorize(sub_total)
+} catch (e) {
+    -1
+}
+if auth < 0 {
+    0
+} else {
+    let rate = rate_for(cust.tier())
+    let total = (sub_total * (100 - rate)) / 100
+    record_approval(total)
+    total
+}"#
+}
+
+pub fn run_orders_with_host(e: bloodscript.Engine<OrderHost>, script: bloodscript.Script, mut app: OrderHost) -> bloodscript.Val needs { bloodscript.Host } fails { bloodscript.ScriptError } {
+    e.run_with_host(script, mut app)?
+}
+
+pub fn host_call_discount(e: bloodscript.Engine<OrderHost>, mut app: OrderHost) -> (bloodscript.Val, bloodscript.Val) fails { bloodscript.ScriptError } {
+    let s = e.compile("fn discount_for(sub) { if sub > 100 { sub / 5 } else { 0 } }\nlet extra = { x => x + 1 }")?
+    let d = e.call(s, "discount_for", [.Int(200)], mut app)?
+    let s2 = e.compile("let extra = { x => x * 2 }\nextra")?
+    let fval = e.run(s2, mut app)?
+    let d2 = e.call_val(s2, fval, [.Int(21)], mut app)?
+    (d, d2)
+}
+
+pub fn scope_demo(e: bloodscript.Engine<OrderHost>, mut app: OrderHost) -> (bloodscript.Val, i64) fails { bloodscript.ScriptError } {
+    let scope = e.create_scope()
+    scope.set_global("orders_seen", .Int(40))
+    let _ = e.eval_scope(mut scope, "let base = 3\nfn keep_name(n) { n }", mut app)?
+    let v = e.eval_scope(mut scope, "orders_seen = orders_seen + 1\nkeep_name(orders_seen) + base", mut app)?
+    let host_read = if scope.get_global("orders_seen") is .Some(ov) && ov is .Int(n) { n } else { -1 }
+    (v, host_read)
+}
+
+pub fn pausable_demo(e: bloodscript.Engine<OrderHost>, move app: OrderHost) -> (i64, u64) fails { bloodscript.ScriptError } {
+    let s = e.compile("let s = 0\nfor i in 0..400 { s += i }\ns")?
+    let runner = e.runner(s, move app)
+    loop {
+        match runner.run_for(e, 250)? {
+            .Paused => (),
+            .Done(v) => {
+                if v is .Int(n) { return (n, runner.vm.steps_used()) }
+                return (0 - 1, runner.vm.steps_used())
+            },
+        }
+    }
+}

@@ -186,6 +186,7 @@ pub fn Engine.run_with_host<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val 
 }
 
 
+@derive(Copy)
 pub struct RunStats {
     pub steps: u64,
     pub memory_bytes: u64,
@@ -272,7 +273,7 @@ fn scope_native_infos<C>(e: Engine<C>) -> Vec<NativeInfo> {
     infos
 }
 
-pub fn Engine.compile_in_scope<C>(mut e: Engine<C>, mut scope: Scope, src: str) -> Script fails { ScriptError } {
+pub fn Engine.compile_in_scope<C>(e: Engine<C>, mut scope: Scope, src: str) -> Script fails { ScriptError } {
     if scope.native_fp != native_registry_fp(e.natives) {
         fail ScriptError { msg: "native registry mismatch", line: 1, col: 1 }
     }
@@ -325,7 +326,7 @@ pub fn Engine.run_scope<C>(e: Engine<C>, mut scope: Scope, script: Script, mut c
     v
 }
 
-pub fn Engine.eval_scope<C>(mut e: Engine<C>, mut scope: Scope, src: str, mut ctx: C) -> Val fails { ScriptError } {
+pub fn Engine.eval_scope<C>(e: Engine<C>, mut scope: Scope, src: str, mut ctx: C) -> Val fails { ScriptError } {
     let script = e.compile_in_scope(mut scope, src)?
     e.run_scope(mut scope, script, mut ctx)?
 }

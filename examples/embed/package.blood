@@ -1,0 +1,6 @@
+Package {
+    name: "example_orders",
+    deps: [Dep { name: "bloodscript", source: .Path { path: "../.." }, caps: [] }],
+    caps: [],
+    test_caps: [.Stdio],
+}

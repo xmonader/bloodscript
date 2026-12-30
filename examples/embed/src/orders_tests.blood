@@ -1,0 +1,144 @@
+namespace example_orders
+
+fn host_err(e: bloodscript.Engine<OrderHost>, s: bloodscript.Script, mut app: OrderHost) -> bloodscript.ScriptError {
+    let v = provide { Host.OrderAudit } {
+        let r = run_orders_with_host(e, s, mut app) catch { x => return x }
+        r
+    }
+    bloodscript.ScriptError { msg: "expected error, got ${bloodscript.val_display(v)}", line: 0, col: 0 }
+}
+
+fn lim_err(e: bloodscript.Engine<OrderHost>, s: bloodscript.Script, lim: bloodscript.Limits) -> bloodscript.ScriptError {
+    let v = e.run_with_limits(s, mut OrderHost.new(), lim) catch { x => return x }
+    bloodscript.ScriptError { msg: "expected error, got ${bloodscript.val_display(v)}", line: 0, col: 0 }
+}
+
+fn run_scope_err(e: bloodscript.Engine<OrderHost>, s: bloodscript.Script, mut scope: bloodscript.Scope) -> bloodscript.ScriptError {
+    let v = e.run_scope(mut scope, s, mut OrderHost.new()) catch { x => return x }
+    bloodscript.ScriptError { msg: "expected error, got ${bloodscript.val_display(v)}", line: 0, col: 0 }
+}
+
+fn run_err(e: bloodscript.Engine<OrderHost>, s: bloodscript.Script) -> bloodscript.ScriptError {
+    let app = OrderHost.new()
+    let v = e.run(s, mut app) catch { x => return x }
+    bloodscript.ScriptError { msg: "expected error, got ${bloodscript.val_display(v)}", line: 0, col: 0 }
+}
+
+test "order engine runs mixed pure and Host natives with handles and constants" {
+    let e = build_engine()
+    let s = e.compile(order_script())?
+    let app = OrderHost.new()
+    provide { Host.OrderAudit } {
+        assert bloodscript.val_eq(run_orders_with_host(e, s, mut app)?, .Int(207))
+        assert app.approved.len() == 1 && app.approved[0] == 207
+        assert app.native_calls > 0
+    }
+    for k in 0..3 {
+        let fresh = OrderHost.new()
+        provide { Host.OrderAudit } {
+            assert bloodscript.val_eq(run_orders_with_host(e, s, mut fresh)?, .Int(207))
+            assert fresh.approved.len() == 1
+        }
+    }
+    assert bloodscript.val_eq(e.run(e.compile("MAX_DISCOUNT + 2")?, mut OrderHost.new())?, .Int(52))
+    assert bloodscript.val_eq(e.run(e.compile("TAX_RATE == 0.05")?, mut OrderHost.new())?, .Bool(true))
+}
+
+test "Host service errors are catchable with exact positions" {
+    let e = build_engine()
+    let s1 = e.compile("gateway_authorize(60000)")?
+    let app = OrderHost.new()
+    let err = host_err(e, s1, mut app)
+    assert err.msg == "gateway declined: over ceiling" && err.line == 1 && err.col == 1 && !err.limit_error
+
+    let s2 = e.compile("let r = try {\n  gateway_authorize(60000)\n} catch (e) { [e.message, e.line, e.col] }\nr")?
+    let app2 = OrderHost.new()
+    let v = provide { Host.OrderAudit } { run_orders_with_host(e, s2, mut app2)? }
+    if v is .Arr(xs) {
+        assert xs[0] is .Text(m) && m == "gateway declined: over ceiling"
+        assert xs[1] is .Int(l) && l == 2
+        assert xs[2] is .Int(c) && c == 3
+    } else { assert false }
+}
+
+test "customer handles support methods identity and stale/wrong-kind errors" {
+    let e = build_engine()
+    assert bloodscript.val_eq(e.run(e.compile("let c = open_customer(\"Bo\", \"silver\")\n[c.tier(), type_of(c), to_string(c)]")?, mut OrderHost.new())?,
+        bloodscript.Val.Arr([.Text("silver"), .Text("handle"), .Text("<Customer #1>")]))
+    let stale = run_err(e, e.compile("let c = open_customer(\"Bo\", \"silver\")\nclose_customer(c)\nc.tier()")?)
+    assert stale.msg.contains("stale or unknown handle #1")
+    assert stale.line == 3 && stale.col == 3
+
+    let scope = e.create_scope()
+    scope.set_global("other", bloodscript.val_handle("Card", 1))
+    let s = e.compile_in_scope(mut scope, "other.tier()")?
+    let werr = run_scope_err(e, s, mut scope)
+    assert werr.msg.contains("handle kind mismatch")
+}
+
+test "apply_opts and sum_lines typed helpers and conversions" {
+    let e = build_engine()
+    assert bloodscript.val_eq(e.run(e.compile("let m = apply_opts(true, #{ base: 5 })\nm.base + m.bonus")?, mut OrderHost.new())?, .Int(15))
+    assert bloodscript.val_eq(e.run(e.compile("sum_lines([4, 5, 6])")?, mut OrderHost.new())?, .Int(15))
+    let err = run_err(e, e.compile("sum_lines([4, \"bad\"])")?)
+    assert err.msg.contains("sum_lines") && err.line == 1
+}
+
+test "host calls script functions and kept function values repeatedly without leak" {
+    let e = build_engine()
+    let (d1, d2) = host_call_discount(e, mut OrderHost.new())?
+    assert bloodscript.val_eq(d1, .Int(40)) && bloodscript.val_eq(d2, .Int(42))
+
+    e.limits.max_memory = 100_000
+    let s = e.compile("fn discount_for(sub) { if sub > 100 { sub / 5 } else { 0 } }")?
+    for i in 1..=1_000 {
+        let got = e.call(s, "discount_for", [.Int(200)], mut OrderHost.new())?
+        assert bloodscript.val_eq(got, .Int(40))
+    }
+}
+
+test "persistent scope keeps globals and earlier functions" {
+    let e = build_engine()
+    let app_s = OrderHost.new()
+    let (v, host_read) = scope_demo(e, mut app_s)?
+    assert bloodscript.val_eq(v, .Int(44))
+    assert host_read == 41
+}
+
+test "pausable run slices work, per-run limits and stats and registry listing work" {
+    let e = build_engine()
+    let (n, steps) = pausable_demo(e, OrderHost.new())?
+    assert n == 79_800 && steps > 250
+
+    let r = e.runner(e.compile("let a = []\nfor i in 0..500 { a.push(i) }\na.len()")?, OrderHost.new())
+    let pauses: u64 = 0
+    loop {
+        match r.run_for(e, 150)? {
+            .Paused => { pauses += 1 },
+            .Done(v) => {
+                assert bloodscript.val_eq(v, .Int(500))
+                break
+            },
+        }
+        if pauses > 1_000 { assert false; break }
+    }
+    assert pauses > 5
+    assert r.vm.memory_used() <= r.vm.peak_mem_bytes
+
+    let lim = bloodscript.Limits.default()
+    lim.max_steps = 500
+    let s_inf = e.compile("try { while true {} } catch (e) { 1 }")?
+    let lerr = lim_err(e, s_inf, lim)
+    assert lerr.limit_error && lerr.msg == "step limit exceeded"
+    assert e.limits.max_steps != 500
+
+    let (sv, st) = e.run_with_stats(e.compile("let x = 3\nx + 4")?, mut OrderHost.new(), bloodscript.Limits.default())?
+    assert bloodscript.val_eq(sv, .Int(7)) && st.steps > 0 && st.peak_memory_bytes >= st.memory_bytes
+
+    let items = e.registered()
+    assert items.len() == 10
+    assert items[0].name == "open_customer" && items[0].doc.contains("Customer handle")
+    assert items[6].name == "audit_event" && items[6].kind == "host" && items[6].doc.contains("Host service")
+    assert items[8].name == "MAX_DISCOUNT" && items[8].kind == "const"
+    assert items[9].name == "TAX_RATE" && items[9].kind == "const"
+}

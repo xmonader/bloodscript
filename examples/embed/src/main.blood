@@ -1,0 +1,25 @@
+namespace example_orders
+
+pub fn main() -> u8 fails { bloodscript.ScriptError } {
+    let e = build_engine()
+    let s = e.compile(order_script())?
+    let app = OrderHost.new()
+    provide { Host.OrderAudit } {
+        let v = run_orders_with_host(e, s, mut app)?
+        if !(v is .Int(n) && n == 207) { return 1 }
+
+        let (d1, d2) = host_call_discount(e, mut OrderHost.new())?
+        if !(bloodscript.val_eq(d1, .Int(40)) && bloodscript.val_eq(d2, .Int(42))) { return 2 }
+
+        let app_s = OrderHost.new()
+        let (sv, sr) = scope_demo(e, mut app_s)?
+        if !(bloodscript.val_eq(sv, .Int(44)) && sr == 41) { return 3 }
+
+        let (pn, psteps) = pausable_demo(e, OrderHost.new())?
+        if !(pn == 79_800 && psteps > 250) { return 4 }
+
+        let items = e.registered()
+        if items.len() != 10 { return 5 }
+        0
+    }
+}
