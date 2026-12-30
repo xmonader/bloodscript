@@ -1675,7 +1675,7 @@ pub fn Vm.run(mut vm: Vm, script: Script) -> VmExit {
                 }
             },
             .Err(e) => {
-                if e.limit_error || vm.handlers.len() == 0 {
+                if e.limit_error || e.exit_code.is_some() || vm.handlers.len() == 0 {
                     return .Failed(attach_trace(move e, vm, script))
                 }
                 let payload = build_error_map(e.msg, e.line, e.col)

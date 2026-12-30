@@ -155,9 +155,7 @@ fn host_service_call(name: str, args: [Val]) -> Result<Val, ScriptError> needs {
     .Ok(v)
 }
 
-pub fn Engine.run_with_host<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val needs { Host } fails { ScriptError } {
-    check_native_fp(e, script)?
-    let vm = Vm.create(e.limits, script)
+fn drive_vm_host<C>(e: Engine<C>, mut vm: Vm, script: Script, mut ctx: C) -> Val needs { Host } fails { ScriptError } {
     loop {
         match vm.run(script) {
             .Yield => (),
@@ -170,7 +168,15 @@ pub fn Engine.run_with_host<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val 
                 if e.natives[ni].is_service {
                     match host_service_call(e.natives[ni].name, args) {
                         .Ok(rv) => vm.resume_host(move rv, sp),
-                        .Err(herr) => vm.resume_host_err(herr.msg, sp),
+                        .Err(herr) => {
+                            if herr.exit_code.is_some() || herr.limit_error {
+                                let h2 = herr
+                                if h2.line == 0 { h2.line = sp.line }
+                                if h2.col == 0 { h2.col = sp.col }
+                                fail h2
+                            }
+                            vm.resume_host_err(herr.msg, sp)
+                        },
                     }
                 } else {
                     let (ret, cerr) = invoke_pure_native(e.natives[ni], move args, mut ctx)
@@ -185,6 +191,11 @@ pub fn Engine.run_with_host<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val 
     }
 }
 
+pub fn Engine.run_with_host<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val needs { Host } fails { ScriptError } {
+    check_native_fp(e, script)?
+    let vm = Vm.create(e.limits, script)
+    drive_vm_host(e, mut vm, script, mut ctx)?
+}
 
 @derive(Copy)
 pub struct RunStats {
@@ -262,6 +273,10 @@ pub fn Scope.get_global(s: Scope, name: str) -> Option<Val> {
     .None
 }
 
+pub fn Scope.variable_names(s: Scope) -> Vec<str> {
+    s.names.clone()
+}
+
 pub fn Engine.create_scope<C>(e: Engine<C>) -> Scope {
     Scope { slots: [], names: [], by_name: new_str_u64_map(), sigs: [], code: [], places: [], fns: [], native_fp: native_registry_fp(e.natives) }
 }
@@ -282,6 +297,8 @@ pub fn Engine.compile_in_scope<C>(e: Engine<C>, mut scope: Scope, src: str) -> S
         fail limit_script_err("source length limit exceeded", 1, 1)
     }
     let ast = parse_ast(src, e.limits.max_parse_depth)?
+    let old_names_before = scope.names.len()
+    let old_slots_before = scope.slots.len()
     for i in 0..ast.root.len() {
         let sid = ast.root[i]
         if sid < ast.stmts.len() {
@@ -298,8 +315,20 @@ pub fn Engine.compile_in_scope<C>(e: Engine<C>, mut scope: Scope, src: str) -> S
         init_slots.push(sl)
     }
     let app = ScopeAppend { active: true, code: scope.code.clone(), places: scope.places.clone(), fns: scope.fns.clone(), sigs: scope.sigs.clone(), init_names: scope.names.clone(), init_slots: init_slots, global_count: scope.slots.len() }
+    let prev_names_n = old_names_before
+    let prev_slots_n = old_slots_before
     let infos = scope_native_infos(e)
-    let (script, new_sigs) = compile_full(ast, infos, e.limits, scope.native_fp, e.consts, app)?
+    let cf_res = compile_full(ast, infos, e.limits, scope.native_fp, e.consts, app) catch { ce => {
+        scope.slots.truncate(prev_slots_n)
+        scope.names.truncate(prev_names_n)
+        scope.by_name = new_str_u64_map()
+        for bi in 0..scope.names.len() {
+            let bslot = scope.by_name.get_cloned(scope.names[bi]) ?? bi
+            scope.by_name.insert(scope.names[bi].clone(), bslot)
+        }
+        fail ce
+    } }
+    let (script, new_sigs) = cf_res
     scope.code = script.code.clone()
     scope.places = script.places.clone()
     scope.fns = script.fns.clone()
@@ -321,6 +350,26 @@ pub fn Engine.run_scope<C>(e: Engine<C>, mut scope: Scope, script: Script, mut c
     let vm = Vm.create_at(e.limits, script, script.entry_fn, move slots, gcount)
     let (v, done_vm) = drive_pure(e, move vm, script, mut ctx)?
     let outg = done_vm.out_globals_of()
+    for i in 0..scope.slots.len() {
+        if i < outg.len() { scope.slots[i] = outg[i].clone() }
+    }
+    v
+}
+
+pub fn Engine.run_scope_with_host<C>(e: Engine<C>, mut scope: Scope, script: Script, mut ctx: C) -> Val needs { Host } fails { ScriptError } {
+    check_native_fp(e, script)?
+    if script.entry_fn >= script.fns.len() {
+        fail ScriptError { msg: "scope script entry out of range", line: 1, col: 1 }
+    }
+    let nslots = script.fns[script.entry_fn].n_slots
+    let slots: Vec<Val> = Vec.filled<Val>(nslots, Val.Unit)
+    for i in 0..scope.slots.len() {
+        if i < slots.len() { slots[i] = scope.slots[i].clone() }
+    }
+    let gcount = scope.slots.len()
+    let vm = Vm.create_at(e.limits, script, script.entry_fn, move slots, gcount)
+    let v = drive_vm_host(e, mut vm, script, mut ctx)?
+    let outg = vm.out_globals_of()
     for i in 0..scope.slots.len() {
         if i < outg.len() { scope.slots[i] = outg[i].clone() }
     }

@@ -501,6 +501,7 @@ pub struct ScriptError {
     pub file: str = "",
     pub hint: str = "",
     pub source_text: str = "",
+    pub exit_code: Option<i64> = .None,
 }
 
 pub fn limit_script_err(msg: str, line: u64, col: u64) -> ScriptError {

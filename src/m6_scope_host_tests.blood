@@ -1,0 +1,63 @@
+namespace bloodscript
+
+layer Host.ExitLayer: Host {
+    fn call(name: str, args: [Val]) -> Val fails { ScriptError } {
+        let _ = name
+        let _ = args
+        fail ScriptError { msg: "exit requested", line: 0, col: 0, exit_code: .Some(7) }
+    }
+}
+
+layer Host.DoubleLayer: Host {
+    fn call(name: str, args: [Val]) -> Val fails { ScriptError } {
+        if name == "h_double" && args.len() == 1 && args[0] is .Int(n) {
+            return Val.Int(n * 2)
+        }
+        fail ScriptError { msg: "bad host call", line: 0, col: 0 }
+    }
+}
+
+test "m6 host exit_code errors are never catchable by scripts" {
+    let e = Engine.create<u64>()
+    e.register_host("do_exit", 0)
+    let s = e.compile("let r = try { do_exit() } catch (er) { 99 }\nr + 1")?
+    let h: u64 = 0
+    let r = provide { Host.ExitLayer } { try e.run_with_host(s, mut h) }
+    match r {
+        .Ok(_) => assert false,
+        .Err(se) => {
+            assert se.exit_code == .Some(7) && se.msg == "exit requested"
+            assert se.line == 1 && se.col == 15
+        }
+    }
+}
+
+test "m6 scope with host natives persists values and rolls back failed compiles" {
+    let e = Engine.create<u64>()
+    e.register_host("h_double", 1)
+    let sc = e.create_scope()
+    let h: u64 = 0
+    let s1 = e.compile_in_scope(mut sc, "let x = 6")?
+    let r1 = provide { Host.DoubleLayer } { e.run_scope_with_host(mut sc, s1, mut h)? }
+    assert val_eq(r1, .Unit)
+    let s2 = e.compile_in_scope(mut sc, "x = h_double(x)\nx")?
+    let v2 = provide { Host.DoubleLayer } { e.run_scope_with_host(mut sc, s2, mut h)? }
+    assert val_eq(v2, .Int(12))
+    let gv = sc.get_global("x") ?? .Unit
+    assert val_eq(gv, .Int(12))
+    assert sc.variable_names().len() == 1
+}
+
+test "m6 failed scope compile leaves variable list clean" {
+    let e = Engine.create<u64>()
+    let sc = e.create_scope()
+    let ok_s = e.compile_in_scope(mut sc, "let good = 1")?
+    let _ = ok_s
+    let bad = try e.compile_in_scope(mut sc, "let ghost = missing_xyz")
+    assert bad.is_err()
+    let names = sc.variable_names()
+    let has_ghost = false
+    for i in 0..names.len() { if names[i] == "ghost" { has_ghost = true } }
+    assert !has_ghost
+    assert names.len() == 1
+}
