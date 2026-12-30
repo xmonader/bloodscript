@@ -869,10 +869,12 @@ fn parse_control_after_kw(mut p: Parser, t: Token) -> u64 fails { ScriptError } 
 fn parse_label_expr_after_name(mut p: Parser, lname: str, t: Token) -> u64 fails { ScriptError } {
     let _ = p_expect(mut p, TokenKind.Colon, "':' after loop label")?
     p_skip_nl(mut p)
+    p.label_names.push(lname.clone())
     let inner_e = parse_primary(mut p)?
+    p.label_names.truncate(p.label_names.len() - 1)
     let is_loop_e = inner_e < p.exprs.len() && (p.exprs[inner_e].kind is .Loop(_) || p.exprs[inner_e].kind is .While(_, _))
     if !is_loop_e { fail err_at("label must be attached to a loop", t.span) }
-    add_expr(mut p, ExprKind.Labeled(lname, inner_e), t.span)?
+    add_expr(mut p, ExprKind.Labeled(lname.clone(), inner_e), t.span)?
 }
 
 fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
@@ -893,6 +895,12 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
     if t.kind is .Bool(b) { return add_expr(mut p, ExprKind.Bool(b), t.span)? }
     if t.kind is .Str(s) { return add_expr(mut p, ExprKind.Str(s.clone()), t.span)? }
     if t.kind is .StrInterp(segs) { return parse_interp(mut p, segs, t.span)? }
+    if t.kind is .Ident(lnm_e) {
+        let le = lnm_e.clone()
+        if p.pos < p.tokens.len() && p.tokens[p.pos].kind == TokenKind.Colon {
+            return parse_label_expr_after_name(mut p, le, t)?
+        }
+    }
     if t.kind is .Ident(name) {
         if p_is(p, TokenKind.LParen) {
             let _ = p_bump(mut p)
@@ -945,12 +953,6 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
     if t.kind is .Label(lnm) {
         let lname = lnm.clone()
         return parse_label_expr_after_name(mut p, lname, t)?
-    }
-    if t.kind is .Ident(lnm_e) {
-        let le = lnm_e.clone()
-        if p.pos < p.tokens.len() && p.tokens[p.pos].kind == TokenKind.Colon {
-            return parse_label_expr_after_name(mut p, le, t)?
-        }
     }
     fail err_at("expected expression", t.span)
 }
