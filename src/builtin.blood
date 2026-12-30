@@ -29,6 +29,11 @@ pub fn builtin_by_name(name: str) -> Option<u64> {
     .None
 }
 
+pub fn is_builtin_name_reserved(name: str) -> bool {
+    if builtin_by_name(name).is_some() { return true }
+    name == "map" || name == "filter" || name == "reduce" || name == "each" || name == "any" || name == "all" || name == "find" || name == "sort" || name == "sort_by"
+}
+
 pub fn builtin_args_ok(bid: u64, total_args: u64) -> bool {
     total_args == builtin_want_total(bid)
 }

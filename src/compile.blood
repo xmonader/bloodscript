@@ -940,6 +940,9 @@ fn compile_ast_script(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp
         if sigs_by_name.contains(defs[i].name) {
             fail cerr("duplicate function '${defs[i].name}'", defs[i].name_span)
         }
+        if is_builtin_name_reserved(defs[i].name) {
+            fail cerr("function name '${defs[i].name}' conflicts with a built-in", defs[i].name_span)
+        }
         if native_by_name.contains(defs[i].name) {
             fail cerr("function name '${defs[i].name}' conflicts with a native", defs[i].name_span)
         }

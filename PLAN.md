@@ -189,7 +189,11 @@ Later: script modules, optional optimiser passes, `lsp`.
      Free function form `f(x, y)` behaves the same (`push(a, 1)` mutates `a` if `a` is a place).
      For a script function or registered native with matching name and arity `argc + 1`, `x.f(y)` is
      syntactic sugar for `f(x, y)` (native `Call` args remain by-value copies). Unknown methods and
-     wrong method arity are compile errors at the method name span.
+     wrong method arity are compile errors at the method name span. Rule for name collisions:
+     a script `fn` declaration whose name equals a built-in or higher-order built-in method name is a
+     compile error (`function name '...' conflicts with a built-in`) at the function name span, so user
+     definitions are never silently ignored by method dispatch (local function-value variables are a
+     separate namespace for values).
    - Built-ins now (`x` is receiver, total arg counts include `x`): `len(x)` (`str` byte length, array or
      map length), `push(x, v)` (appends to array or appends string to string; returns unit), `pop(x)`
      (removes and returns last array element; `pop on empty array` is a positioned script error),

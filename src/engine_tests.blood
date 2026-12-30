@@ -125,7 +125,7 @@ test "fn recursion and mutual calls use VM frames" {
     assert run_plain_int(fib)? == 144
     let parity = "fn even(n) { if n == 0 { true } else { odd(n - 1) } }\nfn odd(n) { if n == 0 { false } else { even(n - 1) } }\neven(20) && !odd(20)"
     assert run_plain_bool(parity)?
-    let early = "fn find(n) { while n > 0 { if n == 3 { return 99 }\n n -= 1 }\n 0 }\nfind(5)"
+    let early = "fn find_local(n) { while n > 0 { if n == 3 { return 99 }\n n -= 1 }\n 0 }\nfind_local(5)"
     assert run_plain_int(early)? == 99
 }
 
