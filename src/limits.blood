@@ -11,6 +11,7 @@ pub struct Limits {
     pub max_params: u64 = 255,
     pub max_args: u64 = 255,
     pub max_slots: u64 = 65_535,
+    pub max_source_len: u64 = 1_048_576,
 }
 
 pub fn Limits.default() -> Limits {

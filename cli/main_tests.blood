@@ -45,3 +45,38 @@ test "external package registers natives with fn(mut C, mut Call) ABI" {
     assert bloodscript.val_eq(v, bloodscript.Val.Int(22))
     assert h.sum == 11
 }
+
+test "cli --max-steps option parses anywhere and limits execution" {
+    let o1 = parse_options(["--max-steps", "250", "-e", "1+1"])?
+    if o1.mode is .Expr(s) { assert s == "1+1" } else { assert false }
+    assert o1.max_steps is .Some(250)
+
+    let o2 = parse_options(["-e", "2+2", "--max-steps", "500"])?
+    if o2.mode is .Expr(s) { assert s == "2+2" } else { assert false }
+    assert o2.max_steps is .Some(500)
+
+    let o3 = parse_options(["--max-steps", "300", "prog.bs"])?
+    if o3.mode is .File(s) { assert s == "prog.bs" } else { assert false }
+    assert o3.max_steps is .Some(300)
+
+    let o4 = parse_options(["-e", "40+2"])?
+    assert o4.max_steps is .None
+
+    assert opts_err_msg(["--max-steps"]) == "usage: --max-steps expects a non-negative integer"
+    assert opts_err_msg(["--max-steps", "abc", "-e", "1"]) == "usage: --max-steps expects a non-negative integer"
+    assert opts_err_msg(["--bogus", "x"]) == "unknown option: --bogus"
+
+    assert exec_steps_err("while true {}", .Some(200)) == "step limit exceeded"
+    let v = execute_steps("6 * 7", .Some(500))?
+    assert bloodscript.val_eq(v, bloodscript.Val.Int(42))
+}
+
+fn opts_err_msg(args: [str]) -> str {
+    let _ = parse_options(args) catch { e => return e.msg }
+    "no error"
+}
+
+fn exec_steps_err(src: str, ms: Option<u64>) -> str {
+    let _ = execute_steps(src, ms) catch { e => return e.msg }
+    "no error"
+}

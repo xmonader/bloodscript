@@ -30,10 +30,11 @@ Run the CLI directly:
 .work/bloodscript -e 'let a = [10, 20]; let m = #{ items: a }; m.items.push(30); m.items[2]'
 .work/bloodscript -e 'let n = 7; "n=$n next=${n + 1}"'
 .work/bloodscript path/to/script.bs
+.work/bloodscript --max-steps 10000 -e 'while true {}'
 ```
 
 The CLI prints non-unit results to stdout, errors to stderr with line and column, and exits `0` on
-success, `1` on script/IO errors and `2` on bad CLI arguments.
+success, `1` on script/IO errors and `2` on bad CLI arguments. `--max-steps N` can appear before or after `-e` or the file path.
 
 ## Embedding
 
@@ -95,6 +96,7 @@ existing index. Host return values are checked against string-length and value-n
 | `max_params` | 255 | Max parameters per function |
 | `max_args` | 255 | Max call arguments |
 | `max_slots` | 65,535 | Max local/parameter slots per function |
+| `max_source_len` | 1,048,576 | Max source bytes (checked before lexing/parsing) |
 
 `max_value_depth` is capped at 512 internally; parser recursion is hard-capped at 512 frames even if
 `max_parse_depth` is raised. `PLAN.md` Status lists remaining milestone 3–6 gaps.

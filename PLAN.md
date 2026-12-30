@@ -350,7 +350,9 @@ benchmark parity tests):
   `remove`, `contains`, `keys`, `values`, `to_string`, `type_of` (plus `to_int`, `to_float`). Method
   semantics, map rules and float rules in Decisions 3–6.
 - Limits: `max_steps`, `max_call_depth`, `max_parse_depth` (also AST height), `max_string_len`,
-  `max_memory`, `max_value_depth`, `max_params`, `max_args`, `max_slots`, all on `Limits`.
+  `max_memory`, `max_value_depth`, `max_params`, `max_args`, `max_slots`, and `max_source_len`
+  (default 1 MiB source bytes, checked before lexing/parsing), all on `Limits`. The CLI accepts
+  `--max-steps N` anywhere alongside `-e EXPR` or a file path.
 - Move-on-last-use for last-use variables in non-loop top-level statements; benchmark numbers above.
 - Benchmark suite in `bench/` (`blood bench`) compared with pure-Blood `pkg/lua`; sorted-Vec map choice
   benchmarked and justified. `README.md` documents usage.

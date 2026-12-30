@@ -984,6 +984,9 @@ fn compile_ast_script(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp
 }
 
 fn compile_script(src: str, natives: [NativeInfo], limits: Limits, native_fp: u64) -> Script fails { ScriptError } {
+    if src.len() > limits.max_source_len {
+        fail limit_script_err("source length limit exceeded", 1, 1)
+    }
     let ast = parse_ast(src, limits.max_parse_depth)?
     compile_ast_script(ast, natives, limits, native_fp)?
 }

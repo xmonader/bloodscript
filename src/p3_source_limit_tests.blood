@@ -1,0 +1,32 @@
+namespace bloodscript
+
+test "p3 max_source_len stops oversized source before parsing" {
+    // 2 MiB comment-only source compiles fine without a source limit (pure comments, no huge string literal).
+    let big: str = ""
+    for i in 0..32_768 { big.push("//0123456789012345678901234567890123456789012345678901234567890123\n") }
+    // fix size: each chunk > 50 bytes; 32768 * 66 bytes > 2 MiB
+    let e = Engine.create<TestHost>()
+    assert big.len() > e.limits.max_source_len
+    let err = p3_source_err(e, big)
+    assert err.msg == "source length limit exceeded"
+    assert err.line == 1 && err.col == 1
+    assert err.limit_error
+
+    let small_e = Engine.create<TestHost>()
+    small_e.limits.max_source_len = 100
+    assert p3_source_err(small_e, repeat_part("a", 200, "", "")).msg == "source length limit exceeded"
+    let ok_s = small_e.compile("1 + 2")?
+    assert ok_s.fns.len() == 1
+}
+
+fn p3_source_err(e: Engine<TestHost>, src: str) -> ScriptError {
+    let _ = e.compile(src) catch { err => return err }
+    ScriptError { msg: "expected source limit error", line: 0, col: 0 }
+}
+
+test "p3 source below source limit compiles" {
+    let e = Engine.create<TestHost>()
+    e.limits.max_source_len = 1000
+    let s = e.compile("1 + 2")?
+    assert s.fns.len() == 1
+}

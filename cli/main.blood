@@ -10,6 +10,11 @@ enum CliMode {
     Expr(str),
 }
 
+struct CliOptions {
+    mode: CliMode,
+    max_steps: Option<u64>,
+}
+
 priv fn usage_error(msg: str) -> bloodscript.ScriptError {
     bloodscript.ScriptError { msg: msg.clone(), line: 0, col: 0 }
 }
@@ -30,6 +35,39 @@ priv fn parse_mode(args: [str]) -> CliMode fails { bloodscript.ScriptError } {
     CliMode.File(args[0].clone())
 }
 
+priv fn parse_options(args: [str]) -> CliOptions fails { bloodscript.ScriptError } {
+    let rest: Vec<str> = []
+    let max_steps: Option<u64> = .None
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--max-steps" {
+            if i + 1 >= args.len() {
+                fail usage_error("usage: --max-steps expects a non-negative integer")
+            }
+            let raw = args[i + 1].clone()
+            let ms = std.num.parse_u64(raw) catch { _ => fail usage_error("usage: --max-steps expects a non-negative integer") }
+            max_steps = .Some(ms)
+            i += 2
+            continue
+        }
+        if args[i].starts_with("--") {
+            let flag = args[i].clone()
+            fail usage_error("unknown option: $flag")
+        }
+        rest.push(args[i].clone())
+        i += 1
+    }
+    CliOptions { mode: parse_mode(rest)?, max_steps: max_steps }
+}
+
+priv fn execute_steps(src: str, max_steps: Option<u64>) -> bloodscript.Val fails { bloodscript.ScriptError } {
+    let e = bloodscript.Engine.create<CliHost>()
+    if max_steps is .Some(ms) { e.limits.max_steps = ms }
+    let script = e.compile(src)?
+    let h = CliHost { calls: 0 }
+    e.run(script, mut h)?
+}
+
 priv fn execute(src: str) -> bloodscript.Val fails { bloodscript.ScriptError } {
     let e = bloodscript.Engine.create<CliHost>()
     let script = e.compile(src)?
@@ -44,18 +82,19 @@ priv fn report_error(err: bloodscript.ScriptError) needs { std.sys.Stdio } {
 
 fn cli_entry() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
     let args = std.os.args()
-    let mode = parse_mode(args) catch { e => {
+    let opts = parse_options(args) catch { e => {
         report_error(e)
         return 2
     } }
-    let src: str = match mode {
+    let max_steps = opts.max_steps
+    let src: str = match opts.mode {
         .Expr(s) => s.clone(),
         .File(path) => std.sys.Fs.read_text(path) catch { _ => {
             std.sys.Stdio.eprintln("cannot read script file: $path")
             return 1
         } },
     }
-    let v = execute(src) catch { e => {
+    let v = execute_steps(src, max_steps) catch { e => {
         report_error(e)
         return 1
     } }
