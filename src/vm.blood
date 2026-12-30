@@ -410,52 +410,31 @@ fn push_script_frame(mut vm: Vm, script: Script, fn_idx: u64, move args: Vec<Val
     if vm.frames.len() >= vm.max_call_depth {
         fail limit_script_err("call depth limit exceeded", sp.line, sp.col)
     }
-    let frame_steps = nslots / 4 + 1
-    charge_steps(mut vm, frame_steps, sp)?
     let slots: Vec<Val> = Vec.filled<Val>(nslots, .Unit)
     let sb: Vec<u64> = Vec.filled<u64>(nslots, 32)
-    // Compute exact frame byte footprint before charging so limit failure leaves no partial frame.
-    let mems: Vec<u64> = []
-    let total_arg_bytes: u64 = 0
     for k in 0..arity {
-        if k < a_vec.len() {
-            let bm = val_mem(a_vec[k])
-            mems.push(bm)
-            total_arg_bytes += bm
-        } else {
-            mems.push(32)
-        }
-    }
-    for k in 0..ncap {
-        if k < c_vec.len() {
-            let bm = val_mem(c_vec[k])
-            mems.push(bm)
-            total_arg_bytes += bm
-        } else {
-            mems.push(32)
-        }
-    }
-    let slots_mem_actual = (nslots - (arity + ncap)) * 32 + total_arg_bytes
-    charge_mem(mut vm, slots_mem_actual, sp)?
-    vm.frames.push(Frame { fn_index: fn_idx, ip: start, slots: slots, slot_bytes: sb, stack: [], stack_bytes: [], hof: .None })
-    let nti = vm.frames.len() - 1
-    for k in 0..arity {
-        if k < a_vec.len() {
+        if k < a_vec.len() && k < slots.len() {
             let v = std.mem.replace(mut a_vec[k], Val.Unit)
-            vm.frames[nti].slots[k] = v
-            vm.frames[nti].slot_bytes[k] = mems[k]
+            let bm = val_mem(v)
+            sb[k] = bm
+            slots[k] = v
         }
     }
     for k in 0..ncap {
         let dst = arity + k
-        if k < c_vec.len() {
+        if k < c_vec.len() && dst < slots.len() {
             let v = std.mem.replace(mut c_vec[k], Val.Unit)
-            if dst < vm.frames[nti].slots.len() {
-                vm.frames[nti].slots[dst] = v
-                vm.frames[nti].slot_bytes[dst] = mems[arity + k]
-            }
+            let bm = val_mem(v)
+            sb[dst] = bm
+            slots[dst] = v
         }
     }
+    let total_b: u64 = 0
+    for i in 0..sb.len() { total_b = sat_add_u64(total_b, sb[i]) }
+    charge_steps(mut vm, nslots / 4 + 1, sp)?
+    charge_mem(mut vm, total_b, sp)?
+    // Frame pushed fully populated after all fallible charges; innermost frame at error always matches e.span.
+    vm.frames.push(Frame { fn_index: fn_idx, ip: start, slots: slots, slot_bytes: sb, stack: [], stack_bytes: [], hof: .None })
 }
 
 fn push_direct_call_frame(mut vm: Vm, script: Script, fn_idx: u64, arity: u64, sp: Span) fails { ScriptError } {
@@ -1285,7 +1264,9 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 push_val(mut vm, move ret_v, sp)?
             },
             .Return => {
-                let ret = if vm.frames[ti].stack.len() > 0 { pop_val(mut vm, sp)? } else { Val.Unit }
+                let (ret, rmem) = if vm.frames[ti].stack.len() > 0 { pop_val_b(mut vm, sp)? } else { (Val.Unit, 32u64) }
+                // Charge result push steps BEFORE popping the callee frame so a limit trace names this frame.
+                if vm.frames.len() > 1 && rmem > 256 { charge_steps(mut vm, copy_extra_steps(rmem), sp)? }
                 if vm.frames.len() == 1 && vm.scope_global_count > 0 {
                     let og: Vec<Val> = []
                     let maxn = if vm.scope_global_count < vm.frames[ti].slots.len() { vm.scope_global_count } else { vm.frames[ti].slots.len() }
@@ -1295,7 +1276,7 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 let leftover: u64 = sum_slot_bytes(vm.frames[ti])
                 leftover = sat_add_u64(leftover, sum_stack_bytes(vm.frames[ti]))
                 let ho1 = std.mem.replace(mut vm.frames[ti].hof, .None)
-                if ho1 is .Some(h1) { leftover += hof_state_mem(mut vm, h1) }
+                if ho1 is .Some(h1) { leftover = sat_add_u64(leftover, hof_state_mem(mut vm, h1)) }
                 release_mem(mut vm, leftover)
                 let old_slots = std.mem.replace(mut vm.frames[ti].slots, [])
                 let old_sb = std.mem.replace(mut vm.frames[ti].slot_bytes, [])
@@ -1309,7 +1290,11 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 if vm.frames.len() == 0 {
                     return .Done(ret)
                 }
-                push_val(mut vm, move ret, sp)?
+                // Infallible push: memory never increases past pre-return level (frame memory was released above).
+                let nti = vm.frames.len() - 1
+                vm.frames[nti].stack.push(move ret)
+                vm.frames[nti].stack_bytes.push(rmem)
+                vm.mem_bytes += rmem
             },
         }
         }
