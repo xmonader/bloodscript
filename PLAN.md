@@ -223,7 +223,7 @@ Later: script modules, optional optimiser passes, `lsp`.
    - Interpolation `"$x ${expr}"`: `$name` interpolates a variable; `${expr}` parses one expression with
      real source line/column spans so syntax, compile and runtime errors inside braces carry exact inner
      positions; `$$` is a literal `$`, and `$` before anything else is a literal `$`. Strings format raw;
-     other values use `to_string` formatting. `max_string_len` is checked before every append.
+     other values use `to_string` formatting. Strings inside displayed containers quote `"`, `\`, control escapes and `$` (`$$` escape) so container display text parses back to an equal `Val`. `max_string_len` is checked before every append.
 
 ## Benchmarks (milestone 2)
 
@@ -558,6 +558,83 @@ blood profile bloodscript_cli.main --runs 5 --limit 8 -- .work/prof_loop.bs
   compilation); instructions **2.395B -> 443.67M** (5.4x fewer executed instructions); branch misses
   2.29M -> 631.3K. Static `step_one` code size 45,050 B -> 35,416 B, spills 1,583 -> 1,215.
 
+## Milestone 5 hardening notes
+
+### Trap-source audit (all non-test `src/` reviewed)
+
+There are **zero** `assert` and **zero** `.unwrap` calls in non-test `src/` files (`Vec.pop()` results
+always use `??` fallback or are guarded by `len` checks). `limits` values are never added without
+checked/capped arithmetic (`max_value_depth` is capped to `min(value, 512)` before adding `+ 1`).
+
+| Trap class | Where it could happen | Fix / proof of non-trap |
+|---|---|---|
+| Integer arithmetic overflow | `+ - * / %`, unary `-`, local compound ops, range loops | Script ops use `checked_add/sub/mul/div/rem/neg` catching `std.Overflow`/`DivByZero` into positioned script errors. `LocalBinInt`/`LocalCompound` inline checked Int paths. `ForRangeStep`/`ForRangeNext` only compute `iv + 1` after `iv != i64::MAX`. |
+| Limit-field arithmetic (`u64::MAX` limits) | `max_value_depth + 1`, memory byte sums, `max - used` headroom | `dcap = min(max_value_depth, 512)` used before all `+1` depth-cap math (fixed a real `u64::MAX` `max_value_depth` overflow in `StorePlace`). `mem_bytes` sums use `sat_add_u64` and `val_mem` caps at `4e18` (< `i64::MAX`); `hof_state_mem` uses saturating addition. All headroom checks test `extra > max` before `max - extra`. |
+| Signed/unsigned & float conversions | `i64.to_u64()`, `u64.to_i64()`, `u64.to_u8()`, `f64.to_i64()` | Every `i64.to_u64()` site is guarded by `>= 0` (`step_index`, `array_index_arg`, `apply_store`, `index_get_value`, `SlotIndexGet`, `pre_index_int`). Only `to_u8` is `(x >> sh) & 255` (`0..255`). `.to_i64()` on `u64` applies to lengths/`val_mem` (`<= 4e18`) far below `i64::MAX`. Float `.to_i64()` (in `B_TO_INT`, `Op.ToInt` VM arm, `compare_int_f64`) runs only after `!is_nan`/`is_finite` and `[-2^63, 2^63)` range checks. |
+| String slicing & `.byte(` | lexer slices, quoted display slices, `push_src_slice` | `byte_at` guards `i < s.len()`. `push_src_slice`, `push_quoted_str` and `${...}` slice check `is_char_boundary` and `b <= len`; `${...}` slice failure raises positioned syntax error rather than trapping. UTF-8 lead masks ordered non-overlapping (`0x80` continuation, `0xC0` 2-byte, `0xE0` 3-byte, `0xF0` 4-byte). |
+| Container indexing / stack underflow | VM `code[ip]`, `slots[s]`, `places[pid]`, `fns[fi]`, `stack` pops | Every bytecode operand index is bounds-checked before indexing (`ip < code.len()`, `slot < slots.len()`, `pid < places.len()`, `fi < fns.len()`, etc.). Call/builtin/store arms verify `stack.len()` against `argc`/`nix` before popping; `Vec.pop()` uses `??`. `map_search` binary search keeps `lo < hi` so `mid < len`. |
+| Place / store recursion & partial mutation | `place_read`, `apply_store`, `take_steps` on nested paths | Path `steps` length comes from place AST bounded by AST height `<= 512` (plus `sidx > 1024` guard). `place_store` applies after read-only `place_store_delta` validation (no partial mutation on error). `take_steps` restores `root` on every error branch. |
+| Host stack recursion on values | `val_eq`, `val_display`, `val_mem`, `clone`, `drop`, sort | Explicit depth caps: `val_eq_depth` 512, `display_into` 512, `val_mem_depth` 256, `val_depth_bounded` 513, `val_within_depth` `cap <= 512`. `val_mem` caps at `4e18`. `clone`/drop operate on values capped at 512 nesting (tested at depth 150–512). Sort is bottom-up merge sort state machine on VM frames (`O(n log n)`), never host-recursive. |
+| Parser/compiler recursion | `parse_expr`, `${}` strings, AST walks | `p_enter` and AST node heights bounded by `min(max_parse_depth, 512)`; string interpolation lexer depth cap 32; compiler free-name/unit walks bounded by AST height `<= 512` and unit capture fixed-point loop iterates monotonically over bounded capture sets. |
+
+### Fuzz and property tests in Blood
+
+Two complementary Blood harness mechanisms are used (`src/m5_fuzz_tests.blood`):
+
+- **`std.Tape` fuzz tests (`blood test --fuzz`)** run on Blood's VM lane. Compiler `SecureMap` maps seed
+  their SipKey from `std.perf.now_ns()` (`compile_sip_key`) so any test calling `Engine.compile` has a
+  time-read effect and Blood refuses it on the VM fuzz lane (`host effects require native execution`).
+  Therefore the `--fuzz` tape tests fuzz pure `lex` and `parse_ast` (which have zero host/time effects)
+  over `t.bytes` ASCII byte soup, `t.utf8` random UTF-8 strings and multi-step token mutations of valid
+  programs, with random depth caps `1..=300`. Raw unmodified invalid-UTF-8 file bytes are additionally
+  fuzzed externally through the built CLI binary (see results below).
+- **Seed property/fuzz tests `(seed: u64)` (`blood test --seeds`)** run natively at full speed and cover
+  parser+compiler+VM mutated scripts and generated well-formed expressions, random small `Limits`
+  (including `max_steps`, `max_memory`, `max_string_len`, `max_value_depth`), exact `recount_mem ==
+  memory_used` after every exit and baseline `0` on `Done`, random pause/resume slices matching
+  uninterrupted results and host `ctx` counters, VM reusability after catches and 600 alternating
+  host-called throwing/clean calls under a 120 KB memory cap, and display-container parse-back
+  round-trips (`$$` escaping fixed a real bug where strings containing `$` inside arrays/maps re-parsed
+  as interpolation).
+
+Measured runs on this machine (all exit 0, zero failures, zero refusals):
+
+```sh
+blood test                                  # full suite incl. tape defaults (VM lane, 8 seeds each)
+blood test --fuzz 300 -k "tape fuzz"         # 600 cases passed; corpus sizes 56 and 84; 0 bad
+blood test --seeds 200 -k "generated well-formed"
+blood test --seeds 200 -k "random pause and resume"
+blood test --seeds 100 -k "compiler and VM fuzz"
+blood test --seeds 100 -k "displayed containers parse back"
+blood test --seeds 100 -k "caught errors leave VM"
+```
+
+External raw-byte CLI fuzz: 4,000 random byte-mutated script files (including arbitrary invalid UTF-8
+bytes `0x00..0xFF` inserted/overwritten) run through `.work/bs` with `--max-steps 2000000
+--max-memory 33554432` under `ulimit -v 4000000` and a 5 s timeout: **4,000/4,000 exited cleanly (0, 1 or
+2), 0 signals and 0 timeouts**.
+
+### Hostile embedding hardening
+
+- `FnInfo.code_hash` hashes function metadata and every instruction operand (`op_h`); `FnValue`
+  records `code_hash` at creation (`MakeFnRef`, `MakeClosure`, `LoadSelfFn`). `CallValue`, `Engine.call_val`
+  and HOF callbacks reject `FnValue` whose `code_hash` does not match `script.fns[fn_index].code_hash`
+  (and out-of-range `fn_index`), returning positioned script errors instead of calling a different
+  script's function at that index. Scope chunks share accumulated `FnInfo`s with unchanged
+  `code_hash`, so same-scope closures keep working across chunks.
+- Hostile tests in `src/m5_hostile_embed_tests.blood` cover: natives returning >1 MiB strings and
+  150-deep nested arrays (limit errors, never catchable); re-registering functions between runs
+  (same arity runs new body; new arity/kind refuses with `native registry mismatch`) and between
+  `Runner` slices (safe, deterministic result, exact memory); wrong-script and wrong-scope function
+  values (script `CallValue`, `e.call_val`, HOF callback) rejected with `function value belongs to a
+  different script or scope` (or positioned index-range error when index exceeds target `fns`); stale
+  and wrong-kind handles (also in M4 tests); huge native `c.err` messages (larger than `max_string_len`
+  becomes non-catchable string-length limit error; within `max_string_len` catchable intact with exact
+  `recount_mem`); empty and 32 KB native names and empty-name constant collision rules (constant name
+  colliding with native name is a compile error; non-colliding empty const names fine); every `Limits`
+  field set individually and together to `0` and `u64::MAX` over 7 script categories (168 runs, zero
+  traps, `recount_mem == memory_used` on every exit).
+
 ## Status
 
 ### Milestone 1 (walking skeleton): done, review defects fixed
@@ -717,3 +794,35 @@ Known gaps (milestone 5 and milestone 6 NOT started):
 - Non-capturing top-level `fn` declarations (global or in a `Scope`) do not close over top-level `let` global
   slots; closures stored in globals (`let f = { ... }`) or parameters/constants provide captured state.
   Handle method sugar requires a registered native with matching `argc + 1` arity at compile time.
+
+### Milestone 5 (hardening): done (milestone 6 not started)
+
+- Part 1 round-4 fixes landed before milestone 5 work (`dd1f72e`): parallel frame byte caches
+  `slot_bytes`/`stack_bytes` keep `val_mem` O(1) at slot/stack ops; local array push direct fast path;
+  builtin preflight before taking place receiver leaf; sorted-map insert shift priced at `1 step per
+  64 moved` (`fs.len()/64`) plus O(log n) key search steps; merge sort replaces insertion sort (`O(n log n)`
+  real and charged work). Deterministic step acceptance tests in `src/m5_cost_tests.blood` pass: exact `RunStats.steps` at N=10,000 (including push build) are push **40,012** (<300k), 10,000 map inserts **934,081** (<1M), map **95,019**, filter **95,019**, reduce **90,018**, full `for` **175,024** (each <300k), all doubling ratios <= 2.3.
+- CLI defaults now have no step limit (`u64::MAX`) and a larger 256 MiB memory limit, with `--max-steps`
+  and `--max-memory` flags; library `Limits.default()` stays 1M steps and 64 MiB. With `--max-steps
+  2000000` all review scripts in `.work/res.py` and `.work/m3.py` pass (`ok` on every hostile entry; setups
+  finish and loops stop in 0.01–0.40 s, all under 1 s). Under bare unlimited-step CLI defaults pure CPU
+  infinite loops do not stop by design (documented in `docs/security.md`).
+- Property tests and VM tape fuzz tests (`src/m5_fuzz_tests.blood`) plus trap audit and hostile embedding
+  tests (`src/m5_hostile_embed_tests.blood`) delivered and clean under `blood test`, `--seeds` and
+  `--fuzz`. Displayed container strings now escape `$` as `$$` so display text parses back equal.
+- Interpreter speed improved with superinstructions, direct call frames and frame pooling; exact
+  `blood bench` and `blood profile` before/after numbers and commands recorded in Milestone 5 speed
+  section above. `sort`, `map`, `filter`, `reduce` over 10,000 stay well under default budgets.
+- `docs/security.md` documents sandbox guarantees, non-guarantees and limit selection. `Makefile`
+  (`make check`) and `scripts/check.sh` run the whole gate and independent hardening checks in parallel;
+  no GitHub CI workflow added (no guaranteed hermetic Blood 0.0.25 installer on hosted CI runners).
+- Display of `$` inside nested strings now uses `$$` escaping; re-parsing a displayed array or map
+  yields an equal `Val` (top-level string display still raw per Decision 6).
+
+Known gaps (milestone 6 not started):
+
+- CLI REPL and milestone-6 library polish and golden example set are not started. `cli/` runs a file or
+  `-e EXPR` (with `--max-steps` / `--max-memory`) and has no interactive REPL yet.
+- Non-capturing top-level `fn` functions still cannot read top-level `let` slots (by design); closures in
+  globals capture. Handle methods use registered native sugar by value. Sorted-map inserts shift in O(n)
+  real moves (`O(n/64)` charged shift steps), a documented tradeoff of hash-flood-free maps.

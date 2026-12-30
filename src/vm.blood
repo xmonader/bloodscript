@@ -500,7 +500,9 @@ fn op_store_place(mut vm: Vm, script: Script, pid: u64, ti: u64, sp: Span) fails
             }
             charge_steps(mut vm, place_work_cost(script.places[pid].steps, idx_vals), sp)?
             let path_depth = script.places[pid].steps.len()
-            if val_depth_of(new_v, vm.max_value_depth + 1) + path_depth > vm.max_value_depth + 1 {
+            let dcap = if vm.max_value_depth < 512 { vm.max_value_depth } else { 512 }
+            let vd = val_depth_of(new_v, dcap + 2)
+            if path_depth > dcap + 1 || vd + path_depth > dcap + 1 {
                 fail limit_script_err("value nesting limit exceeded", sp.line, sp.col)
             }
             check_mem_fits(vm, vmem + 256, sp)?
@@ -611,7 +613,7 @@ fn op_make_closure(mut vm: Vm, script: Script, fi: u64, src_slots: Vec<u64>, ti:
                 if ss < vm.frames[ti].slots.len() { caps.push(vm.frames[ti].slots[ss].clone()) }
             }
             let fname = if script.fns[fi].name == "<closure>" { "closure" } else { script.fns[fi].name.clone() }
-            push_val(mut vm, Val.Func(FnValue { name: fname, fn_index: fi, captures: caps }), sp)?
+            push_val(mut vm, Val.Func(FnValue { name: fname, fn_index: fi, captures: caps, code_hash: script.fns[fi].code_hash }), sp)?
 }
 
 fn op_load_self_fn(mut vm: Vm, script: Script, ti: u64, sp: Span) fails { ScriptError } {
@@ -632,7 +634,7 @@ fn op_load_self_fn(mut vm: Vm, script: Script, ti: u64, sp: Span) fails { Script
                 let sl = arity + j
                 if sl < vm.frames[ti].slots.len() { caps.push(vm.frames[ti].slots[sl].clone()) }
             }
-            push_val(mut vm, Val.Func(FnValue { name: script.fns[cur_fn].name.clone(), fn_index: cur_fn, captures: caps }), sp)?
+            push_val(mut vm, Val.Func(FnValue { name: script.fns[cur_fn].name.clone(), fn_index: cur_fn, captures: caps, code_hash: script.fns[cur_fn].code_hash }), sp)?
 }
 
 fn op_call_code(mut vm: Vm, script: Script, fi: u64, argc: u64, src_slots: Vec<u64>, ti: u64, sp: Span) fails { ScriptError } {
@@ -666,6 +668,7 @@ fn op_call_value(mut vm: Vm, script: Script, argc: u64, ti: u64, sp: Span) fails
             match move callee {
                 .Func(fv) => {
                     if fv.fn_index >= script.fns.len() { fail vm_err("function value index out of range", sp) }
+                    if fv.code_hash != script.fns[fv.fn_index].code_hash { fail vm_err("function value belongs to a different script or scope", sp) }
                     let arity = script.fns[fv.fn_index].arity
                     if cargs.len() != arity {
                         fail vm_err(arity_msg(fv.name, arity, cargs.len()), sp)
@@ -682,8 +685,9 @@ fn op_make_map(mut vm: Vm, keys: Vec<str>, ti: u64, sp: Span) fails { ScriptErro
             let mbase = vm.frames[ti].stack.len() - n
             for j in 0..n {
                 if mbase + j < vm.frames[ti].stack.len() {
-                    let d = val_depth_of(vm.frames[ti].stack[mbase + j], vm.max_value_depth)
-                    if d >= vm.max_value_depth { fail limit_script_err("value nesting limit exceeded", sp.line, sp.col) }
+                    let dcap = if vm.max_value_depth < 512 { vm.max_value_depth } else { 512 }
+                let d = val_depth_of(vm.frames[ti].stack[mbase + j], dcap)
+                    if d >= dcap { fail limit_script_err("value nesting limit exceeded", sp.line, sp.col) }
                 }
             }
             check_mem_fits(vm, n * 96 + 64, sp)?
@@ -1001,7 +1005,7 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
             .MakeClosure(fi, src_slots)=> { op_make_closure(mut vm, script, fi, src_slots, ti, sp)? },
             .MakeFnRef(fi) => {
                 if fi >= script.fns.len() { fail vm_err("function ref index out of range", sp) }
-                push_val(mut vm, Val.Func(FnValue { name: script.fns[fi].name.clone(), fn_index: fi, captures: [] }), sp)?
+                push_val(mut vm, Val.Func(FnValue { name: script.fns[fi].name.clone(), fn_index: fi, captures: [] , code_hash: script.fns[fi].code_hash }), sp)?
             },
             .LoadSelfFn=> { op_load_self_fn(mut vm, script, ti, sp)? },
             .CallCode(fi, argc, src_slots)=> { op_call_code(mut vm, script, fi, argc, src_slots, ti, sp)? },
@@ -1062,8 +1066,9 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 let abase = vm.frames[ti].stack.len() - n
                 for j in 0..n {
                     if abase + j < vm.frames[ti].stack.len() {
-                        let d = val_depth_of(vm.frames[ti].stack[abase + j], vm.max_value_depth)
-                        if d >= vm.max_value_depth { fail limit_script_err("value nesting limit exceeded", sp.line, sp.col) }
+                        let dcap = if vm.max_value_depth < 512 { vm.max_value_depth } else { 512 }
+                        let d = val_depth_of(vm.frames[ti].stack[abase + j], dcap)
+                        if d >= dcap { fail limit_script_err("value nesting limit exceeded", sp.line, sp.col) }
                     }
                 }
                 check_mem_fits(vm, n * 64 + 64, sp)?
@@ -1434,9 +1439,18 @@ pub fn Vm.run(mut vm: Vm, script: Script) -> VmExit {
                         vm.frames[ti].stack_bytes.push(vmem)
                     },
                     .Err(msg, hsp) => {
+                        if msg.len() > vm.max_string_len {
+                            let le = limit_script_err("string length limit exceeded", hsp.line, hsp.col)
+                            return .Failed(attach_trace(move le, vm, script))
+                        }
                         let e = vm_err(msg, hsp)
                         if vm.handlers.len() == 0 { return .Failed(attach_trace(move e, vm, script)) }
                         let payload = build_error_map(e.msg, e.line, e.col)
+                        let pm = val_mem(payload)
+                        if pm > vm.max_memory || vm.mem_bytes > vm.max_memory - pm {
+                            let le = limit_script_err("memory limit exceeded", hsp.line, hsp.col)
+                            return .Failed(attach_trace(move le, vm, script))
+                        }
                         if !unwind_last_handler(mut vm, move payload) {
                             return .Failed(attach_trace(move e, vm, script))
                         }
@@ -1454,7 +1468,8 @@ pub fn Vm.run(mut vm: Vm, script: Script) -> VmExit {
                     .Yield => return .Yield,
                     .Thrown(v, tsp) => {
                         if vm.handlers.len() == 0 {
-                            let d = val_display(v)
+                            let dr = try val_to_string_limited(v, vm.max_string_len, tsp.line, tsp.col)
+                            let d = match dr { .Ok(txt) => txt, .Err(_) => "<unprintable thrown value>" }
                             let e = vm_err(std.text.concat("uncaught throw: ", d), tsp)
                             return .Failed(attach_trace(move e, vm, script))
                         }
@@ -1470,6 +1485,11 @@ pub fn Vm.run(mut vm: Vm, script: Script) -> VmExit {
                     return .Failed(attach_trace(move e, vm, script))
                 }
                 let payload = build_error_map(e.msg, e.line, e.col)
+                let pm = val_mem(payload)
+                if e.msg.len() > vm.max_string_len || pm > vm.max_memory || vm.mem_bytes > vm.max_memory - pm {
+                    let le = limit_script_err("string length limit exceeded", e.line, e.col)
+                    return .Failed(attach_trace(move le, vm, script))
+                }
                 if !unwind_last_handler(mut vm, move payload) {
                     return .Failed(attach_trace(move e, vm, script))
                 }

@@ -114,10 +114,11 @@ fn need_mem(need: u64, headroom: u64, sp: Span) fails { ScriptError } {
 }
 
 fn check_new_item(item: Val, limits: Limits, headroom: u64, extra_overhead: u64, sp: Span) fails { ScriptError } {
-    if !val_within_limits(item, limits.max_string_len, limits.max_value_depth) {
+    let dcap = if limits.max_value_depth < 512 { limits.max_value_depth } else { 512 }
+    if !val_within_limits(item, limits.max_string_len, dcap) {
         fail b_limit("value exceeds string or nesting limits", sp)
     }
-    if val_depth_of(item, limits.max_value_depth) >= limits.max_value_depth {
+    if val_depth_of(item, dcap) >= dcap {
         fail b_limit("value nesting limit exceeded", sp)
     }
     need_mem(val_mem(item) + extra_overhead, headroom, sp)?

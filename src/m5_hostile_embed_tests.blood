@@ -1,0 +1,259 @@
+namespace bloodscript
+
+struct HostileHost {
+    tag: u64,
+}
+
+fn hh_ok(mut h: HostileHost, mut c: Call) {
+    c.ret = .Int(1)
+}
+
+fn hh_other(mut h: HostileHost, mut c: Call) {
+    c.ret = .Int(999)
+}
+
+fn hh_huge_str(mut h: HostileHost, mut c: Call) {
+    let s: str = "x"
+    for i in 0..21 { s = std.text.concat(s, s) }
+    c.ret = .Text(s)
+}
+
+fn hh_deep_val(mut h: HostileHost, mut c: Call) {
+    let v = Val.Int(1)
+    for i in 0..150 { v = Val.Arr([v]) }
+    c.ret = v
+}
+
+fn hh_huge_err(mut h: HostileHost, mut c: Call) {
+    let s: str = "e"
+    for i in 0..19 { s = std.text.concat(s, s) }
+    c.err = .Some(s)
+}
+
+fn hostile_run_err(e: Engine<HostileHost>, script: Script, mut h: HostileHost) -> ScriptError {
+    let v = e.run(script, mut h) catch { x => return x }
+    ScriptError { msg: "expected error, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+test "hostile natives returning huge strings and deep values hit limits without trapping" {
+    let e = Engine.create<HostileHost>()
+    e.register("big", 0, hh_huge_str)
+    e.register("deep", 0, hh_deep_val)
+    let s1 = e.compile("try { big() } catch (err) { 42 }")?
+    let h1 = HostileHost { tag: 0 }
+    let e1 = hostile_run_err(e, s1, mut h1)
+    assert e1.limit_error && e1.msg == "host return value exceeds string or nesting limits"
+
+    let s2 = e.compile("try { deep() } catch (err) { 42 }")?
+    let h2 = HostileHost { tag: 0 }
+    let e2 = hostile_run_err(e, s2, mut h2)
+    assert e2.limit_error && e2.msg.contains("nesting")
+
+    // With deep nesting limit raised to 512, a 150-deep array round-trips cleanly.
+    let e3 = Engine.create<HostileHost>()
+    e3.limits.max_value_depth = 512
+    e3.register("deep", 0, hh_deep_val)
+    let s3 = e3.compile("deep()")?
+    let h3 = HostileHost { tag: 0 }
+    let v = e3.run(s3, mut h3)?
+    assert v is .Arr(_) && val_mem(v) > 4_800
+}
+
+test "re-registering functions between runs and during paused runs is safe" {
+    let e = Engine.create<HostileHost>()
+    e.register("ping", 0, hh_ok)
+    let s = e.compile("ping()")?
+    let h = HostileHost { tag: 0 }
+    assert val_eq(e.run(s, mut h)?, .Int(1))
+
+    // Same arity, new body: runs the new body.
+    e.register("ping", 0, hh_other)
+    assert val_eq(e.run(s, mut h)?, .Int(999))
+
+    // Different arity: compiled script fingerprint mismatch refuses run.
+    e.register("ping", 1, hh_other)
+    let em = hostile_run_err(e, s, mut h)
+    assert em.msg == "native registry mismatch"
+
+    // Re-register between slices of a pausable run, before ping() is reached.
+    let e2 = Engine.create<HostileHost>()
+    e2.register("ping", 0, hh_ok)
+    let sp = e2.compile("let t = 0\nfor i in 0..2000 { t += i }\nlet p = ping()\nt + p")?
+    let r = e2.runner(sp, HostileHost { tag: 0 })
+    match r.run_for(e2, 50)? {
+        .Paused => (),
+        .Done(_) => (),
+    }
+    e2.register("ping", 0, hh_other)
+    loop {
+        match r.run_for(e2, 100_000)? {
+            .Paused => (),
+            .Done(v) => {
+                assert val_eq(v, .Int(1_999_000 + 999))
+                break
+            },
+        }
+    }
+    assert r.vm.recount_mem() == r.vm.memory_used() && r.vm.memory_used() == 0
+}
+
+test "wrong-script wrong-scope and wrong-engine function values rejected cleanly" {
+    let e = Engine.create<HostileHost>()
+    let sa = e.compile("fn f(x) { x + 1000 }\nlet v = f\nv")?
+    let sb = e.compile("fn g(x) { x * 7 }\nfn h(x) { x - 3 }\nh")?
+    let h0 = HostileHost { tag: 0 }
+    let fv = e.run(sa, mut h0)?
+    assert fv is .Func(_)
+
+    let call_err = hostile_callval_err(e, sb, fv)
+    assert call_err.msg == "function value belongs to a different script or scope" && call_err.line == 1
+
+    // Call a foreign function value inside script B through a global variable (CallValue path).
+    let scope = e.create_scope()
+    scope.set_global("foreign", fv)
+    let s_call = e.compile_in_scope(mut scope, "fn dummy() { 0 }\nforeign(1)")?
+    let run_err = hostile_scope_err(e, mut scope, s_call)
+    assert run_err.msg.contains("different script or scope")
+
+    // Foreign function value used as higher-order callback.
+    let s_hof = e.compile_in_scope(mut scope, "fn dummy2() { 0 }\n[1, 2].map(foreign)")?
+    let hof_err = hostile_scope_err(e, mut scope, s_hof)
+    assert hof_err.msg.contains("different script or scope")
+
+    // Wrong engine native registry still refused on Engine.run.
+    let e2 = Engine.create<HostileHost>()
+    e2.register("ping", 0, hh_ok)
+    let efp = e2.compile("ping()")?
+    let em = hostile_run_err(e, efp, mut h0)
+    assert em.msg == "native registry mismatch"
+}
+
+fn hostile_callval_err(e: Engine<HostileHost>, s: Script, fv: Val) -> ScriptError {
+    let h = HostileHost { tag: 0 }
+    let r = try e.call_val(s, fv, [.Int(2)], mut h)
+    match r {
+        .Err(err) => err,
+        .Ok(v) => ScriptError { msg: "expected call_val error, got ${val_display(v)}", line: 0, col: 0 },
+    }
+}
+
+fn hostile_scope_err(e: Engine<HostileHost>, mut scope: Scope, s: Script) -> ScriptError {
+    let h = HostileHost { tag: 0 }
+    let v = e.run_scope(mut scope, s, mut h) catch { x => return x }
+    ScriptError { msg: "expected scope error, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+test "huge host error messages respect string limits and memory exactness" {
+    let e = Engine.create<HostileHost>()
+    e.register("huge_err", 0, hh_huge_err)
+    e.limits.max_string_len = 1_024
+    let s1 = e.compile("try { huge_err() } catch (err) { 1 }")?
+    let h1 = HostileHost { tag: 0 }
+    let err = hostile_run_err(e, s1, mut h1)
+    assert err.limit_error && err.msg == "string length limit exceeded"
+
+    // With default string limit, a 524,288-byte host error message is catchable intact.
+    let e2 = Engine.create<HostileHost>()
+    e2.register("huge_err", 0, hh_huge_err)
+    let s2 = e2.compile("try { huge_err() } catch (err) { err.message.len() }")?
+    let h2 = HostileHost { tag: 0 }
+    assert val_eq(e2.run(s2, mut h2)?, .Int(524_288))
+
+    // Direct VM run checks recount equality on Done.
+    let lim = e2.limits
+    let vm = Vm.create(lim, s2)
+    loop {
+        let out = vm.run(s2)
+        if out is .HostCall(ni, args, sp) {
+            vm.resume_host_err("e", sp)
+            continue
+        }
+        assert out is .Done
+        assert vm.recount_mem() == vm.memory_used() && vm.memory_used() == 0
+        break
+    }
+}
+
+test "empty and huge registered names do not break compilation or listing" {
+    let e = Engine.create<HostileHost>()
+    e.register("", 0, hh_ok)
+    let big_name: str = "n"
+    for i in 0..15 { big_name = std.text.concat(big_name, big_name) }
+    e.register(big_name, 2, hh_other)
+    e.set_const("const_k", .Int(7))
+    assert e.registered().len() == 3
+    assert e.registered()[0].name == ""
+    assert e.registered()[1].name.len() == big_name.len()
+    let s = e.compile("1 + 2")?
+    let h = HostileHost { tag: 0 }
+    assert val_eq(e.run(s, mut h)?, .Int(3))
+    // Re-registering the huge name replaces in place.
+    e.register(big_name, 3, hh_other)
+    assert e.registered().len() == 3
+    assert e.registered()[1].arity == 3
+}
+
+fn hostile_limits_matrix_run(lim: Limits, src: str) -> StringOut {
+    let e = Engine.create<HostileHost>()
+    e.limits = lim
+    match try e.compile(src) {
+        .Err(ce) => return StringOut { ok: ce.line >= 1 && ce.msg.len() < 20_000, msg: "compile err" },
+        .Ok(s) => {
+            let _h = HostileHost { tag: 0 }
+            let out = Vm.create(lim, s)
+            let _res = out.run(s)
+            let rec_ok = out.recount_mem() == out.memory_used()
+            return StringOut { ok: rec_ok, msg: "done" }
+        },
+    }
+}
+
+struct StringOut {
+    ok: bool,
+    msg: str,
+}
+
+test "extreme Limits values 0 and u64 max never trap" {
+    let maxu: u64 = 18_446_744_073_709_551_615
+    let scripts: Vec<str> = [
+        "1 + 2",
+        "let a = [1, 2, 3]\na.push(4)\na[1] = 9\na[0] + a[3]",
+        "let m = #{ k: 1 }\nm.newk = 5\nm.k + m.newk",
+        "let f = { x => x * 3 }\nf(5)",
+        "fn fact(n) { if n < 2 { 1 } else { n * fact(n - 1) } }\nfact(5)",
+        "\"n=$${1 + 2}\"\nmatch 3 { 1 => 1, _ => 2 }",
+        "try { throw 3 } catch (e) { e + 1 }",
+    ]
+    let n: u64 = 0
+    for variant in 0..24 {
+        let base = Limits.default()
+        if variant == 22 {
+            base.max_steps = 0; base.max_call_depth = 0; base.max_parse_depth = 0
+            base.max_string_len = 0; base.max_memory = 0; base.max_value_depth = 0
+            base.max_params = 0; base.max_args = 0; base.max_slots = 0; base.max_source_len = 0
+        } else if variant == 23 {
+            base.max_steps = maxu; base.max_call_depth = maxu; base.max_parse_depth = maxu
+            base.max_string_len = maxu; base.max_memory = maxu; base.max_value_depth = maxu
+            base.max_params = maxu; base.max_args = maxu; base.max_slots = maxu; base.max_source_len = maxu
+        } else {
+            let f = variant / 2
+            let v: u64 = if variant % 2 == 0 { 0 } else { maxu }
+            if f == 0 { base.max_steps = v }
+            if f == 1 { base.max_call_depth = v }
+            if f == 2 { base.max_parse_depth = v }
+            if f == 3 { base.max_string_len = v }
+            if f == 4 { base.max_memory = v }
+            if f == 5 { base.max_value_depth = v }
+            if f == 6 { base.max_params = v }
+            if f == 7 { base.max_args = v }
+            if f == 8 { base.max_slots = v }
+            if f == 9 { base.max_source_len = v }
+        }
+        for src in scripts {
+            let r = hostile_limits_matrix_run(base, src)
+            assert r.ok
+            n += 1
+        }
+    }
+    assert n == 168
+}

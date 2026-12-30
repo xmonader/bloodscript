@@ -1703,6 +1703,129 @@ fn propagate_unit_captures(mut units: Vec<FnUnit>, ast: Ast) {
     }
 }
 
+fn mix_h(h: u64, w: u64) -> u64 {
+    (h ^ w).wrapping_mul(1_099_511_628_211)
+}
+
+fn u64_of_i64(n: i64) -> u64 {
+    if n >= 0 { return n.to_u64() }
+    (0 - (n + 1)).to_u64() + 1
+}
+
+fn hash_i64_h(h: u64, n: i64) -> u64 {
+    mix_h(h, u64_of_i64(n))
+}
+
+fn hash_str_h(h: u64, s: str) -> u64 {
+    let acc = mix_h(h, s.len())
+    for i in 0..s.len() { acc = mix_h(acc, s.byte(i).to_u64()) }
+    acc
+}
+
+fn binop_h(op: BinOp) -> u64 {
+    match op {
+        .Add => 1, .Sub => 2, .Mul => 3, .Div => 4, .Rem => 5, .Eq => 6, .Ne => 7,
+        .Lt => 8, .Le => 9, .Gt => 10, .Ge => 11, .And => 12, .Or => 13,
+    }
+}
+
+fn u64s_hash(h: u64, xs: [u64]) -> u64 {
+    let out = mix_h(h, xs.len())
+    let acc = out
+    for i in 0..xs.len() { acc = mix_h(acc, xs[i]) }
+    acc
+}
+
+fn strs_hash(h: u64, xs: [str]) -> u64 {
+    let out = mix_h(h, xs.len())
+    let acc = out
+    for i in 0..xs.len() { acc = hash_str_h(acc, xs[i]) }
+    acc
+}
+
+fn match_pat_h(h: u64, pat: MatchPat) -> u64 {
+    match pat {
+        .LitInt(n) => hash_i64_h(mix_h(h, 1), n),
+        .LitFloat(_) => mix_h(h, 2),
+        .LitStr(s) => hash_str_h(mix_h(h, 3), s),
+        .LitBool(b) => mix_h(h, if b { 40 } else { 41 }),
+        .LitUnit => mix_h(h, 5),
+        .Range(lo, hi, incl) => mix_h(hash_i64_h(hash_i64_h(mix_h(h, 6), lo), hi), if incl { 1 } else { 0 }),
+        .Bind(nm) => hash_str_h(mix_h(h, 7), nm),
+        .Wildcard => mix_h(h, 8),
+    }
+}
+
+fn op_h(h: u64, op: Op) -> u64 {
+    match op {
+        .ConstInt(n) => hash_i64_h(mix_h(h, 1), n),
+        .ConstFloat(f) => mix_h(h, 2),
+        .ConstBool(b) => mix_h(h, if b { 3 } else { 4 }),
+        .ConstStr(s) => hash_str_h(mix_h(h, 5), s),
+        .ConstUnit => mix_h(h, 6),
+        .LoadConst(a) => mix_h(mix_h(h, 7), a),
+        .LoadLocal(a) => mix_h(mix_h(h, 8), a),
+        .MoveLocal(a) => mix_h(mix_h(h, 9), a),
+        .ArrLenSlot(a) => mix_h(mix_h(h, 10), a),
+        .SlotIndexGet(a, b) => mix_h(mix_h(mix_h(h, 11), a), b),
+        .StoreLocal(a) => mix_h(mix_h(h, 12), a),
+        .Add => mix_h(h, 13), .Sub => mix_h(h, 14), .Mul => mix_h(h, 15), .Div => mix_h(h, 16),
+        .Rem => mix_h(h, 17), .Neg => mix_h(h, 18), .Not => mix_h(h, 19), .Eq => mix_h(h, 20),
+        .Ne => mix_h(h, 21), .Lt => mix_h(h, 22), .Le => mix_h(h, 23), .Gt => mix_h(h, 24),
+        .Ge => mix_h(h, 25),
+        .Jump(a) => mix_h(mix_h(h, 26), a),
+        .JumpIfFalse(a) => mix_h(mix_h(h, 27), a),
+        .JumpIfTrue(a) => mix_h(mix_h(h, 28), a),
+        .EnsureBool => mix_h(h, 29), .Pop => mix_h(h, 30),
+        .CallScript(a) => mix_h(mix_h(h, 31), a),
+        .CallNative(a, b) => mix_h(mix_h(mix_h(h, 32), a), b),
+        .ToInt => mix_h(h, 33), .ToFloat => mix_h(h, 34),
+        .MakeArray(n) => mix_h(mix_h(h, 35), n),
+        .MakeMap(keys) => strs_hash(mix_h(h, 36), keys),
+        .LoadIndex => mix_h(h, 37),
+        .LoadField(s) => hash_str_h(mix_h(h, 38), s),
+        .LoadPlace(a) => mix_h(mix_h(h, 39), a),
+        .LoadPlaceKeep(a) => mix_h(mix_h(h, 40), a),
+        .StorePlace(a) => mix_h(mix_h(h, 41), a),
+        .Interp(n) => mix_h(mix_h(h, 42), n),
+        .ArrLen => mix_h(h, 43), .IndexGet => mix_h(h, 44),
+        .DropTo(a) => mix_h(mix_h(h, 45), a),
+        .ForRangeNext(a, b, c, d) => mix_h(mix_h(mix_h(mix_h(mix_h(h, 46), a), b), c), d),
+        .ForRangeGuard(a, b, c, incl) => mix_h(mix_h(mix_h(mix_h(h, 47), a), b), c),
+        .ForRangeStep(a, b, c, incl) => mix_h(mix_h(mix_h(mix_h(h, 48), a), b), c),
+        .LocalCompound(a, b, bop) => mix_h(mix_h(mix_h(mix_h(h, 49), a), b), binop_h(bop)),
+        .LocalBinInt(a, bop, n) => hash_i64_h(mix_h(mix_h(mix_h(h, 50), a), binop_h(bop)), n),
+        .CallBuiltinPlace(a, b, c) => mix_h(mix_h(mix_h(mix_h(h, 51), a), b), c),
+        .CallBuiltinValue(a, b) => mix_h(mix_h(mix_h(h, 52), a), b),
+        .MakeClosure(a, slots) => u64s_hash(mix_h(mix_h(h, 53), a), slots),
+        .MakeFnRef(a) => mix_h(mix_h(h, 54), a),
+        .LoadSelfFn => mix_h(h, 55),
+        .CallValue(a) => mix_h(mix_h(h, 56), a),
+        .CallCode(a, b, slots) => u64s_hash(mix_h(mix_h(mix_h(h, 57), a), b), slots),
+        .StartHof(a, b) => mix_h(mix_h(mix_h(h, 58), a), b),
+        .MatchPat(a, pat, b, c) => match_pat_h(mix_h(mix_h(mix_h(mix_h(h, 59), a), b), c), pat),
+        .MatchFail => mix_h(h, 60),
+        .PushTry(a) => mix_h(mix_h(h, 61), a),
+        .PopTry => mix_h(h, 62),
+        .UnwindTry(a) => mix_h(mix_h(h, 63), a),
+        .Throw => mix_h(h, 64),
+        .Return => mix_h(h, 65),
+    }
+}
+
+fn fn_code_hash(code: [Instr], fi: FnInfo) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037
+    let h1 = mix_h(mix_h(mix_h(h, fi.arity), fi.n_slots), fi.n_captures)
+    let acc = h1
+    for k in fi.start..fi.end {
+        if k < code.len() {
+            acc = op_h(acc, code[k].op)
+            acc = mix_h(mix_h(acc, code[k].span.line), code[k].span.col)
+        }
+    }
+    acc
+}
+
 fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64, consts: [MapField], app: ScopeAppend) -> (Script, Vec<FnSig>) fails { ScriptError } {
     let native_by_name = build_native_map(natives)
     let native_arities: Vec<u64> = []
@@ -1826,6 +1949,7 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
     for ui in 0..tables.units.len() {
         fns.push(compile_unit_into(ui, ast, mut code, mut places, tables)?)
     }
+    for i in 0..fns.len() { fns[i].code_hash = fn_code_hash(code, fns[i]) }
     let entry = if app.active { base_fn } else { 0 }
     (Script { code: code, fns: fns, places: places, native_fp: native_fp, consts: const_vals, entry_fn: entry }, new_sigs)
 }

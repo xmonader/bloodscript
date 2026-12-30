@@ -90,6 +90,7 @@ pub struct FnInfo {
     pub n_captures: u64 = 0,
     pub start: u64,
     pub end: u64,
+    pub code_hash: u64 = 0,
 }
 
 pub struct Script {

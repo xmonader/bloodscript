@@ -77,12 +77,17 @@ fn hof_vec_items_mem(items: [Val]) -> u64 {
     t
 }
 
+fn sat_u64_add(a: u64, b: u64) -> u64 {
+    if a > 18_446_744_073_709_551_615 - b { 18_446_744_073_709_551_615 } else { a + b }
+}
+
 fn hof_state_mem(mut vm: Vm, hs: HofState) -> u64 {
     vm.work_units += hs.items.len() + hs.out.len() + 1
-    let total = 64 + val_mem(hs.cb) + val_mem(hs.acc) + val_mem(hs.pivot)
-    for i in 0..hs.items.len() { total += val_mem(hs.items[i]) }
-    for i in 0..hs.out.len() { total += val_mem(hs.out[i]) }
-    total
+    let total = sat_u64_add(sat_u64_add(sat_u64_add(64, val_mem(hs.cb)), val_mem(hs.acc)), val_mem(hs.pivot))
+    let acc = total
+    for i in 0..hs.items.len() { acc = sat_u64_add(acc, val_mem(hs.items[i])) }
+    for i in 0..hs.out.len() { acc = sat_u64_add(acc, val_mem(hs.out[i])) }
+    acc
 }
 
 fn take_arg_owned(mut args: Vec<Val>, i: u64, sp: Span) -> Val fails { ScriptError } {
@@ -107,6 +112,9 @@ fn build_hof_state(mut vm: Vm, kind: u64, move recv: Val, move args: Vec<Val>, s
         if !ok_cb { fail hof_err("higher-order callback must be a function", sp) }
         let fn_idx = if cb_v is .Func(f) { f.fn_index } else { 0 }
         if fn_idx >= script.fns.len() { fail hof_err("callback function index out of range", sp) }
+        if cb_v is .Func(fc) {
+            if fc.code_hash != script.fns[fn_idx].code_hash { fail hof_err("function value belongs to a different script or scope", sp) }
+        }
         let arity = script.fns[fn_idx].arity
         let want = hof_cb_arity(kind)
         if arity != want {
@@ -401,6 +409,8 @@ fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPl
 
 fn push_hof_cb_frame(mut vm: Vm, script: Script, cb_val: Val, move args: Vec<Val>, sp: Span) fails { ScriptError } {
     if cb_val is .Func(fv) {
+        if fv.fn_index >= script.fns.len() { fail hof_err("callback function index out of range", sp) }
+        if fv.code_hash != script.fns[fv.fn_index].code_hash { fail hof_err("function value belongs to a different script or scope", sp) }
         let cap_mem: u64 = 0
         for i in 0..fv.captures.len() { cap_mem += val_mem(fv.captures[i]) }
         check_mem_fits(vm, cap_mem + 64, sp)?

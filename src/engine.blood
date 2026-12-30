@@ -223,6 +223,7 @@ pub fn Engine.call_val<C>(e: Engine<C>, script: Script, fn_val: Val, move args: 
     if fn_val is .Func(fv) {
         let sp = Span { line: 1, col: 1 }
         if fv.fn_index >= script.fns.len() { fail ScriptError { msg: "function value index out of range", line: 1, col: 1 } }
+        if fv.code_hash != script.fns[fv.fn_index].code_hash { fail ScriptError { msg: "function value belongs to a different script or scope", line: 1, col: 1 } }
         let vm = Vm.create_empty(e.limits)
         let caps = fv.captures.clone()
         vm.start_function(script, fv.fn_index, move args, move caps, sp)?

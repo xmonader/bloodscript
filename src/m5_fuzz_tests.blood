@@ -1,0 +1,495 @@
+namespace bloodscript
+
+@derive(Copy)
+struct FuzzRng {
+    state: u64,
+}
+
+fn rng_init(seed: u64) -> FuzzRng {
+    FuzzRng { state: seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407) }
+}
+
+fn rng_next(mut r: FuzzRng) -> u64 {
+    r.state = r.state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407)
+    r.state
+}
+
+fn rng_below(mut r: FuzzRng, n: u64) -> u64 {
+    if n == 0 { return 0 }
+    rng_next(mut r) % n
+}
+
+fn seed_norm(seed: u64) -> u64 {
+    if seed < 100_000 { seed + 17 } else { seed % 1_000_000 + 17 }
+}
+
+fn tape_bases() -> Vec<str> {
+    ["1+2*3", "[1,2].map({x=>x})", "try{1/0}catch(e){e}", "let a=1; a+2", "#{k:1}", "\"y\"",
+     "fn f(n){n+1}\nf(2)", "[3,1].sort()", "for i in 0..3 { }", "{ x => x }(1)", "true && false", "1..3"]
+}
+
+fn bytes_ascii_str(bs: [u8]) -> str {
+    let out: str = ""
+    let alphabet = " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~\n\t"
+    for b in bs {
+        let idx = (b.to_u64() % 90) + 1
+        if idx + 1 <= alphabet.len() {
+            out.push(alphabet[idx..idx + 1])
+        }
+    }
+    out
+}
+
+fn fuzz_seed_scripts() -> Vec<str> {
+    [
+        "let a=[3,1,2]\nlet k=2\na.map({ x => x*k }).filter({ x => x>2 }).sort()",
+        "fn g(n){ if n==0 { throw #{c:1} }\ng(n-1) }\nlet r=try { g(3) } catch (e) { e.c }\nr",
+        "let f={ x => { y => x+y } }\nlet h=f(1)\nmatch h(2) { 1|2 => \"a\", 3..=5 if true => \"b\", n => n }",
+        "let t=0\nfor i in 0..9 { t+=try { if i%2==0 { throw i }\n1 } catch (e) { e } }\nt",
+        "let a=[1,2]\nfor x in a { a.push(x) }\na",
+        "let a=#{b:[1,#{c:\"x\"}]}\na.b[1].c=\"v\"\na",
+        "fn f(a){ if a<1 {0} else {f(a-1)+1} }\nlet b=f(3)\nwhile b>0 { b-=1\nif b==1 {break} }\nb",
+        "let a=\"q\"\nlet b=\"x$${a}y\"\nb.len()",
+        "let a=1.5\nlet b=[a,()]\nfor i in 0..=3 { a=a*2 }\nb",
+        "let m=#{}\nfor i in 0..20 { m[\"k$$i\"] = [i, i+1] }\nm.keys().len()",
+        "let a=[5,4,3,2,1]\na = a.sort_by({ x, y => x - y })\na.reduce(0, { p, q => p + q })",
+        "\"😀é$${1+2}😀\"",
+        "let s = \"a\\\"b\\\\c\"\n[s, s + \"😀\"]",
+        "fn o(n) { if n <= 0 { true } else { e(n-1) } }\nfn e(n) { if n <= 0 { false } else { o(n-1) } }\no(11)",
+        "let x = loop { break 5 }\nif x > 2 { x } else { 0 }",
+        "let a = [1, 2, 3]\na[1] = 9\na",
+    ]
+}
+
+fn token_pool() -> Vec<str> {
+    [
+        "let ", "fn ", "if ", "else ", "while ", "for ", "in ", "try ", "catch", "throw", "match ",
+        "{", "}", "(", ")", "[", "]", "#{", ",", ":", ".", "=>", "+", "-", "*", "/",
+        "=", "==", "!=", "<=", ">=", "&&", "||", "|", "$", " ", "\"", "\\", "\n", ";", "0", "1",
+        "9223372036854775807", "1.5", "😀", "é", "..", "..=", "_", "#",
+    ]
+}
+
+fn splice_at(s: str, pos: u64, ins: str) -> str {
+    if pos > s.len() || !s.is_char_boundary(pos) { return ins.clone() }
+    let a = s[0..pos].clone()
+    let b = s[pos..s.len()].clone()
+    "${a}${ins}${b}"
+}
+
+fn remove_range(s: str, p0: u64, p1: u64) -> str {
+    if p0 >= p1 || p1 > s.len() { return s.clone() }
+    if !s.is_char_boundary(p0) || !s.is_char_boundary(p1) { return s.clone() }
+    let a = s[0..p0].clone()
+    let b = s[p1..s.len()].clone()
+    "${a}${b}"
+}
+
+fn mutate_src(mut r: FuzzRng, base: str) -> str {
+    let out: str = ""
+    let base_clone = base
+    out.push(base_clone)
+    let toks = token_pool()
+    let edits = 1 + rng_below(mut r, 5)
+    for k in 0..edits {
+        if out.len() > 3_000 { break }
+        let pos = rng_below(mut r, out.len() + 1)
+        let kind = rng_below(mut r, 4)
+        if kind == 0 {
+            let toks_len = toks.len()
+            let tk = toks[rng_below(mut r, toks_len)]
+            out = splice_at(out, pos, tk)
+        } else if kind == 1 {
+            let p = if pos >= out.len() { out.len() } else { pos }
+            out = remove_range(out, p, p + 4)
+        } else if kind == 2 {
+            let bs = rng_bytes(mut r, 8)
+            let piece = bytes_ascii_str(bs)
+            out = splice_at(out, pos, piece)
+        } else {
+            let p2 = if pos + 10 < out.len() { pos + 10 } else { out.len() }
+            if p2 > pos && out.is_char_boundary(pos) && out.is_char_boundary(p2) {
+                let dup = out[pos..p2].clone()
+                out = splice_at(out, pos, dup)
+            }
+        }
+    }
+    out
+}
+
+fn rng_bytes(mut r: FuzzRng, max_len: u64) -> Vec<u8> {
+    let n = rng_below(mut r, max_len + 1)
+    let out: Vec<u8> = []
+    for i in 0..n {
+        out.push((rng_below(mut r, 256)).to_u8())
+    }
+    out
+}
+
+fn fuzz_vm_run(lim: Limits, script: Script) -> (VmExit, Vm) {
+    let l = lim
+    if l.max_steps > 50_000 || l.max_steps == 0 { l.max_steps = 50_000 }
+    let vm = Vm.create(l, script)
+    loop {
+        let out = vm.run(script)
+        if out is .HostCall(ni, args, sp) {
+            vm.resume_host(.Int(7), sp)
+            continue
+        }
+        return (out, vm)
+    }
+}
+
+fn fuzz_consistency_ok(out: VmExit, vm: Vm) -> bool {
+    if vm.recount_mem() != vm.memory_used() { return false }
+    if out is .Done {
+        if vm.memory_used() != 0 { return false }
+    }
+    if out is .Failed(e) {
+        if e.line < 1 || e.col < 1 { return false }
+        if e.trace.len() > 32 { return false }
+    }
+    true
+}
+
+fn gen_expr(mut r: FuzzRng, depth: u64) -> str {
+    if depth == 0 {
+        return match rng_below(mut r, 6) {
+            0 => "${rng_below(mut r, 50)}",
+            1 => "-${rng_below(mut r, 10)}",
+            2 => "true",
+            3 => "false",
+            4 => "\"str${rng_below(mut r, 5)}\"",
+            _ => "()",
+        }
+    }
+    match rng_below(mut r, 12) {
+        0 | 1 | 2 => {
+            let a = gen_expr(mut r, depth - 1)
+            let b = gen_expr(mut r, depth - 1)
+            let op = if rng_below(mut r, 2) == 0 { "+" } else { "*" }
+            "(${a}) ${op} (${b})"
+        },
+        3 => {
+            let a = gen_expr(mut r, depth - 1)
+            let b = gen_expr(mut r, depth - 1)
+            "(if (${a}) { ${b} } else { 0 })"
+        },
+        4 => {
+            let a = gen_expr(mut r, depth - 1)
+            let b = gen_expr(mut r, depth - 1)
+            "[(${a}), (${b})]"
+        },
+        5 => {
+            let a = gen_expr(mut r, depth - 1)
+            let b = gen_expr(mut r, depth - 1)
+            "#{ a: (${a}), b: (${b}) }"
+        },
+        6 => {
+            let a = gen_expr(mut r, depth - 1)
+            "(${a}).len()"
+        },
+        7 => {
+            let a = gen_expr(mut r, depth - 1)
+            "try { (${a}) } catch (e) { 1 }"
+        },
+        8 => {
+            let a = gen_expr(mut r, depth - 1)
+            let s = "${a}"
+            "([${s}, 2])[0]"
+        },
+        9 => {
+            let c = if rng_below(mut r, 2) == 0 { "true" } else { "false" }
+            "(${c} && true) || false"
+        },
+        10 => {
+            let a = gen_expr(mut r, depth - 1)
+            let s = "(${a}).map({ x => x })" // type error for non-array -> script runtime error (expected, non-trap)
+            s
+        },
+        _ => "(() )",
+    }
+}
+
+fn gen_disp_val(mut r: FuzzRng, depth: u64) -> Val {
+    let strings: Vec<str> = [
+        "plain", "a\"b", "c\\d", "line\nnext", "tab\there", "nul\0end", "$$var $${x}", "{ } [ ] #",
+        "é😀🌟", "", "  spaces  ", "\r\nmix", "\\\"\n\t\0",
+    ]
+    let keys: Vec<str> = ["a", "b key", "\"q\"", "é😀", "k\n1", "m\\n", "z", "0", "$$k"]
+    if depth >= 3 {
+        return match rng_below(mut r, 5) {
+            0 => .Int(42),
+            1 => .Int(-9_223_372_036_854_775_808),
+            2 => .Int(9_223_372_036_854_775_807),
+            3 => .Float((rng_below(mut r, 2000).to_i64() - 1000).to_f64() / 8.0),
+            _ => .Text(strings[rng_below(mut r, strings.len())].clone()),
+        }
+    }
+    match rng_below(mut r, 9) {
+        0 => .Unit,
+        1 => .Bool(rng_below(mut r, 2) == 0),
+        2 | 3 => .Int(rng_below(mut r, 100_000).to_i64() - 50_000),
+        4 => .Float((rng_below(mut r, 20_000).to_i64()).to_f64() / 16.0),
+        5 | 6 => .Text(strings[rng_below(mut r, strings.len())].clone()),
+        7 => {
+            let arr: Vec<Val> = []
+            let n = rng_below(mut r, 4)
+            for i in 0..n { arr.push(gen_disp_val(mut r, depth + 1)) }
+            Val.Arr(arr)
+        },
+        _ => {
+            let fs: Vec<MapField> = []
+            let n = rng_below(mut r, 4)
+            for i in 0..n {
+                let k = keys[rng_below(mut r, keys.len())]
+                let v = gen_disp_val(mut r, depth + 1)
+                let _ = map_set_in_place(mut fs, k, v)
+            }
+            Val.Obj(fs)
+        },
+    }
+}
+
+@derive(Copy)
+struct FRHost {
+    calls: i64,
+    acc: i64,
+}
+
+fn fr_bump(mut h: FRHost, mut c: Call) {
+    h.calls += 1
+    let .Some(n) = c.int(0) else { return }
+    h.acc += n
+    c.ret = .Int(n + 1)
+}
+
+fn fr_err(mut h: FRHost, mut c: Call) {
+    h.calls += 1
+    c.err = .Some("native rejected input")
+}
+
+test "tape fuzz lexer and parser on random bytes and token soup never trap" (seed: u64, mut t: std.Tape) {
+    let b1 = t.bytes(48)
+    let u1 = t.utf8(32)
+    let s1 = "${bytes_ascii_str(b1)}${u1}"
+    let bases = tape_bases()
+    let base = bases[t.pick(bases.len())]
+    let pos = t.uint_span(0, s1.len())
+    let comb = splice_at(base, pos, s1)
+    for src in [s1.clone(), comb] {
+        match try lex(src) {
+            .Ok(_) => (),
+            .Err(e) => {
+                assert e.line >= 1 && e.col >= 1 && e.msg.len() < 20_000
+            },
+        }
+        let d = t.uint_span(1, 256)
+        match try parse_ast(src, d) {
+            .Ok(_) => (),
+            .Err(pe) => {
+                assert pe.line >= 1 && pe.col >= 1 && pe.msg.len() < 20_000
+            },
+        }
+    }
+    assert s1.len() < 1_000_000
+}
+
+test "tape fuzz mutated valid programs through parser with random depth caps" (seed: u64, mut t: std.Tape) {
+    let bases = tape_bases()
+    let mut0 = bases[t.pick(bases.len())]
+    let step1 = tape_mut_step(mut t, mut0)
+    let step2 = tape_mut_step(mut t, step1)
+    let step3 = tape_mut_step(mut t, step2)
+    let step4 = tape_mut_step(mut t, step3)
+    for src in [step1, step2, step3, step4] {
+        let d = t.uint_span(1, 300)
+        match try parse_ast(src, d) {
+            .Ok(_) => (),
+            .Err(pe) => {
+                assert pe.line >= 1 && pe.col >= 1 && pe.msg.len() < 20_000
+            },
+        }
+    }
+    assert bases.len() == 12
+}
+
+fn tape_mut_step(mut t: std.Tape, src: str) -> str {
+    let toks = token_pool()
+    let kind = t.pick(3)
+    let pos = if src.len() == 0 { 0 } else { t.uint_span(0, src.len()) }
+    if kind == 0 {
+        let tk = toks[t.pick(toks.len())]
+        return splice_at(src, pos, tk)
+    }
+    if kind == 1 {
+        return remove_range(src, pos, pos + 5)
+    }
+    splice_at(src, pos, bytes_ascii_str(t.bytes(16)))
+}
+
+
+test "generated well-formed scripts run or fail cleanly with exact memory" (seed: u64) {
+    let r = rng_init(seed_norm(seed))
+    let checked: u64 = 0
+    for k in 0..10 {
+        checked += 2
+        let ex = gen_expr(mut r, 4)
+        let src1 = ex.clone()
+        let src2 = "try { ${ex} } catch (e) { -1 }"
+        for src in [src1, src2] {
+            let lim = Limits.default()
+            lim.max_steps = 20_000 + rng_below(mut r, 80_000)
+            lim.max_memory = 200_000 + rng_below(mut r, 2_000_000)
+            let e = Engine.create<u64>()
+            e.limits = lim
+            match try e.compile(src) {
+                .Err(_) => (),
+                .Ok(s) => {
+                    let (out, vm) = fuzz_vm_run(lim, s)
+                    assert fuzz_consistency_ok(out, vm)
+                },
+            }
+        }
+    }
+    assert checked == 20
+}
+
+test "random pause and resume slices match uninterrupted result and host context" (seed: u64) {
+    let r = rng_init(seed_norm(seed))
+    let pool: Vec<str> = [
+        "let t = 0\nfor i in 0..60 { t += bump(i) }\nt",
+        "fn fib(n) { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }\nfib(8)",
+        "let a = []\nfor i in 0..40 { a.push(i * 3) }\na = a.sort()\na.reduce(0, { p, q => p + q })",
+        "let f = { x => { y => x + y } }\nlet g = f(bump(3))\ng(bump(4))",
+        "let t = 0\nfor x in [1, 2, 3, 4, 5] { t += x * bump(x) }\nt",
+    ]
+    let src = pool[rng_below(mut r, pool.len())]
+    let e = Engine.create<FRHost>()
+    e.register("bump", 1, fr_bump)
+    e.limits.max_steps = 10_000_000
+    let s = e.compile(src)?
+    let h_direct = FRHost { calls: 0, acc: 0 }
+    let v1 = e.run(s, mut h_direct)?
+
+    let runner = e.runner(s, FRHost { calls: 0, acc: 0 })
+    let slices: u64 = 0
+    loop {
+        let budget = 1 + rng_below(mut r, 300)
+        match runner.run_for(e, budget)? {
+            .Paused => {
+                slices += 1
+                assert slices < 50_000
+            },
+            .Done(v2) => {
+                assert val_eq(v2, v1)
+                break
+            },
+        }
+    }
+    assert runner.ctx.calls == h_direct.calls
+    assert runner.ctx.acc == h_direct.acc
+    assert runner.vm.recount_mem() == runner.vm.memory_used()
+    assert runner.vm.memory_used() == 0
+}
+
+fn val_res_str(r: Result<Val, ScriptError>) -> str {
+    match r {
+        .Ok(v) => "OK:${val_display(v)}",
+        .Err(e) => "ERR:${e.display()}",
+    }
+}
+
+test "caught errors leave VM and engine reusable under random error sequences" (seed: u64) {
+    let r = rng_init(seed_norm(seed))
+    let bad_kind = rng_below(mut r, 4)
+    let body = match bad_kind {
+        0 => "let z = 1 / 0",
+        1 => "throw #{ code: 9 }",
+        2 => "try { [1,2][50] } catch (inner) { 1 }\nthrow \"outer\"",
+        _ => "bad_native(1)",
+    }
+    let src = "let s = 0\nfor i in 0..300 {\n  try {\n    if i % 7 == 0 {\n      ${body}\n    }\n    let a = [i, i+1]\n    s += a[0] + 1\n  } catch (e) {\n    s += 1\n  }\n}\ns"
+    let model = "let s = 0\nfor i in 0..300 {\n  if i % 7 == 0 { s += 1 } else { s += i + 1 }\n}\ns"
+
+    let e = Engine.create<FRHost>()
+    e.register("bad_native", 1, fr_err)
+    e.limits.max_memory = 120_000
+    let s1 = e.compile(src)?
+    let s_model = e.compile(model)?
+    let h1 = FRHost { calls: 0, acc: 0 }
+    let expected_s = val_res_str(try e.run(s_model, mut h1))
+    let h2 = FRHost { calls: 0, acc: 0 }
+    assert val_res_str(try e.run(s1, mut h2)) == expected_s
+
+    let sc = e.compile("fn throws(n) {\n  if n % 3 == 0 { throw n }\n  n * 2\n}\nfn clean(n) { n + 10 }")?
+    for i in 0..600 {
+        let arg = rng_below(mut r, 100).to_i64()
+        let res_s = val_res_str(try e.call(sc, "throws", [.Int(arg)], mut h2))
+        assert res_s.starts_with("OK:") || res_s.starts_with("ERR:line 2, col ")
+        assert val_res_str(try e.call(sc, "clean", [.Int(arg)], mut h2)) == "OK:${arg + 10}"
+    }
+}
+
+test "displayed containers parse back to equal values" (seed: u64) {
+    let r = rng_init(seed_norm(seed))
+    let h_out: u64 = 0
+    for k in 0..12 {
+        let v = gen_disp_val(mut r, 0)
+        let outer = Val.Arr([v.clone()])
+        let txt = val_display(outer)
+        let e = Engine.create<u64>()
+        let s = e.compile(txt) catch { ce => fail ScriptError { msg: "display parse failed for ${txt}: ${ce.msg}", line: ce.line, col: ce.col } }
+        let got = e.run(s, mut h_out)?
+        if got is .Arr(xs) {
+            assert xs.len() == 1
+            assert val_eq(xs[0], v)
+        }
+        let fs: Vec<MapField> = []
+        let _ = map_set_in_place(mut fs, "key \"x\"", v)
+        let om = Val.Obj(fs)
+        let t2 = val_display(om)
+        let sm = e.compile(t2)?
+        let gm = e.run(sm, mut h_out)?
+        assert val_eq(gm, om)
+    }
+}
+
+test "compiler and VM fuzz on mutated scripts with random limits keep exact memory" (seed: u64) {
+    let r = rng_init(seed_norm(seed).wrapping_add(7))
+    let bases = fuzz_seed_scripts()
+    let src0 = bases[rng_below(mut r, bases.len())].clone()
+    let src1 = mutate_src(mut r, src0)
+    let src2 = mutate_src(mut r, src1)
+    let src3 = "${mutate_src(mut r, src2)}\n${gen_expr(mut r, 3)}"
+    let src4 = gen_expr(mut r, 5)
+    let idx: u64 = 0
+    for src in [src0, src1, src2, src3, src4] {
+        let lim = Limits.default()
+        lim.max_steps = 200 + rng_below(mut r, 30_000)
+        lim.max_memory = 30_000 + rng_below(mut r, 2_000_000)
+        lim.max_string_len = 256 + rng_below(mut r, 64_000)
+        lim.max_value_depth = 8 + rng_below(mut r, 64)
+        let e = Engine.create<FRHost>()
+        e.register("bad_native", 1, fr_err)
+        e.limits = lim
+        match try e.compile(src) {
+            .Err(ce) => {
+                assert ce.line >= 1 && ce.msg.len() < 20_000
+            },
+            .Ok(script) => {
+                // direct Engine.run to exercise real Engine loop + natives + VM
+                let h = FRHost { calls: 0, acc: 0 }
+                match try e.run(script, mut h) {
+                    .Ok(_) => assert h.calls >= 0,
+                    .Err(re) => assert re.line >= 1 && re.trace.len() <= 32,
+                }
+                // also direct VM path to check recount on every exit
+                let (out, vm) = fuzz_vm_run(lim, script)
+                assert fuzz_consistency_ok(out, vm)
+            },
+        }
+        idx += 1
+    }
+    assert idx == 5
+}

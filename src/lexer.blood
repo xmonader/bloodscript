@@ -275,7 +275,9 @@ fn scan_string(src: str, tok_line: u64, tok_col: u64, i0: u64, line0: u64, col0:
                 let sub_l = line
                 let sub_c = col + 2
                 let ie = find_interp_end(src, i + 2, sub_l, sub_c, Span { line: tok_line, col: tok_col })?
-                let inner: str = if ie.close_at > i + 2 { src[i + 2..ie.close_at].clone() } else { "" }
+                let inner: str = if ie.close_at > i + 2 {
+                    if ie.close_at <= src.len() && src.is_char_boundary(i + 2) && src.is_char_boundary(ie.close_at) { src[i + 2..ie.close_at].clone() } else { fail ScriptError { msg: "invalid interpolation boundary", line: line, col: col } }
+                } else { "" }
                 if inner.trim().is_empty() {
                     fail ScriptError { msg: "empty interpolation expression", line: line, col: col }
                 }
