@@ -54,6 +54,8 @@ pub struct Vm {
     out_globals: Vec<Val>,
     scope_global_count: u64,
     slice_budget: u64,
+    pool_slots: Vec<Vec<Val>>,
+    pool_sb: Vec<Vec<u64>>,
 }
 
 @inline
@@ -67,7 +69,7 @@ fn vm_err(msg: str, sp: Span) -> ScriptError {
 
 fn base_vm(limits: Limits, move frames: Vec<Frame>, init_mem: u64, global_count: u64) -> Vm {
     let m = init_mem
-    Vm { frames: frames, steps: 0, max_steps: limits.max_steps, max_call_depth: limits.max_call_depth, max_memory: limits.max_memory, max_string_len: limits.max_string_len, max_value_depth: limits.max_value_depth, mem_bytes: m, limits: limits, handlers: [], host_reply: .None, work_units: 0, peak_mem_bytes: m, out_globals: [], scope_global_count: global_count, slice_budget: 18_446_744_073_709_551_615 }
+    Vm { frames: frames, steps: 0, max_steps: limits.max_steps, max_call_depth: limits.max_call_depth, max_memory: limits.max_memory, max_string_len: limits.max_string_len, max_value_depth: limits.max_value_depth, mem_bytes: m, limits: limits, handlers: [], host_reply: .None, work_units: 0, peak_mem_bytes: m, out_globals: [], scope_global_count: global_count, slice_budget: 18_446_744_073_709_551_615, pool_slots: [], pool_sb: [] }
 }
 
 pub fn Vm.create(limits: Limits, script: Script) -> Vm {
@@ -456,6 +458,253 @@ fn push_script_frame(mut vm: Vm, script: Script, fn_idx: u64, move args: Vec<Val
     }
 }
 
+fn push_direct_call_frame(mut vm: Vm, script: Script, fn_idx: u64, arity: u64, sp: Span) fails { ScriptError } {
+    let nslots = script.fns[fn_idx].n_slots
+    let start = script.fns[fn_idx].start
+    if vm.frames.len() >= vm.max_call_depth {
+        fail limit_script_err("call depth limit exceeded", sp.line, sp.col)
+    }
+    let slots: Vec<Val> = if vm.pool_slots.len() > 0 {
+        let cand = vm.pool_slots.pop() ?? Vec.filled<Val>(nslots, Val.Unit)
+        if cand.len() == nslots { cand } else { Vec.filled<Val>(nslots, Val.Unit) }
+    } else { Vec.filled<Val>(nslots, Val.Unit) }
+    let sb: Vec<u64> = if vm.pool_sb.len() > 0 {
+        let cands = vm.pool_sb.pop() ?? Vec.filled<u64>(nslots, 32)
+        if cands.len() == nslots { cands } else { Vec.filled<u64>(nslots, 32) }
+    } else { Vec.filled<u64>(nslots, 32) }
+    for k in 0..arity {
+        let dst = arity - 1 - k
+        let (v, b) = pop_val_b(mut vm, sp)?
+        if dst < slots.len() {
+            slots[dst] = v
+            sb[dst] = b
+        }
+    }
+    let total_b: u64 = 0
+    for i in 0..sb.len() { total_b = total_b + sb[i] }
+    charge_mem(mut vm, total_b, sp)?
+    charge_steps(mut vm, nslots / 4 + 1, sp)?
+    vm.frames.push(Frame { fn_index: fn_idx, ip: start, slots: slots, slot_bytes: sb, stack: [], stack_bytes: [], hof: .None })
+}
+
+fn op_store_place(mut vm: Vm, script: Script, pid: u64, ti: u64, sp: Span) fails { ScriptError } {
+            if pid >= script.places.len() { fail vm_err("place id out of range", sp) }
+            let root_slot = script.places[pid].root_slot
+            let nix = script.places[pid].n_indices
+            if root_slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
+            if vm.frames[ti].stack.len() < nix + 1 { fail vm_err("store stack underflow", sp) }
+            let (new_v, vmem) = pop_val_b(mut vm, sp)?
+            let idx_vals = place_indices_pop(mut vm, nix, sp)?
+            if !val_within_limits(new_v, vm.max_string_len, vm.max_value_depth) {
+                fail limit_script_err("value exceeds string or nesting limits", sp.line, sp.col)
+            }
+            charge_steps(mut vm, place_work_cost(script.places[pid].steps, idx_vals), sp)?
+            let path_depth = script.places[pid].steps.len()
+            if val_depth_of(new_v, vm.max_value_depth + 1) + path_depth > vm.max_value_depth + 1 {
+                fail limit_script_err("value nesting limit exceeded", sp.line, sp.col)
+            }
+            check_mem_fits(vm, vmem + 256, sp)?
+            let (dm, ins_steps) = place_store_delta(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_vals, new_v, vmem)?
+            charge_steps(mut vm, ins_steps, sp)?
+            vm.work_units += 1 + script.places[pid].steps.len()
+            let mut_root = std.mem.replace(mut vm.frames[ti].slots[root_slot], Val.Unit)
+            place_store(mut mut_root, script.places[pid].steps, idx_vals, move new_v)
+            vm.frames[ti].slots[root_slot] = mut_root
+            let ob = if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] } else { 0 }
+            if dm >= 0 {
+                let add = dm.to_u64()
+                vm.mem_bytes += add
+                if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] = sat_add_u64(ob, add) }
+            } else {
+                let sub = (0 - dm).to_u64()
+                release_mem(mut vm, sub)
+                if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] = if sub >= ob { 0 } else { ob - sub } }
+            }
+}
+
+fn op_call_builtin_place(mut vm: Vm, script: Script, bid: u64, pid: u64, argc: u64, ti: u64, sp: Span) fails { ScriptError } {
+            if pid >= script.places.len() { fail vm_err("place id out of range", sp) }
+            let root_slot = script.places[pid].root_slot
+            let nix = script.places[pid].n_indices
+            if root_slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
+            if bid == B_PUSH && argc == 1 && nix == 0 && script.places[pid].steps.len() == 0 &&
+                vm.frames[ti].slots[root_slot] is .Arr(_) && vm.frames[ti].stack.len() >= 1 &&
+                vm.frames[ti].stack[vm.frames[ti].stack.len() - 1] is .Int(_) {
+                let item = pop_val(mut vm, sp)?
+                let root_val = std.mem.replace(mut vm.frames[ti].slots[root_slot], Val.Unit)
+                match move root_val {
+                    .Arr(xs_arr) => {
+                        xs_arr.push(item)
+                        vm.frames[ti].slots[root_slot] = Val.Arr(xs_arr)
+                    },
+                    other => { vm.frames[ti].slots[root_slot] = other },
+                }
+                vm.mem_bytes += 32
+                let ob = if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] } else { 0 }
+                if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] = ob + 32 }
+                push_val(mut vm, Val.Unit, sp)?
+                return
+            }
+            if root_slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
+            if argc > vm.frames[ti].stack.len() || nix > vm.frames[ti].stack.len() - argc {
+                fail vm_err("builtin stack underflow", sp)
+            }
+            let bargs = pop_vec_in_order(mut vm, argc, sp)?
+            let idx_vals = pop_vec_in_order(mut vm, nix, sp)?
+            let headroom = if vm.max_memory > vm.mem_bytes { vm.max_memory - vm.mem_bytes } else { 0 }
+            let root_holder = std.mem.replace(mut vm.frames[ti].slots[root_slot], Val.Unit)
+            let recv_leaf = place_take(mut root_holder, script.places[pid].steps, idx_vals) catch { e => {
+                vm.frames[ti].slots[root_slot] = root_holder
+                fail e
+            } }
+            if builtin_preflight(bid, recv_leaf, bargs, sp) is .Some(perr) {
+                place_store(mut root_holder, script.places[pid].steps, idx_vals, move recv_leaf)
+                vm.frames[ti].slots[root_slot] = root_holder
+                fail perr
+            }
+            let bcost = builtin_step_cost(bid, recv_leaf, bargs)
+            charge_steps(mut vm, bcost, sp) catch { e => {
+                place_store(mut root_holder, script.places[pid].steps, idx_vals, move recv_leaf)
+                vm.frames[ti].slots[root_slot] = root_holder
+                fail e
+            } }
+            let lims = vm.limits
+            // After preflight only non-catchable limit errors can fail below; the VM aborts without catching them.
+            let (ret_v, new_leaf, mdelta) = run_builtin(bid, move recv_leaf, mut bargs, lims, headroom, sp) catch { err => {
+                let rem_m = val_mem(root_holder)
+                let ob_before = if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] } else { rem_m }
+                if ob_before >= rem_m { release_mem(mut vm, ob_before - rem_m) } else { vm.mem_bytes += rem_m - ob_before }
+                if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] = rem_m }
+                vm.frames[ti].slots[root_slot] = root_holder
+                fail err
+            } }
+            place_store(mut root_holder, script.places[pid].steps, idx_vals, move new_leaf)
+            vm.frames[ti].slots[root_slot] = root_holder
+            let ob = if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] } else { 0 }
+            if mdelta >= 0 {
+                let add = mdelta.to_u64()
+                vm.mem_bytes += add
+                if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] = sat_add_u64(ob, add) }
+            } else {
+                let sub = (0 - mdelta).to_u64()
+                release_mem(mut vm, sub)
+                if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] = if sub >= ob { 0 } else { ob - sub } }
+            }
+            push_val(mut vm, move ret_v, sp)?
+}
+
+fn op_make_closure(mut vm: Vm, script: Script, fi: u64, src_slots: Vec<u64>, ti: u64, sp: Span) fails { ScriptError } {
+            if fi >= script.fns.len() { fail vm_err("closure function index out of range", sp) }
+            let ncap = script.fns[fi].n_captures
+            if src_slots.len() != ncap { fail vm_err("closure capture count mismatch", sp) }
+            let total_cap_mem: u64 = 0
+            for i in 0..src_slots.len() {
+                let ss = src_slots[i]
+                if ss >= vm.frames[ti].slots.len() { fail vm_err("capture source slot out of range", sp) }
+                total_cap_mem += val_mem(vm.frames[ti].slots[ss])
+            }
+            check_mem_fits(vm, total_cap_mem + 64, sp)?
+            if total_cap_mem > 512 { charge_steps(mut vm, copy_extra_steps(total_cap_mem), sp)? }
+            let caps: Vec<Val> = Vec.with_capacity<Val>(src_slots.len())
+            for i in 0..src_slots.len() {
+                let ss = src_slots[i]
+                if ss < vm.frames[ti].slots.len() { caps.push(vm.frames[ti].slots[ss].clone()) }
+            }
+            let fname = if script.fns[fi].name == "<closure>" { "closure" } else { script.fns[fi].name.clone() }
+            push_val(mut vm, Val.Func(FnValue { name: fname, fn_index: fi, captures: caps }), sp)?
+}
+
+fn op_load_self_fn(mut vm: Vm, script: Script, ti: u64, sp: Span) fails { ScriptError } {
+            let cur_fn = vm.frames[ti].fn_index
+            if cur_fn >= script.fns.len() { fail vm_err("self function index out of range", sp) }
+            let arity = script.fns[cur_fn].arity
+            let ncap = script.fns[cur_fn].n_captures
+            if arity + ncap > vm.frames[ti].slots.len() { fail vm_err("self capture slots out of range", sp) }
+            let total_cap_mem: u64 = 0
+            for j in 0..ncap {
+                let sl = arity + j
+                if sl < vm.frames[ti].slots.len() { total_cap_mem += val_mem(vm.frames[ti].slots[sl]) }
+            }
+            check_mem_fits(vm, total_cap_mem + 64, sp)?
+            if total_cap_mem > 512 { charge_steps(mut vm, copy_extra_steps(total_cap_mem), sp)? }
+            let caps: Vec<Val> = []
+            for j in 0..ncap {
+                let sl = arity + j
+                if sl < vm.frames[ti].slots.len() { caps.push(vm.frames[ti].slots[sl].clone()) }
+            }
+            push_val(mut vm, Val.Func(FnValue { name: script.fns[cur_fn].name.clone(), fn_index: cur_fn, captures: caps }), sp)?
+}
+
+fn op_call_code(mut vm: Vm, script: Script, fi: u64, argc: u64, src_slots: Vec<u64>, ti: u64, sp: Span) fails { ScriptError } {
+            if fi >= script.fns.len() { fail vm_err("code function index out of range", sp) }
+            let arity = script.fns[fi].arity
+            if argc != arity || vm.frames[ti].stack.len() < argc { fail vm_err("wrong arity in code call", sp) }
+            if src_slots.len() != script.fns[fi].n_captures { fail vm_err("code call capture count mismatch", sp) }
+            let cargs = pop_vec_in_order(mut vm, argc, sp)?
+            let cap_mem: u64 = 0
+            for i in 0..src_slots.len() {
+                let ss = src_slots[i]
+                if ss >= vm.frames[ti].slots.len() { fail vm_err("code call capture slot out of range", sp) }
+                cap_mem += val_mem(vm.frames[ti].slots[ss])
+            }
+            check_mem_fits(vm, cap_mem + 64, sp)?
+            if cap_mem > 512 { charge_steps(mut vm, copy_extra_steps(cap_mem), sp)? }
+            let caps: Vec<Val> = Vec.with_capacity<Val>(src_slots.len())
+            for i in 0..src_slots.len() {
+                let ss = src_slots[i]
+                if ss < vm.frames[ti].slots.len() { caps.push(vm.frames[ti].slots[ss].clone()) }
+            }
+            push_script_frame(mut vm, script, fi, move cargs, move caps, sp)?
+}
+
+fn op_call_value(mut vm: Vm, script: Script, argc: u64, ti: u64, sp: Span) fails { ScriptError } {
+            if argc > vm.frames[ti].stack.len() || vm.frames[ti].stack.len() - argc < 1 {
+                fail vm_err("call stack underflow", sp)
+            }
+            let cargs = pop_vec_in_order(mut vm, argc, sp)?
+            let callee = pop_val(mut vm, sp)?
+            match move callee {
+                .Func(fv) => {
+                    if fv.fn_index >= script.fns.len() { fail vm_err("function value index out of range", sp) }
+                    let arity = script.fns[fv.fn_index].arity
+                    if cargs.len() != arity {
+                        fail vm_err(arity_msg(fv.name, arity, cargs.len()), sp)
+                    }
+                    push_script_frame(mut vm, script, fv.fn_index, move cargs, move fv.captures, sp)?
+                },
+                _ => fail vm_err("attempted to call a non-function value", sp),
+            }
+}
+
+fn op_make_map(mut vm: Vm, keys: Vec<str>, ti: u64, sp: Span) fails { ScriptError } {
+            let n = keys.len()
+            if vm.frames[ti].stack.len() < n { fail vm_err("stack underflow in map literal", sp) }
+            let mbase = vm.frames[ti].stack.len() - n
+            for j in 0..n {
+                if mbase + j < vm.frames[ti].stack.len() {
+                    let d = val_depth_of(vm.frames[ti].stack[mbase + j], vm.max_value_depth)
+                    if d >= vm.max_value_depth { fail limit_script_err("value nesting limit exceeded", sp.line, sp.col) }
+                }
+            }
+            check_mem_fits(vm, n * 96 + 64, sp)?
+            charge_steps(mut vm, n * 2 + 1, sp)?
+            let sb_len = vm.frames[ti].stack_bytes.len()
+            let mb: u64 = 64
+            for j in 0..n {
+                if mbase + j < sb_len { mb = sat_add_u64(mb, vm.frames[ti].stack_bytes[mbase + j]) }
+                if j < keys.len() { mb = sat_add_u64(mb, keys[j].len() + 24) }
+            }
+            let vals = pop_vec_in_order(mut vm, n, sp)?
+            let fields: Vec<MapField> = []
+            for i in 0..n {
+                if i < vals.len() && i < keys.len() {
+                    charge_steps(mut vm, 2 + fields.len() + keys[i].len() / 16, sp)?
+                    map_set_in_place(mut fields, keys[i], std.mem.replace(mut vals[i], Val.Unit))
+                }
+            }
+            push_val_known(mut vm, Val.Obj(fields), mb, sp)?
+}
+
 fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
     loop {
         if vm.steps >= vm.slice_budget { return .Yield }
@@ -612,9 +861,25 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 }
             },
             .Sub => {
-                let b = pop_val(mut vm, sp)?
-                let a = pop_val(mut vm, sp)?
-                push_val(mut vm, move bin_arith(BinOp.Sub, a, b, sp)?, sp)?
+                let stn = vm.frames[ti].stack.len()
+                if stn >= 2 && vm.frames[ti].stack[stn - 2] is .Int(x) && vm.frames[ti].stack[stn - 1] is .Int(y) {
+                    let r = x.checked_sub(y) catch { std.Overflow {} => fail vm_err("integer overflow", sp) }
+                    let i0 = stn - 2
+                    let i1 = stn - 1
+                    vm.frames[ti].stack[i0] = Val.Int(r)
+                    vm.frames[ti].stack.truncate(i1)
+                    if vm.frames[ti].stack_bytes.len() == stn {
+                        vm.frames[ti].stack_bytes[i0] = 32
+                        vm.frames[ti].stack_bytes.truncate(i1)
+                    } else {
+                        vm.frames[ti].stack_bytes.truncate(vm.frames[ti].stack.len())
+                    }
+                    release_mem(mut vm, 32)
+                } else {
+                    let b = pop_val(mut vm, sp)?
+                    let a = pop_val(mut vm, sp)?
+                    push_val(mut vm, move bin_arith(BinOp.Sub, a, b, sp)?, sp)?
+                }
             },
             .Mul => {
                 let b = pop_val(mut vm, sp)?
@@ -733,89 +998,14 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                     fail vm_err("condition must be a boolean", sp)
                 }
             },
-            .MakeClosure(fi, src_slots) => {
-                if fi >= script.fns.len() { fail vm_err("closure function index out of range", sp) }
-                let ncap = script.fns[fi].n_captures
-                if src_slots.len() != ncap { fail vm_err("closure capture count mismatch", sp) }
-                let total_cap_mem: u64 = 0
-                for i in 0..src_slots.len() {
-                    let ss = src_slots[i]
-                    if ss >= vm.frames[ti].slots.len() { fail vm_err("capture source slot out of range", sp) }
-                    total_cap_mem += val_mem(vm.frames[ti].slots[ss])
-                }
-                check_mem_fits(vm, total_cap_mem + 64, sp)?
-                if total_cap_mem > 512 { charge_steps(mut vm, copy_extra_steps(total_cap_mem), sp)? }
-                let caps: Vec<Val> = Vec.with_capacity<Val>(src_slots.len())
-                for i in 0..src_slots.len() {
-                    let ss = src_slots[i]
-                    if ss < vm.frames[ti].slots.len() { caps.push(vm.frames[ti].slots[ss].clone()) }
-                }
-                let fname = if script.fns[fi].name == "<closure>" { "closure" } else { script.fns[fi].name.clone() }
-                push_val(mut vm, Val.Func(FnValue { name: fname, fn_index: fi, captures: caps }), sp)?
-            },
+            .MakeClosure(fi, src_slots)=> { op_make_closure(mut vm, script, fi, src_slots, ti, sp)? },
             .MakeFnRef(fi) => {
                 if fi >= script.fns.len() { fail vm_err("function ref index out of range", sp) }
                 push_val(mut vm, Val.Func(FnValue { name: script.fns[fi].name.clone(), fn_index: fi, captures: [] }), sp)?
             },
-            .LoadSelfFn => {
-                let cur_fn = vm.frames[ti].fn_index
-                if cur_fn >= script.fns.len() { fail vm_err("self function index out of range", sp) }
-                let arity = script.fns[cur_fn].arity
-                let ncap = script.fns[cur_fn].n_captures
-                if arity + ncap > vm.frames[ti].slots.len() { fail vm_err("self capture slots out of range", sp) }
-                let total_cap_mem: u64 = 0
-                for j in 0..ncap {
-                    let sl = arity + j
-                    if sl < vm.frames[ti].slots.len() { total_cap_mem += val_mem(vm.frames[ti].slots[sl]) }
-                }
-                check_mem_fits(vm, total_cap_mem + 64, sp)?
-                if total_cap_mem > 512 { charge_steps(mut vm, copy_extra_steps(total_cap_mem), sp)? }
-                let caps: Vec<Val> = []
-                for j in 0..ncap {
-                    let sl = arity + j
-                    if sl < vm.frames[ti].slots.len() { caps.push(vm.frames[ti].slots[sl].clone()) }
-                }
-                push_val(mut vm, Val.Func(FnValue { name: script.fns[cur_fn].name.clone(), fn_index: cur_fn, captures: caps }), sp)?
-            },
-            .CallCode(fi, argc, src_slots) => {
-                if fi >= script.fns.len() { fail vm_err("code function index out of range", sp) }
-                let arity = script.fns[fi].arity
-                if argc != arity || vm.frames[ti].stack.len() < argc { fail vm_err("wrong arity in code call", sp) }
-                if src_slots.len() != script.fns[fi].n_captures { fail vm_err("code call capture count mismatch", sp) }
-                let cargs = pop_vec_in_order(mut vm, argc, sp)?
-                let cap_mem: u64 = 0
-                for i in 0..src_slots.len() {
-                    let ss = src_slots[i]
-                    if ss >= vm.frames[ti].slots.len() { fail vm_err("code call capture slot out of range", sp) }
-                    cap_mem += val_mem(vm.frames[ti].slots[ss])
-                }
-                check_mem_fits(vm, cap_mem + 64, sp)?
-                if cap_mem > 512 { charge_steps(mut vm, copy_extra_steps(cap_mem), sp)? }
-                let caps: Vec<Val> = Vec.with_capacity<Val>(src_slots.len())
-                for i in 0..src_slots.len() {
-                    let ss = src_slots[i]
-                    if ss < vm.frames[ti].slots.len() { caps.push(vm.frames[ti].slots[ss].clone()) }
-                }
-                push_script_frame(mut vm, script, fi, move cargs, move caps, sp)?
-            },
-            .CallValue(argc) => {
-                if argc > vm.frames[ti].stack.len() || vm.frames[ti].stack.len() - argc < 1 {
-                    fail vm_err("call stack underflow", sp)
-                }
-                let cargs = pop_vec_in_order(mut vm, argc, sp)?
-                let callee = pop_val(mut vm, sp)?
-                match move callee {
-                    .Func(fv) => {
-                        if fv.fn_index >= script.fns.len() { fail vm_err("function value index out of range", sp) }
-                        let arity = script.fns[fv.fn_index].arity
-                        if cargs.len() != arity {
-                            fail vm_err(arity_msg(fv.name, arity, cargs.len()), sp)
-                        }
-                        push_script_frame(mut vm, script, fv.fn_index, move cargs, move fv.captures, sp)?
-                    },
-                    _ => fail vm_err("attempted to call a non-function value", sp),
-                }
-            },
+            .LoadSelfFn=> { op_load_self_fn(mut vm, script, ti, sp)? },
+            .CallCode(fi, argc, src_slots)=> { op_call_code(mut vm, script, fi, argc, src_slots, ti, sp)? },
+            .CallValue(argc)=> { op_call_value(mut vm, script, argc, ti, sp)? },
             .StartHof(hid, argc) => {
                 if argc > vm.frames[ti].stack.len() || vm.frames[ti].stack.len() - argc < 1 {
                     fail vm_err("stack underflow in higher-order call", sp)
@@ -833,9 +1023,7 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 if fi >= script.fns.len() { fail vm_err("function index out of range", sp) }
                 let arity = script.fns[fi].arity
                 if vm.frames[ti].stack.len() < arity { fail vm_err("argument stack underflow", sp) }
-                let cargs = pop_vec_in_order(mut vm, arity, sp)?
-                let nocaps: Vec<Val> = []
-                push_script_frame(mut vm, script, fi, move cargs, move nocaps, sp)?
+                push_direct_call_frame(mut vm, script, fi, arity, sp)?
             },
             .CallNative(ni, argc) => {
                 if vm.frames[ti].stack.len() < argc { fail vm_err("argument stack underflow", sp) }
@@ -889,34 +1077,7 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 let elems = pop_vec_in_order(mut vm, n, sp)?
                 push_val_known(mut vm, Val.Arr(elems), ab, sp)?
             },
-            .MakeMap(keys) => {
-                let n = keys.len()
-                if vm.frames[ti].stack.len() < n { fail vm_err("stack underflow in map literal", sp) }
-                let mbase = vm.frames[ti].stack.len() - n
-                for j in 0..n {
-                    if mbase + j < vm.frames[ti].stack.len() {
-                        let d = val_depth_of(vm.frames[ti].stack[mbase + j], vm.max_value_depth)
-                        if d >= vm.max_value_depth { fail limit_script_err("value nesting limit exceeded", sp.line, sp.col) }
-                    }
-                }
-                check_mem_fits(vm, n * 96 + 64, sp)?
-                charge_steps(mut vm, n * 2 + 1, sp)?
-                let sb_len = vm.frames[ti].stack_bytes.len()
-                let mb: u64 = 64
-                for j in 0..n {
-                    if mbase + j < sb_len { mb = sat_add_u64(mb, vm.frames[ti].stack_bytes[mbase + j]) }
-                    if j < keys.len() { mb = sat_add_u64(mb, keys[j].len() + 24) }
-                }
-                let vals = pop_vec_in_order(mut vm, n, sp)?
-                let fields: Vec<MapField> = []
-                for i in 0..n {
-                    if i < vals.len() && i < keys.len() {
-                        charge_steps(mut vm, 2 + fields.len() + keys[i].len() / 16, sp)?
-                        map_set_in_place(mut fields, keys[i], std.mem.replace(mut vals[i], Val.Unit))
-                    }
-                }
-                push_val_known(mut vm, Val.Obj(fields), mb, sp)?
-            },
+            .MakeMap(keys)=> { op_make_map(mut vm, keys, ti, sp)? },
             .LoadIndex => {
                 let ix = pop_val(mut vm, sp)?
                 let target = pop_val(mut vm, sp)?
@@ -954,40 +1115,7 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 let out_v = place_read(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_vals)?
                 push_val(mut vm, move out_v, sp)?
             },
-            .StorePlace(pid) => {
-                if pid >= script.places.len() { fail vm_err("place id out of range", sp) }
-                let root_slot = script.places[pid].root_slot
-                let nix = script.places[pid].n_indices
-                if root_slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
-                if vm.frames[ti].stack.len() < nix + 1 { fail vm_err("store stack underflow", sp) }
-                let (new_v, vmem) = pop_val_b(mut vm, sp)?
-                let idx_vals = place_indices_pop(mut vm, nix, sp)?
-                if !val_within_limits(new_v, vm.max_string_len, vm.max_value_depth) {
-                    fail limit_script_err("value exceeds string or nesting limits", sp.line, sp.col)
-                }
-                charge_steps(mut vm, place_work_cost(script.places[pid].steps, idx_vals), sp)?
-                let path_depth = script.places[pid].steps.len()
-                if val_depth_of(new_v, vm.max_value_depth + 1) + path_depth > vm.max_value_depth + 1 {
-                    fail limit_script_err("value nesting limit exceeded", sp.line, sp.col)
-                }
-                check_mem_fits(vm, vmem + 256, sp)?
-                let (dm, ins_steps) = place_store_delta(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_vals, new_v, vmem)?
-                charge_steps(mut vm, ins_steps, sp)?
-                vm.work_units += 1 + script.places[pid].steps.len()
-                let mut_root = std.mem.replace(mut vm.frames[ti].slots[root_slot], Val.Unit)
-                place_store(mut mut_root, script.places[pid].steps, idx_vals, move new_v)
-                vm.frames[ti].slots[root_slot] = mut_root
-                let ob = if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] } else { 0 }
-                if dm >= 0 {
-                    let add = dm.to_u64()
-                    vm.mem_bytes += add
-                    if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] = sat_add_u64(ob, add) }
-                } else {
-                    let sub = (0 - dm).to_u64()
-                    release_mem(mut vm, sub)
-                    if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] = if sub >= ob { 0 } else { ob - sub } }
-                }
-            },
+            .StorePlace(pid) => { op_store_place(mut vm, script, pid, ti, sp)? },
             .Interp(n) => {
                 if vm.frames[ti].stack.len() < n { fail vm_err("stack underflow in interpolation", sp) }
                 let parts = pop_vec_in_order(mut vm, n, sp)?
@@ -1013,6 +1141,72 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 let arr = pop_val(mut vm, sp)?
                 let out_ig = index_get_value(arr, ix, sp)?
                 push_val(mut vm, move out_ig, sp)?
+            },
+            .LocalBinInt(slot, bop, n) => {
+                if slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
+                if vm.frames[ti].slots[slot] is .Int(a) && (bop == BinOp.Add || bop == BinOp.Sub) {
+                    let r = if bop == BinOp.Add {
+                        a.checked_add(n) catch { std.Overflow {} => fail vm_err("integer overflow", sp) }
+                    } else {
+                        a.checked_sub(n) catch { std.Overflow {} => fail vm_err("integer overflow", sp) }
+                    }
+                    vm.frames[ti].slots[slot] = Val.Int(r)
+                } else {
+                    let res = bin_arith(bop, vm.frames[ti].slots[slot].clone(), Val.Int(n), sp)?
+                    store_slot_accounted(mut vm, ti, slot, move res, sp)?
+                }
+            },
+            .LocalCompound(slot, rslot, bop) => {
+                if slot >= vm.frames[ti].slots.len() || rslot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
+                if vm.frames[ti].slots[slot] is .Int(a) && vm.frames[ti].slots[rslot] is .Int(b) {
+                    if bop == BinOp.Add || bop == BinOp.Sub || bop == BinOp.Mul {
+                        let v: i64 = if bop == BinOp.Add {
+                            a.checked_add(b) catch { std.Overflow {} => fail vm_err("integer overflow", sp) }
+                        } else if bop == BinOp.Sub {
+                            a.checked_sub(b) catch { std.Overflow {} => fail vm_err("integer overflow", sp) }
+                        } else {
+                            a.checked_mul(b) catch { std.Overflow {} => fail vm_err("integer overflow", sp) }
+                        }
+                        vm.frames[ti].slots[slot] = Val.Int(v)
+                    } else {
+                        let r = bin_arith(bop, .Int(a), .Int(b), sp)?
+                        vm.frames[ti].slots[slot] = r
+                    }
+                    if slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[slot] = 32 }
+                } else {
+                    let res = bin_arith(bop, vm.frames[ti].slots[slot].clone(), vm.frames[ti].slots[rslot].clone(), sp)?
+                    store_slot_accounted(mut vm, ti, slot, move res, sp)?
+                }
+            },
+            .ForRangeGuard(vs, es, skip_target, incl) => {
+                if vs >= vm.frames[ti].slots.len() || es >= vm.frames[ti].slots.len() { fail vm_err("range loop slot out of range", sp) }
+                if !(vm.frames[ti].slots[vs] is .Int(_)) || !(vm.frames[ti].slots[es] is .Int(_)) {
+                    fail vm_err("range loop bounds must be integers", sp)
+                }
+                if vm.frames[ti].slots[vs] is .Int(iv) && vm.frames[ti].slots[es] is .Int(ev) {
+                    let ok = if incl { iv <= ev } else { iv < ev }
+                    if !ok {
+                        if skip_target >= script.code.len() { fail vm_err("range guard target out of range", sp) }
+                        vm.frames[ti].ip = skip_target
+                    }
+                }
+            },
+            .ForRangeStep(vs, es, loop_start, incl) => {
+                if vs >= vm.frames[ti].slots.len() || es >= vm.frames[ti].slots.len() { fail vm_err("range loop slot out of range", sp) }
+                if vm.frames[ti].slots[vs] is .Int(iv) && vm.frames[ti].slots[es] is .Int(ev) {
+                    if iv != std.i64.MAX {
+                        let nxt = iv + 1
+                        let ok = if incl { nxt <= ev } else { nxt < ev }
+                        if ok {
+                            if loop_start >= script.code.len() { fail vm_err("range step target out of range", sp) }
+                            vm.frames[ti].slots[vs] = Val.Int(nxt)
+                            if vs < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[vs] = 32 }
+                            vm.frames[ti].ip = loop_start
+                        }
+                    }
+                } else {
+                    fail vm_err("range loop bounds must be integers", sp)
+                }
             },
             .ForRangeNext(is, es, loop_start, end_target) => {
                 if is >= vm.frames[ti].slots.len() || es >= vm.frames[ti].slots.len() {
@@ -1073,76 +1267,7 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                     let _ = pop_val(mut vm, sp)?
                 }
             },
-            .CallBuiltinPlace(bid, pid, argc) => {
-                if pid >= script.places.len() { fail vm_err("place id out of range", sp) }
-                let root_slot = script.places[pid].root_slot
-                let nix = script.places[pid].n_indices
-                if root_slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
-                if bid == B_PUSH && argc == 1 && nix == 0 && script.places[pid].steps.len() == 0 &&
-                    vm.frames[ti].slots[root_slot] is .Arr(_) && vm.frames[ti].stack.len() >= 1 &&
-                    vm.frames[ti].stack[vm.frames[ti].stack.len() - 1] is .Int(_) {
-                    let item = pop_val(mut vm, sp)?
-                    let root_val = std.mem.replace(mut vm.frames[ti].slots[root_slot], Val.Unit)
-                    match move root_val {
-                        .Arr(xs_arr) => {
-                            xs_arr.push(item)
-                            vm.frames[ti].slots[root_slot] = Val.Arr(xs_arr)
-                        },
-                        other => { vm.frames[ti].slots[root_slot] = other },
-                    }
-                    vm.mem_bytes += 32
-                    let ob = if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] } else { 0 }
-                    if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] = ob + 32 }
-                    push_val(mut vm, Val.Unit, sp)?
-                    continue
-                }
-                if root_slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
-                if argc > vm.frames[ti].stack.len() || nix > vm.frames[ti].stack.len() - argc {
-                    fail vm_err("builtin stack underflow", sp)
-                }
-                let bargs = pop_vec_in_order(mut vm, argc, sp)?
-                let idx_vals = pop_vec_in_order(mut vm, nix, sp)?
-                let headroom = if vm.max_memory > vm.mem_bytes { vm.max_memory - vm.mem_bytes } else { 0 }
-                let root_holder = std.mem.replace(mut vm.frames[ti].slots[root_slot], Val.Unit)
-                let recv_leaf = place_take(mut root_holder, script.places[pid].steps, idx_vals) catch { e => {
-                    vm.frames[ti].slots[root_slot] = root_holder
-                    fail e
-                } }
-                if builtin_preflight(bid, recv_leaf, bargs, sp) is .Some(perr) {
-                    place_store(mut root_holder, script.places[pid].steps, idx_vals, move recv_leaf)
-                    vm.frames[ti].slots[root_slot] = root_holder
-                    fail perr
-                }
-                let bcost = builtin_step_cost(bid, recv_leaf, bargs)
-                charge_steps(mut vm, bcost, sp) catch { e => {
-                    place_store(mut root_holder, script.places[pid].steps, idx_vals, move recv_leaf)
-                    vm.frames[ti].slots[root_slot] = root_holder
-                    fail e
-                } }
-                let lims = vm.limits
-                // After preflight only non-catchable limit errors can fail below; the VM aborts without catching them.
-                let (ret_v, new_leaf, mdelta) = run_builtin(bid, move recv_leaf, mut bargs, lims, headroom, sp) catch { err => {
-                    let rem_m = val_mem(root_holder)
-                    let ob_before = if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] } else { rem_m }
-                    if ob_before >= rem_m { release_mem(mut vm, ob_before - rem_m) } else { vm.mem_bytes += rem_m - ob_before }
-                    if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] = rem_m }
-                    vm.frames[ti].slots[root_slot] = root_holder
-                    fail err
-                } }
-                place_store(mut root_holder, script.places[pid].steps, idx_vals, move new_leaf)
-                vm.frames[ti].slots[root_slot] = root_holder
-                let ob = if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] } else { 0 }
-                if mdelta >= 0 {
-                    let add = mdelta.to_u64()
-                    vm.mem_bytes += add
-                    if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] = sat_add_u64(ob, add) }
-                } else {
-                    let sub = (0 - mdelta).to_u64()
-                    release_mem(mut vm, sub)
-                    if root_slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[root_slot] = if sub >= ob { 0 } else { ob - sub } }
-                }
-                push_val(mut vm, move ret_v, sp)?
-            },
+            .CallBuiltinPlace(bid, pid, argc) => { op_call_builtin_place(mut vm, script, bid, pid, argc, ti, sp)? },
             .CallBuiltinValue(bid, argc) => {
                 if argc + 1 > vm.frames[ti].stack.len() { fail vm_err("builtin stack underflow", sp) }
                 let bargs = pop_vec_in_order(mut vm, argc, sp)?
@@ -1167,6 +1292,13 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 let ho1 = std.mem.replace(mut vm.frames[ti].hof, .None)
                 if ho1 is .Some(h1) { leftover += hof_state_mem(mut vm, h1) }
                 release_mem(mut vm, leftover)
+                let old_slots = std.mem.replace(mut vm.frames[ti].slots, [])
+                let old_sb = std.mem.replace(mut vm.frames[ti].slot_bytes, [])
+                for k in 0..old_slots.len() { old_slots[k] = Val.Unit }
+                if vm.pool_slots.len() < 64 && old_slots.len() == old_sb.len() {
+                    vm.pool_slots.push(old_slots)
+                    vm.pool_sb.push(old_sb)
+                }
                 vm.frames.truncate(vm.frames.len() - 1)
                 prune_handlers(mut vm)
                 if vm.frames.len() == 0 {

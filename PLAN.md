@@ -504,6 +504,60 @@ every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_dep
      `--max-steps 2000000` lets every review hostile script finish its setup (setup never trips the limit)
      and stop its loop in a fraction of a second.
 
+### Milestone 5 interpreter speed before/after
+
+Safe, general VM improvements (no benchmark-specific cases):
+- Counted range-loop superinstructions `ForRangeGuard` / `ForRangeStep` replace the per-iteration
+  `LoadLocal`+`LoadLocal`+`Lt/Le`+`JumpIfFalse`+`ForRangeNext` sequence (5 VM dispatches) with one bottom
+  step op per iteration (plus a single guard check before the loop), keeping `continue` targeting the step
+  op and overflow-safe `i64::MAX` handling.
+- Local compound-assignment superinstructions `LocalBinInt` / `LocalCompound` fuse `x += y`, `x -= 1`, etc.
+  on local variables into one dispatch with inline checked Int Add/Sub/Mul (generic `bin_arith` fallback
+  for other types), and `Sub` got an inline Int stack fast path.
+- Fewer call allocations: `CallScript` uses `push_direct_call_frame` popping arguments straight from the
+  caller's operand stack into the callee's preallocated slots (no intermediate `cargs` or per-arg `mems`
+  Vecs), and `.Return` recycles cleared slot/byte-cache Vecs through a bounded (64-frame) pool. Cold opcode
+  bodies (`CallBuiltinPlace`, `StorePlace`, closures, `CallCode`, `CallValue`, `MakeMap`) were extracted into
+  helper functions, shrinking `step_one` from 45,050 B / 1,583 spills / 123 bounds traps to 35,416 B / 1,215
+  spills / 76 bounds traps.
+
+Exact benchmark command (Blood 0.0.25, `blood bench` compiles with `-O3`; baseline was commit `dd1f72e`
+run immediately before the after run on the same machine to reduce load variance; machine is shared and
+load average varied 10–17 across runs, so compare ratios within each same-run column):
+
+```sh
+blood bench --samples 11 --warmup-ms 80 --min-ms 150
+```
+
+| Benchmark | Baseline bs median ns | After bs median ns | Baseline Lua ns | After Lua ns | Ratio bs/Lua before -> after |
+|---|---|---|---|---|---|
+| `loop_20k` counting loop | 10,026,068 | 1,116,160 | 1,141,277 | 1,037,264 | **8.78x -> 1.08x** (M2 table was 2.57x) |
+| `fib12` recursive calls | 408,292 | 211,856 | 96,306 | 86,154 | **4.24x -> 2.46x** |
+| `array_build_3000` | 1,194,008 | 612,738 | 1,209,573 | 1,053,544 | **0.99x -> 0.58x (bs faster)** |
+| `array_iter_1500` | 2,322,257 | 868,322 | 593,215 | 573,602 | **3.91x -> 1.51x** |
+| `nested_store_10k` | 11,077,926 | 6,691,954 | 5,848,216 | 5,353,396 | **1.89x -> 1.25x** |
+| `local_handoff_64` | 1,055,364 | 381,323 | (not like-for-like) | - | - |
+
+Absolute improvements: counting loop **9.0x faster** (10.03 ms -> 1.12 ms; reaches ~parity with Lua at 1.08x);
+recursive call benchmark `fib12` **1.93x faster** (408 µs -> 212 µs); array build **1.95x faster**; array
+iteration **2.7x faster**. Deterministic `cost.py` plain counting loop steps dropped from 9.1 per iteration
+to ~2.5 per iteration because each iteration now executes 2 real VM instructions (`LocalCompound` +
+`ForRangeStep`) instead of 9 — charged steps track the reduced real dispatch count.
+
+`blood profile` commands (profiled CLI runs script files `.work/prof_fib.bs` and `.work/prof_loop.bs`, median
+of 5 runs, static binary analysis of `step_one`):
+
+```sh
+blood profile bloodscript_cli.main --runs 5 --limit 8 -- .work/prof_fib.bs
+blood profile bloodscript_cli.main --runs 5 --limit 8 -- .work/prof_loop.bs
+```
+
+- `prof_fib.bs` (`fib(24)`): wall 204.68 ms -> 82.12 ms; instructions 755.24M -> 561.37M; `regime` improved
+  from `ALLOCATOR_BOUND` to `MIXED` (alloc count 900.4K -> 300.2K).
+- `prof_loop.bs` (1M counting loop): wall 792.71 ms -> 61.24 ms (wall includes process startup and script
+  compilation); instructions **2.395B -> 443.67M** (5.4x fewer executed instructions); branch misses
+  2.29M -> 631.3K. Static `step_one` code size 45,050 B -> 35,416 B, spills 1,583 -> 1,215.
+
 ## Status
 
 ### Milestone 1 (walking skeleton): done, review defects fixed

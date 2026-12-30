@@ -424,6 +424,10 @@ fn op_stack_delta(op: Op, tables: LookupTables, places: [PlaceSpec]) -> i64 {
         .Jump(_) => 0,
         .DropTo(_) => 0,
         .ForRangeNext(_, _, _, _) => 0,
+        .ForRangeGuard(_, _, _, _) => 0,
+        .ForRangeStep(_, _, _, _) => 0,
+        .LocalCompound(_, _, _) => 0,
+        .LocalBinInt(_, _, _) => 0,
         .ToInt => 0,
         .ToFloat => 0,
         .LoadField(_) => 0,
@@ -480,13 +484,11 @@ fn patch_target(mut code: Vec<Instr>, idx: u64, target: u64) {
     }
 }
 
-fn patch_range_end(mut code: Vec<Instr>, idx: u64, target: u64) {
+fn patch_range_guard(mut code: Vec<Instr>, idx: u64, target: u64) {
     if idx < code.len() {
-        if code[idx].op is .ForRangeNext {
-            match code[idx].op {
-                .ForRangeNext(a, b, ls, _) => code[idx].op = Op.ForRangeNext(a, b, ls, target),
-                _ => (),
-            }
+        match code[idx].op {
+            .ForRangeGuard(a, b, _, incl) => code[idx].op = Op.ForRangeGuard(a, b, target, incl),
+            _ => (),
         }
     }
 }
@@ -681,22 +683,17 @@ fn compile_for_range(vname: str, start_e: u64, end_e: u64, inclusive: bool, body
     compile_expr(start_e, ast, mut code, mut c, tables, mut places)?
     emit_c(mut code, Op.StoreLocal(var_slot), sp, mut c, tables, places)
     let res_slot = alloc_slot(mut c, tables.limits, sp)?
-    let loop_start = code.len()
-    emit_c(mut code, Op.LoadLocal(var_slot), sp, mut c, tables, places)
-    emit_c(mut code, Op.LoadLocal(end_slot), sp, mut c, tables, places)
-    if inclusive { emit_c(mut code, Op.Le, sp, mut c, tables, places) } else { emit_c(mut code, Op.Lt, sp, mut c, tables, places) }
-    let jf = code.len()
-    emit_c(mut code, Op.JumpIfFalse(0), sp, mut c, tables, places)
+    let guard_idx = code.len()
+    emit_c(mut code, Op.ForRangeGuard(var_slot, end_slot, 0, inclusive), sp, mut c, tables, places)
     c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
     declare_local(mut c, vname, var_slot, tables.limits, sp)?
     compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     leave_scope(mut c, saved_outer, saved_fn_outer)
     let inc_target = code.len()
     c.stack_depth = base_stack
-    emit_c(mut code, Op.ForRangeNext(var_slot, end_slot, loop_start, 0), sp, mut c, tables, places)
+    emit_c(mut code, Op.ForRangeStep(var_slot, end_slot, guard_idx + 1, inclusive), sp, mut c, tables, places)
     let end_lbl = code.len()
-    patch_target(mut code, jf, end_lbl)
-    patch_range_end(mut code, inc_target, end_lbl)
+    patch_range_guard(mut code, guard_idx, end_lbl)
     finish_loops_at(mut code, mut c, end_lbl, inc_target)
     emit_c(mut code, Op.LoadLocal(res_slot), sp, mut c, tables, places)
     c.stack_depth = base_stack + 1
@@ -767,6 +764,22 @@ fn compile_assign_inner(target: u64, val: u64, cop: Option<BinOp>, want_val: boo
     if ast.exprs[target].kind is .Var(vname) {
         let .Some(slot) = lookup_local(c, vname) else {
             fail cerr("assignment to undeclared variable '${vname}'", sp)
+        }
+        if cop is .Some(cop_op) {
+            if val < ast.exprs.len() {
+                if ast.exprs[val].kind is .Int(iv) {
+                    emit_c(mut code, Op.LocalBinInt(slot, cop_op, iv), sp, mut c, tables, places)
+                    if want_val { emit_c(mut code, Op.ConstUnit, sp, mut c, tables, places) }
+                    return
+                }
+                if ast.exprs[val].kind is .Var(rn) {
+                    if lookup_local(c, rn) is .Some(rslot) {
+                        emit_c(mut code, Op.LocalCompound(slot, rslot, cop_op), sp, mut c, tables, places)
+                        if want_val { emit_c(mut code, Op.ConstUnit, sp, mut c, tables, places) }
+                        return
+                    }
+                }
+            }
         }
         if cop is .Some(_) {
             emit_c(mut code, Op.LoadLocal(slot), sp, mut c, tables, places)
