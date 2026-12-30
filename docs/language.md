@@ -233,7 +233,7 @@ message lists all paths tried.
 - `ModuleFile.path` is the canonical module identity: each canonical module runs **once per script run**
   in topological order before importing code runs. Top-level `let`, `const` and `fn` names are exported as a
   map bound to `alias`; access via `alias.member` and `alias.fn(x)`.
-- Cycles, missing modules and errors inside modules carry the file path, line and column (`ScriptError.file`,
+- Missing-module errors are concise: `module 'path' not found, tried path and path.bs` (or `module 'path.bs' not found` for explicit `.bs` paths) positioned at the import path string. Cycle errors print the full chain of clean display paths (`a.bs -> b.bs -> a.bs`). Cycles, missing modules and errors inside modules carry the clean relative (or user-typed) file path, line and column (`ScriptError.file`,
   `source_text`) and print `file:line:col` headers and per-file stack traces. Cycles include the import chain
   in the message. Duplicate aliases, reserved `__bs_` names and top-level `return` in imported modules are
   compile errors with positions.

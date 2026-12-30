@@ -99,12 +99,16 @@ def main():
     check(rc == 1 and f"{rel_boom}:2:5" in err and "division by zero" in err and str(ROOT) not in err, "module error relative file:line:col", err)
 
     rc, out, err = run(["-e", 'import "./missing_xyz.bs" as m\nprint(1)'])
-    check(rc == 1 and "cannot load module" in err and "<main>:1:8" in err, "missing module error", err)
+    check(rc == 1 and err.splitlines()[0] == "<main>:1:8: module './missing_xyz.bs' not found", "missing module error concise", err)
 
     (WORK / "c1.bs").write_text('import "c2.bs" as b\nprint(1)\n')
     (WORK / "c2.bs").write_text('import "c1.bs" as a\nprint(2)\n')
-    rc, out, err = run([WORK / "c1.bs"])
-    check(rc == 1 and "module import cycle" in err, "module cycle error", err)
+    (WORK / "cyc_a.bs").write_text('import "cyc_b" as b\nlet x = 1\n')
+    (WORK / "cyc_b.bs").write_text('import "cyc_a" as a\nlet y = 2\n')
+    (WORK / "cyc_entry.bs").write_text('import "./cyc_a" as a\nprint(a.x)\n')
+    rc, out, err = run([".work/cli-it/cyc_entry.bs"])
+    expected_chain = ".work/cli-it/cyc_a.bs -> .work/cli-it/cyc_b.bs -> .work/cli-it/cyc_a.bs"
+    check(rc == 1 and expected_chain in err and str(ROOT) not in err, "module cycle full clean chain", err)
 
     # Files, processes, env natives on real OS.
     fsrc = '''
@@ -123,6 +127,12 @@ print(p.stdout + ":" + p.code.to_string() + ":" + p.ok.to_string())
     (WORK / "fio.bs").write_text(fsrc)
     rc, out, err = run([WORK / "fio.bs"])
     check((rc, out) == (0, "ab\n1\nfalse\nio-caught\nproc_ok:0:true\n"), "fs and process natives", f"{rc} {out} {err}")
+
+    (WORK / "sub" / "syn_inner.bs").write_text('let good = 1\nlet bad = "unterminated\n')
+    (WORK / "syn_mid.bs").write_text('import "./sub/syn_inner.bs" as s\nlet m = 1\n')
+    (WORK / "syn_root.bs").write_text('#!/usr/bin/env bloodscript\nimport "./syn_mid" as m\nprint(1)\n')
+    rc, out, err = run([".work/cli-it/syn_root.bs"])
+    check(rc == 1 and ".work/cli-it/sub/syn_inner.bs:2:" in err and str(ROOT) not in err and 'let bad = "unterminated' in err, "nested syntax error clean relative path", err)
 
     # Variadic print, input prompt, run argv without shell.
     rc, out, err = run(["-e", 'print("a", 1, [2])\nprint()'])

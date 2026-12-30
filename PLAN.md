@@ -1141,3 +1141,13 @@ ratio in the same harness is the target metric:
 
 Both focused passes meet the target `fib12` <= 1.5x of `pkg/lua`. For reference, pre-round-7 quiet-host
 numbers were 123,594 ns vs 82,099 ns (`1.51x` full suite) and 108,524 ns vs 80,593 ns (`1.35x` dedicated).
+
+## Final review batch (round 7 follow-up)
+
+- Import error paths and cycle chains: DFS stack now stores canonical paths (`cp`) for matching with
+  `disp_by_canon` map for clean display names, while loaders receive the clean display path (`from_disp`)
+  as `importer` so nested `ModuleFile.display` paths remain cwd-relative (or user-typed) rather than
+  becoming absolute from canonical importer paths. Cycle message prints full chain
+  `a.bs -> b.bs -> a.bs`. Missing-module messages are concise and exact: `module 'path' not found, tried
+  path and path.bs` (or `module 'path.bs' not found`), positioned at import string with importer in error
+  `file` and no repeated prefixes.

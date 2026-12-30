@@ -26,6 +26,5 @@ test "m7 missing module error lists all tried paths" {
         }
     }
     assert err.file == "app/main.bs" && err.line == 2 && err.col == 8
-    assert err.msg.contains("lib/absent") && err.msg.contains("lib/absent.bs")
-    assert err.msg.contains("tried")
+    assert err.msg == "module 'lib/absent' not found, tried lib/absent and lib/absent.bs"
 }

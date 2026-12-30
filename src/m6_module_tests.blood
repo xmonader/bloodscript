@@ -115,7 +115,7 @@ test "m6 module errors carry file name line and column" {
 
     let miss = mod_err_of("let a = 1\nimport \"missing\" as m\n")
     assert miss.file == "root.bs" && miss.line == 2 && miss.col == 8
-    assert miss.msg.contains("cannot load module 'missing'")
+    assert miss.msg == "module 'missing' not found, tried missing and missing.bs"
 
     let cyc = mod_err_of("import \"cyc1\" as c\n1")
     assert cyc.msg.contains("module import cycle") && cyc.msg.contains("cyc1") && cyc.msg.contains("cyc2")

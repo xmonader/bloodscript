@@ -468,7 +468,7 @@ test "modules through a custom in-memory ModuleLoader run once and report module
         .Ok(_) => assert false,
         .Err(err) => {
             assert err.file == "app/root.bs" && err.line == 1 && err.col == 8
-            assert bloodscript.format_error_with_source(err, "").contains("cannot load module")
+            assert bloodscript.format_error_with_source(err, "").contains("module 'missing' not found")
         },
     }
 }
