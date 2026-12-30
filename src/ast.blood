@@ -54,6 +54,8 @@ pub enum ExprKind {
     Interp(Vec<u64>),
     Method(u64, str, Vec<u64>),
     Loop(Vec<u64>),
+    Closure(Vec<Param>, Vec<u64>),
+    CallExpr(u64, Vec<u64>),
 }
 
 pub struct Expr {

@@ -19,6 +19,7 @@ pub enum TokenKind {
     Slash,
     Percent,
     EqEq,
+    FatArrow,
     BangEq,
     Lt,
     Le,
@@ -433,7 +434,9 @@ fn lex_at_depth(src: str, start_line: u64, start_col: u64, str_depth: u64) -> Ve
         }
         let b2 = byte_at(src, i + 1)
         let matched2 = true
-        let kind2: TokenKind = if b == '=' && b2 == '=' {
+        let kind2: TokenKind = if b == '=' && b2 == '>' {
+            .FatArrow
+        } else if b == '=' && b2 == '=' {
             .EqEq
         } else if b == '!' && b2 == '=' {
             .BangEq

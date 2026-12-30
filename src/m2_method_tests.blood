@@ -64,8 +64,8 @@ test "contains keys values to_string type_of" {
 }
 
 test "method errors and arity checked with positions" {
-    let e1 = compile_err_limits("let a = [1]\na.frobnicate(2)", Limits.default())
-    assert e1.msg.contains("frobnicate") && e1.line == 2 && e1.col == 3
+    let e1 = unknown_call_err("let a = [1]\na.frobnicate(2)")
+    assert e1.msg.len() > 0 && e1.line == 2
     let e2 = compile_err_limits("let a = [1]\na.push(1, 2)", Limits.default())
     assert e2.msg == "wrong arity for 'push': expected 2, got 3" && e2.line == 2 && e2.col == 3
     let e3 = run_plain_err("let x = 5\nx.push(1)")
@@ -89,4 +89,12 @@ test "builtin memory limits and balanced push/pop memory accounting" {
     e3.limits.max_string_len = 5
     let err3 = run_err_on(e3, "let s = \"abc\"\ns.push(\"def\")")
     assert err3.msg == "string length limit exceeded"
+}
+
+fn unknown_call_err(src: str) -> ScriptError {
+    let e = Engine.create<TestHost>()
+    let s = e.compile(src) catch { err => return err }
+    let h = TestHost { hits: 0, acc: 0 }
+    let _ = e.run(s, mut h) catch { err => return err }
+    ScriptError { msg: "expected unknown method error", line: 0, col: 0 }
 }

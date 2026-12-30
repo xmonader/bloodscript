@@ -88,6 +88,8 @@ fn expr_kind_height(p: Parser, kind: ExprKind) -> u64 {
         .Index(t, ix) => max2(expr_height_at(p, t), expr_height_at(p, ix)) + 1,
         .Field(t, _) => expr_height_at(p, t) + 1,
         .Method(r, _, args) => max2(expr_height_at(p, r), args_height(p, args)) + 1,
+        .Closure(_, body) => stmts_height(p, body) + 1,
+        .CallExpr(c, args) => max2(expr_height_at(p, c), args_height(p, args)) + 1,
         .If(cond, tb, eb) => {
             let t = max2(expr_height_at(p, cond), stmts_height(p, tb))
             max2(t, stmts_height(p, eb)) + 1
@@ -450,11 +452,57 @@ fn parse_postfix(mut p: Parser) -> u64 fails { ScriptError } {
             } else {
                 base = add_expr(mut p, ExprKind.Field(base, fname), fspan)?
             }
+        } else if t.kind == TokenKind.LParen {
+            let _ = p_bump(mut p)
+            let cargs = parse_expr_list(mut p)?
+            let csp = if base < p.exprs.len() { p.exprs[base].span } else { t.span }
+            base = add_expr(mut p, ExprKind.CallExpr(base, cargs), csp)?
         } else {
             break
         }
     }
     base
+}
+
+fn parse_closure_lit(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
+    let params: Vec<Param> = []
+    p_skip_nl(mut p)
+    if !p_is(p, TokenKind.FatArrow) {
+        loop {
+            let (pname, pspan) = p_ident(mut p)?
+            params.push(Param { name: pname, span: pspan })
+            p_skip_nl(mut p)
+            if p_is(p, TokenKind.Comma) {
+                let _ = p_bump(mut p)
+                p_skip_nl(mut p)
+            } else {
+                break
+            }
+        }
+    }
+    let _ = p_expect(mut p, TokenKind.FatArrow, "'=>' in closure parameters")?
+    p_enter(mut p)?
+    let stmts: Vec<u64> = []
+    loop {
+        p_skip_nl(mut p)
+        let t = p_peek(p)
+        if t.kind == TokenKind.RBrace {
+            let _ = p_bump(mut p)
+            break
+        }
+        if t.kind == TokenKind.Eof {
+            fail err_at("unclosed closure: expected '}'", sp)
+        }
+        stmts.push(parse_stmt(mut p)?)
+        let sep = p_peek(p)
+        if sep.kind == TokenKind.Newline {
+            p_skip_nl(mut p)
+        } else if sep.kind != TokenKind.RBrace {
+            fail err_at("expected newline or '}' after statement", sep.span)
+        }
+    }
+    p_leave(mut p)
+    add_expr(mut p, ExprKind.Closure(params, stmts), sp)?
 }
 
 fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
@@ -490,6 +538,9 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
     }
     if t.kind == TokenKind.LBracket {
         return parse_array_lit(mut p, t.span)?
+    }
+    if t.kind == TokenKind.LBrace {
+        return parse_closure_lit(mut p, t.span)?
     }
     if t.kind == TokenKind.HashBrace {
         return parse_map_lit(mut p, t.span)?

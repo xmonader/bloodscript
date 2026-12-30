@@ -1,0 +1,82 @@
+namespace bloodscript
+
+test "closures capture by value at creation with multi statement bodies" {
+    assert run_plain_int("let x = 10\nlet f = { y => x + y }\nf(5)")? == 15
+    assert run_plain_int("let x = 10\nlet f = { => x * 2 }\nx = 3\nf()")? == 20
+    assert run_plain_int("let f = { a, b =>\n let t = a * 2\n t + b\n}\nf(3, 4)")? == 10
+    assert run_plain_int("let f = { => 42 }\nf()")? == 42
+    assert run_plain_int("({ => 9 })()")? == 9
+}
+
+test "closures and named functions stored passed returned and in containers" {
+    assert run_plain_int("let a = [{ x => x + 1 }, { x => x * 3 }]\na[0](10) + a[1](4)")? == 23
+    assert run_plain_int("let m = #{ handler: { x => x * 2 } }\nm.handler(21)")? == 42
+    assert run_plain_int("fn make_adder(k) {\n { x => x + k }\n}\nlet a = make_adder(5)\nlet b = make_adder(50)\na(1) + b(1)")? == 57
+    assert run_plain_int("fn apply(f, v) { f(v) }\napply({ x => x + 1 }, 41)")? == 42
+    assert run_plain_int("fn dbl(n) { n * 2 }\nlet f = dbl\nf(21)")? == 42
+    assert run_plain_int("fn dbl(n) { n * 2 }\nfn apply(f, v) { f(v) }\napply(dbl, 6)")? == 12
+    assert run_plain_int("fn dbl(n) { n * 2 }\nlet fs = [dbl]\nfs[0](5) + fs[0].to_string().len()")? == 10 + "<fn dbl>".len().to_i64()
+}
+
+test "calling values checks arity and type at run time with positions" {
+    let e = Engine.create<TestHost>()
+    e.register("noop", 0, native_ping)
+    let s1 = e.compile("let f = { x => x }\n  f(1, 2)")?
+    let err1 = run_compiled_err(e, s1)
+    assert err1.msg.contains("wrong arity") && err1.line == 2 && err1.col == 3
+    let s2 = e.compile("let f = 5\nf(1)")?
+    let err2 = run_compiled_err(e, s2)
+    assert err2.line == 2
+    let s3 = e.compile("let m = #{ f: { x => x + 1 } }\nm.f(1, 2)")?
+    let err3 = run_compiled_err(e, s3)
+    assert err3.msg.contains("wrong arity")
+}
+
+fn run_compiled_err(e: Engine<TestHost>, s: Script) -> ScriptError {
+    let h = TestHost { hits: 0, acc: 0 }
+    let v = e.run(s, mut h) catch { x => return x }
+    ScriptError { msg: "expected runtime error, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+test "nested functions and closures capture through several levels" {
+    let src = "fn outer(a) {\n let b = 2\n let mid = { c =>\n   let inner = { d => a * 100 + b * 10 + c + d }\n   inner\n }\n mid\n}\nlet m1 = outer(1)\nlet m2 = outer(3)\nlet f1 = m1(5)\nlet f2 = m2(6)\nf1(7) + f2(8) * 10"
+    // f1: a=1*100 + b=2*10 + c=5 + d=7 = 132; f2: 300+20+6+8 = 334 -> 132 + 3340 = 3472
+    assert run_plain_int(src)? == 3472
+    // nested named function capturing outer local and recursing
+    let nsrc = "fn calc(n) {\n let step = 2\n fn helper(k) {\n  if k <= 0 { 0 } else { step + helper(k - 1) }\n }\n helper(n)\n}\ncalc(5)"
+    assert run_plain_int(nsrc)? == 10
+}
+
+test "function equality display and captured data memory" {
+    assert run_plain_bool("fn mk(x) { { y => x + y } }\nlet a = mk(1)\nlet b = mk(1)\nlet c = mk(2)\na == b && a != c")?
+    assert run_plain_bool("fn f1(n) { n }\nfn f2(n) { n + 1 }\nlet a = f1\na == f1 && a != f2")?
+    assert val_eq(run_plain("fn myf(x) { x }\nmyf.to_string()")?, .Text("<fn myf>"))
+    assert val_eq(run_plain("let f = { x => x }\nf.to_string()")?, .Text("<fn closure>"))
+    assert val_eq(run_plain("type_of({ => 1 })")?, .Text("function"))
+}
+
+test "captured data counts towards memory limit" {
+    let e = Engine.create<TestHost>()
+    e.limits.max_memory = 300_000
+    e.limits.max_steps = 5_000_000
+    let elems = repeat_part("1", 2_000, ", ", "")
+    let src = "let big = [${elems}]\nlet cs = []\nwhile true {\n cs.push({ => big })\n}"
+    let err = run_err_on(e, src)
+    assert err.msg == "memory limit exceeded"
+}
+
+test "per iteration capture timing and nested mutual recursion" {
+    assert run_plain_int("let fns = []\nfor i in 0..3 { let k = i\n fns.push({ => k }) }\nfns[0]() * 100 + fns[1]() * 10 + fns[2]()")? == 12
+    let src = "fn outer(n) {\n fn ev(k) { if k == 0 { true } else { od(k - 1) } }\n fn od(k) { if k == 0 { false } else { ev(k - 1) } }\n ev(n)\n}\nouter(8) && !outer(7)"
+    assert run_plain_bool(src)?
+    // array value call arity checked at run time
+    let e = Engine.create<TestHost>()
+    let s = e.compile("let a = [{ x => x }]\na[0](1, 2)")?
+    let err = run_compiled_err(e, s)
+    assert err.msg.contains("wrong arity")
+}
+
+test "closure mutating captured variable does not alias outer" {
+    // capture by value: closure writes to its own capture slot, outer variable unchanged
+    assert run_plain_int("let x = 5\nlet f = { =>\n x = x + 1\n x\n}\nf() * 10 + f() + x")? == 71
+}

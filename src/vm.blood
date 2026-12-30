@@ -258,6 +258,41 @@ fn place_work_cost(steps: [PlaceStep], idx_vals: [Val]) -> u64 {
     c
 }
 
+
+fn push_script_frame(mut vm: Vm, script: Script, fn_idx: u64, move args: Vec<Val>, move caps: Vec<Val>, sp: Span) fails { ScriptError } {
+    let a_vec = args
+    let c_vec = caps
+    if fn_idx >= script.fns.len() { fail vm_err("function index out of range", sp) }
+    let arity = script.fns[fn_idx].arity
+    let ncap = script.fns[fn_idx].n_captures
+    let nslots = script.fns[fn_idx].n_slots
+    let start = script.fns[fn_idx].start
+    if a_vec.len() != arity { fail vm_err(arity_msg(script.fns[fn_idx].name, arity, a_vec.len()), sp) }
+    if c_vec.len() != ncap { fail vm_err("closure capture count mismatch", sp) }
+    if vm.frames.len() >= vm.max_call_depth {
+        fail limit_script_err("call depth limit exceeded", sp.line, sp.col)
+    }
+    let slot_mem = nslots * 32
+    charge_mem(mut vm, slot_mem, sp)?
+    charge_steps(mut vm, nslots / 4 + 1, sp)?
+    let slots: Vec<Val> = Vec.filled<Val>(nslots, .Unit)
+    vm.frames.push(Frame { fn_index: fn_idx, ip: start, slots: slots, stack: [] })
+    let nti = vm.frames.len() - 1
+    for k in 0..arity {
+        if k < a_vec.len() {
+            let v = std.mem.replace(mut a_vec[k], Val.Unit)
+            store_slot_accounted(mut vm, nti, k, move v, sp)?
+        }
+    }
+    for k in 0..ncap {
+        let dst = arity + k
+        if k < c_vec.len() {
+            let v = std.mem.replace(mut c_vec[k], Val.Unit)
+            store_slot_accounted(mut vm, nti, dst, move v, sp)?
+        }
+    }
+}
+
 fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
     loop {
         if vm.frames.len() == 0 { return .Done(.Unit) }
@@ -487,32 +522,96 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                     fail vm_err("condition must be a boolean", sp)
                 }
             },
+            .MakeClosure(fi, src_slots) => {
+                if fi >= script.fns.len() { fail vm_err("closure function index out of range", sp) }
+                let ncap = script.fns[fi].n_captures
+                if src_slots.len() != ncap { fail vm_err("closure capture count mismatch", sp) }
+                let total_cap_mem: u64 = 0
+                for i in 0..src_slots.len() {
+                    let ss = src_slots[i]
+                    if ss >= vm.frames[ti].slots.len() { fail vm_err("capture source slot out of range", sp) }
+                    total_cap_mem += val_mem(vm.frames[ti].slots[ss])
+                }
+                check_mem_fits(vm, total_cap_mem + 64, sp)?
+                if total_cap_mem > 512 { charge_steps(mut vm, copy_extra_steps(total_cap_mem), sp)? }
+                let caps: Vec<Val> = Vec.with_capacity<Val>(src_slots.len())
+                for i in 0..src_slots.len() {
+                    let ss = src_slots[i]
+                    if ss < vm.frames[ti].slots.len() { caps.push(vm.frames[ti].slots[ss].clone()) }
+                }
+                let fname = if script.fns[fi].name == "<closure>" { "closure" } else { script.fns[fi].name.clone() }
+                push_val(mut vm, Val.Func(FnValue { name: fname, fn_index: fi, captures: caps }), sp)?
+            },
+            .MakeFnRef(fi) => {
+                if fi >= script.fns.len() { fail vm_err("function ref index out of range", sp) }
+                push_val(mut vm, Val.Func(FnValue { name: script.fns[fi].name.clone(), fn_index: fi, captures: [] }), sp)?
+            },
+            .LoadSelfFn => {
+                let cur_fn = vm.frames[ti].fn_index
+                if cur_fn >= script.fns.len() { fail vm_err("self function index out of range", sp) }
+                let arity = script.fns[cur_fn].arity
+                let ncap = script.fns[cur_fn].n_captures
+                if arity + ncap > vm.frames[ti].slots.len() { fail vm_err("self capture slots out of range", sp) }
+                let total_cap_mem: u64 = 0
+                for j in 0..ncap {
+                    let sl = arity + j
+                    if sl < vm.frames[ti].slots.len() { total_cap_mem += val_mem(vm.frames[ti].slots[sl]) }
+                }
+                check_mem_fits(vm, total_cap_mem + 64, sp)?
+                if total_cap_mem > 512 { charge_steps(mut vm, copy_extra_steps(total_cap_mem), sp)? }
+                let caps: Vec<Val> = []
+                for j in 0..ncap {
+                    let sl = arity + j
+                    if sl < vm.frames[ti].slots.len() { caps.push(vm.frames[ti].slots[sl].clone()) }
+                }
+                push_val(mut vm, Val.Func(FnValue { name: script.fns[cur_fn].name.clone(), fn_index: cur_fn, captures: caps }), sp)?
+            },
+            .CallCode(fi, argc, src_slots) => {
+                if fi >= script.fns.len() { fail vm_err("code function index out of range", sp) }
+                let arity = script.fns[fi].arity
+                if argc != arity || vm.frames[ti].stack.len() < argc { fail vm_err("wrong arity in code call", sp) }
+                if src_slots.len() != script.fns[fi].n_captures { fail vm_err("code call capture count mismatch", sp) }
+                let cargs = pop_vec_in_order(mut vm, argc, sp)?
+                let cap_mem: u64 = 0
+                for i in 0..src_slots.len() {
+                    let ss = src_slots[i]
+                    if ss >= vm.frames[ti].slots.len() { fail vm_err("code call capture slot out of range", sp) }
+                    cap_mem += val_mem(vm.frames[ti].slots[ss])
+                }
+                check_mem_fits(vm, cap_mem + 64, sp)?
+                if cap_mem > 512 { charge_steps(mut vm, copy_extra_steps(cap_mem), sp)? }
+                let caps: Vec<Val> = Vec.with_capacity<Val>(src_slots.len())
+                for i in 0..src_slots.len() {
+                    let ss = src_slots[i]
+                    if ss < vm.frames[ti].slots.len() { caps.push(vm.frames[ti].slots[ss].clone()) }
+                }
+                push_script_frame(mut vm, script, fi, move cargs, move caps, sp)?
+            },
+            .CallValue(argc) => {
+                if argc > vm.frames[ti].stack.len() || vm.frames[ti].stack.len() - argc < 1 {
+                    fail vm_err("call stack underflow", sp)
+                }
+                let cargs = pop_vec_in_order(mut vm, argc, sp)?
+                let callee = pop_val(mut vm, sp)?
+                match move callee {
+                    .Func(fv) => {
+                        if fv.fn_index >= script.fns.len() { fail vm_err("function value index out of range", sp) }
+                        let arity = script.fns[fv.fn_index].arity
+                        if cargs.len() != arity {
+                            fail vm_err(arity_msg(fv.name, arity, cargs.len()), sp)
+                        }
+                        push_script_frame(mut vm, script, fv.fn_index, move cargs, move fv.captures, sp)?
+                    },
+                    _ => fail vm_err("attempted to call a non-function value", sp),
+                }
+            },
             .CallScript(fi) => {
                 if fi >= script.fns.len() { fail vm_err("function index out of range", sp) }
                 let arity = script.fns[fi].arity
-                let nslots = script.fns[fi].n_slots
-                let start = script.fns[fi].start
-                if vm.frames.len() >= vm.max_call_depth {
-                    fail limit_script_err("call depth limit exceeded", sp.line, sp.col)
-                }
                 if vm.frames[ti].stack.len() < arity { fail vm_err("argument stack underflow", sp) }
-                let slot_mem = nslots * 32
-                check_mem_fits(vm, slot_mem, sp)?
-                charge_steps(mut vm, nslots / 4 + 1, sp)?
-                let slots: Vec<Val> = Vec.filled<Val>(nslots, .Unit)
-                vm.mem_bytes += slot_mem
-                let nf = Frame { fn_index: fi, ip: start, slots: slots, stack: [] }
-                for k in 0..arity {
-                    let dst = arity - 1 - k
-                    let arg = pop_val(mut vm, sp)?
-                    if dst < nf.slots.len() {
-                        let amem = val_mem(arg)
-                        nf.slots[dst] = arg
-                        release_mem(mut vm, 32)
-                        vm.mem_bytes += amem
-                    }
-                }
-                vm.frames.push(move nf)
+                let cargs = pop_vec_in_order(mut vm, arity, sp)?
+                let nocaps: Vec<Val> = []
+                push_script_frame(mut vm, script, fi, move cargs, move nocaps, sp)?
             },
             .CallNative(ni, argc) => {
                 if vm.frames[ti].stack.len() < argc { fail vm_err("argument stack underflow", sp) }

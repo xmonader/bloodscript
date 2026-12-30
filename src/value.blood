@@ -5,6 +5,12 @@ pub struct MapField {
     pub val: Val,
 }
 
+pub struct FnValue {
+    pub name: str,
+    pub fn_index: u64,
+    pub captures: Vec<Val>,
+}
+
 pub enum Val {
     Unit,
     Int(i64),
@@ -13,6 +19,7 @@ pub enum Val {
     Text(str),
     Arr(Vec<Val>),
     Obj(Vec<MapField>),
+    Func(FnValue),
 }
 
 pub fn map_search(fields: [MapField], key: str) -> (u64, bool) {
@@ -66,6 +73,16 @@ fn val_eq_depth(a: Val, b: Val, depth: u64) -> bool {
                 if xs.len() != ys.len() { return false }
                 for i in 0..xs.len() {
                     if !val_eq_depth(xs[i], ys[i], depth + 1) { return false }
+                }
+                return true
+            }
+            false
+        },
+        .Func(f) => {
+            if b is .Func(g) {
+                if f.fn_index != g.fn_index || f.captures.len() != g.captures.len() { return false }
+                for i in 0..f.captures.len() {
+                    if !val_eq_depth(f.captures[i], g.captures[i], depth + 1) { return false }
                 }
                 return true
             }
@@ -152,6 +169,11 @@ fn display_into(mut out: str, v: Val, max_len: u64, depth: u64, line: u64, col: 
         .Text(s) => {
             if nested { push_quoted_str(mut out, s, max_len, line, col)? } else { push_limited(mut out, s, max_len, line, col)? }
         },
+        .Func(f) => {
+            push_limited(mut out, "<fn ", max_len, line, col)?
+            push_limited(mut out, f.name, max_len, line, col)?
+            push_limited(mut out, ">", max_len, line, col)?
+        },
         .Arr(xs) => {
             push_limited(mut out, "[", max_len, line, col)?
             for i in 0..xs.len() {
@@ -205,6 +227,11 @@ fn val_mem_depth(v: Val, depth: u64) -> u64 {
         .Float(f) => 32,
         .Bool(b) => 32,
         .Text(s) => sat_add(32, s.len()),
+        .Func(f) => {
+            let total: u64 = sat_add(64, f.name.len())
+            for i in 0..f.captures.len() { total = sat_add(total, val_mem_depth(f.captures[i], depth + 1)) }
+            total
+        },
         .Arr(xs) => {
             let total: u64 = 64
             for i in 0..xs.len() {
@@ -246,6 +273,14 @@ fn val_depth_bounded(v: Val, cap: u64, depth: u64) -> u64 {
             }
             d
         },
+        .Func(f) => {
+            let d = depth
+            for i in 0..f.captures.len() {
+                let cd = val_depth_bounded(f.captures[i], cap, depth + 1)
+                if cd > d { d = cd }
+            }
+            d
+        },
         _ => depth,
     }
 }
@@ -263,6 +298,13 @@ fn val_within_depth(v: Val, max_string_len: u64, cap: u64, depth: u64) -> bool {
         .Float(f) => true,
         .Bool(b) => true,
         .Text(s) => s.len() <= max_string_len,
+        .Func(f) => {
+            if f.name.len() > max_string_len { return false }
+            for i in 0..f.captures.len() {
+                if !val_within_depth(f.captures[i], max_string_len, cap, depth + 1) { return false }
+            }
+            true
+        },
         .Arr(xs) => {
             for i in 0..xs.len() {
                 if !val_within_depth(xs[i], max_string_len, cap, depth + 1) { return false }

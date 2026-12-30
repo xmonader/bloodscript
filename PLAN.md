@@ -313,6 +313,29 @@ every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_dep
 `+` chains, `&&` chains and `else if` chains built in parser loops. Compiler name/slot lookups use
 `std.SecureMap` with a `now_ns`-derived key (no OS randomness `needs`).
 
+6. Function values and closures (milestone 3):
+   - Syntax: `{ x => body }`, `{ a, b => ... }`, `{ => ... }` with multi-statement bodies (last expression is
+     the closure result). A closure captures referenced enclosing local variables **by value at the moment
+     `MakeClosure` executes** (`FnValue { name, fn_index, captures }` stored in `Val.Func`). Captures are
+     stored in callee frame slots `arity .. arity+n_captures-1` per call frame; each call frame is fresh so
+     assigning a captured variable inside a closure mutates only that call frame's slot and never an outer
+     variable. Multi-level and nested named function captures are resolved by lexical free-name sets
+     pre-computed per function unit. Top-level script `fn` declarations are non-capturing global functions;
+     nested named `fn` statements bind closure values into local slots and support self and mutual recursion
+     (named nested-function calls compile to `CallCode`, passing current frame variable captures without
+     capturing sibling function values and so never forming capture cycles).
+   - Named script `fn` names used as expressions (`Var` not shadowed by a local) evaluate to function values
+     (`MakeFnRef`). Calling `f(1)` where `f` is a local variable, `CallExpr` (`(expr)(1)`, `a[0](1)`) or a
+     field fallback emits `CallValue` which checks target is a function and arity at **run time** (catchable
+     script error). Direct `foo(...)` to a global script `fn` keeps compile-time arity checking. For
+     `x.f(y)`: built-in methods win first; otherwise script `fn`/native method sugar by value; otherwise
+     `x.f` is loaded as a map field function value and called with `y` (runtime type/arity check). Method
+     span points at the start of `x` for field value calls.
+   - Function equality compares `fn_index` and captured values element-wise (`val_eq`); function display is
+     `<fn NAME>` (`<fn closure>` for closures, `<fn fnname>` for named). `type_of` returns `"function"`.
+     `val_mem` includes captured value memory so captured data counts towards `max_memory`, and capture
+     cloning charges steps and memory before allocating.
+
 ## Status
 
 ### Milestone 1 (walking skeleton): done, review defects fixed

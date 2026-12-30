@@ -12,17 +12,35 @@ struct LoopCtx {
     res_slot: u64,
 }
 
-struct FnDef {
+struct NameSets {
+    global_fns: std.SecureMap<str, u64>,
+    native_names: std.SecureMap<str, u64>,
+    nested_fns: std.SecureMap<str, u64>,
+}
+
+struct FnUnit {
     name: str,
     name_span: Span,
     params: Vec<Param>,
     body: Vec<u64>,
     span: Span,
+    is_global: bool,
+    is_closure: bool,
+    is_main: bool,
+    parent_unit: u64,
+    captures: Vec<str>,
 }
 
 struct FnSig {
     name: str,
     arity: u64,
+    fn_index: u64,
+}
+
+struct FnLocal {
+    name: str,
+    unit_idx: u64,
+    prev: Option<u64>,
 }
 
 struct CState {
@@ -33,6 +51,8 @@ struct CState {
     loops: Vec<LoopCtx>,
     var_remaining: std.SecureMap<str, u64>,
     move_stmt_ok: bool,
+    fn_locals: Vec<FnLocal>,
+    fn_by_name: std.SecureMap<str, u64>,
 }
 
 struct LookupTables {
@@ -41,6 +61,10 @@ struct LookupTables {
     native_arities: Vec<u64>,
     native_by_name: std.SecureMap<str, u64>,
     limits: Limits,
+    units: Vec<FnUnit>,
+    stmt_units: std.SecureMap<u64, u64>,
+    expr_units: std.SecureMap<u64, u64>,
+    fn_arities: Vec<u64>,
 }
 
 struct PlaceBuild {
@@ -72,77 +96,234 @@ fn new_str_u64_map() -> std.SecureMap<str, u64> {
     std.SecureMap.with_key(compile_sip_key())
 }
 
-fn collect_in_stmts(stmts: [u64], ast: Ast, mut defs: Vec<FnDef>) fails { ScriptError } {
+fn new_u64_map() -> std.SecureMap<u64, u64> {
+    std.SecureMap.with_key(compile_sip_key())
+}
+
+fn b_add(mut m: std.SecureMap<str, u64>, name: str) {
+    let cur = m.get_cloned(name) ?? 0
+    m.insert(name.clone(), cur + 1)
+}
+
+fn b_sub(mut m: std.SecureMap<str, u64>, name: str) {
+    let cur = m.get_cloned(name) ?? 0
+    if cur <= 1 { let _ = m.remove(name); } else { m.insert(name.clone(), cur - 1) }
+}
+
+fn compute_free_names(unit_name: str, is_named: bool, params: [Param], body: [u64], ast: Ast, ns: NameSets) -> Vec<str> {
+    let bound = new_str_u64_map()
+    for i in 0..params.len() { b_add(mut bound, params[i].name) }
+    if is_named { b_add(mut bound, unit_name) }
+    let seen = new_str_u64_map()
+    let order: Vec<str> = []
+    free_in_stmts(body, ast, ns, mut bound, mut seen, mut order)
+    order
+}
+
+fn free_in_stmts(stmts: [u64], ast: Ast, ns: NameSets, mut bound: std.SecureMap<str, u64>, mut seen: std.SecureMap<str, u64>, mut order: Vec<str>) {
+    let added: Vec<str> = []
     for i in 0..stmts.len() {
         let sid = stmts[i]
-        if sid >= ast.stmts.len() { fail cerr("internal AST error", Span { line: 1, col: 1 }) }
-        let sp = ast.stmts[sid].span
+        if sid < ast.stmts.len() {
+            if ast.stmts[sid].kind is .Fn(nm, _, _, _) {
+                b_add(mut bound, nm)
+                added.push(nm.clone())
+            }
+        }
+    }
+    for i in 0..stmts.len() {
+        let sid = stmts[i]
+        if sid >= ast.stmts.len() { break }
         match ast.stmts[sid].kind {
-            .Fn(name, nspan, params, body) => {
-                defs.push(FnDef { name: name.clone(), name_span: nspan, params: params.clone(), body: body.clone(), span: sp })
-                collect_in_stmts(body, ast, mut defs)?
+            .Let(nm, init) => {
+                free_in_expr(init, ast, ns, mut bound, mut seen, mut order)
+                b_add(mut bound, nm)
+                added.push(nm.clone())
             },
-            .Let(_, init) => collect_in_expr(init, ast, mut defs, sp)?,
-            .Expr(e) => collect_in_expr(e, ast, mut defs, sp)?,
-            .Return(e) => collect_in_expr(e, ast, mut defs, sp)?,
+            .Expr(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
+            .Return(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
+            .Break(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
+            .Continue => (),
+            .ForArr(vn, it, body) => {
+                free_in_expr(it, ast, ns, mut bound, mut seen, mut order)
+                b_add(mut bound, vn)
+                free_in_stmts(body, ast, ns, mut bound, mut seen, mut order)
+                b_sub(mut bound, vn)
+            },
+            .ForRange(vn, s, e, _, body) => {
+                free_in_expr(s, ast, ns, mut bound, mut seen, mut order)
+                free_in_expr(e, ast, ns, mut bound, mut seen, mut order)
+                b_add(mut bound, vn)
+                free_in_stmts(body, ast, ns, mut bound, mut seen, mut order)
+                b_sub(mut bound, vn)
+            },
+            .Fn(_, _, ps, body) => {
+                let p_added: Vec<str> = []
+                for p in 0..ps.len() { b_add(mut bound, ps[p].name); p_added.push(ps[p].name.clone()) }
+                free_in_stmts(body, ast, ns, mut bound, mut seen, mut order)
+                for p in 0..p_added.len() { b_sub(mut bound, p_added[p]) }
+            },
+        }
+    }
+    for i in 0..added.len() { b_sub(mut bound, added[i]) }
+}
+
+fn free_id_list(ids: [u64], ast: Ast, ns: NameSets, mut bound: std.SecureMap<str, u64>, mut seen: std.SecureMap<str, u64>, mut order: Vec<str>) {
+    for i in 0..ids.len() { free_in_expr(ids[i], ast, ns, mut bound, mut seen, mut order) }
+}
+
+fn free_in_expr(eid: u64, ast: Ast, ns: NameSets, mut bound: std.SecureMap<str, u64>, mut seen: std.SecureMap<str, u64>, mut order: Vec<str>) {
+    if eid >= ast.exprs.len() { return }
+    match ast.exprs[eid].kind {
+        .Var(name) => {
+            if !bound.contains(name) && !ns.global_fns.contains(name) && !ns.nested_fns.contains(name) {
+                if !seen.contains(name) {
+                    seen.insert(name.clone(), 1)
+                    order.push(name.clone())
+                }
+            }
+        },
+        .Unary(_, a) => free_in_expr(a, ast, ns, mut bound, mut seen, mut order),
+        .Binary(_, l, r) => {
+            free_in_expr(l, ast, ns, mut bound, mut seen, mut order)
+            free_in_expr(r, ast, ns, mut bound, mut seen, mut order)
+        },
+        .Assign(t, v, _) => {
+            free_in_expr(t, ast, ns, mut bound, mut seen, mut order)
+            free_in_expr(v, ast, ns, mut bound, mut seen, mut order)
+        },
+        .Call(fname, args) => {
+            if !bound.contains(fname) && !ns.global_fns.contains(fname) && !ns.native_names.contains(fname) && !ns.nested_fns.contains(fname) && !is_builtin_name_reserved(fname) {
+                if !seen.contains(fname) {
+                    seen.insert(fname.clone(), 1)
+                    order.push(fname.clone())
+                }
+            }
+            free_id_list(args, ast, ns, mut bound, mut seen, mut order)
+        },
+        .CallExpr(c, args) => {
+            free_in_expr(c, ast, ns, mut bound, mut seen, mut order)
+            free_id_list(args, ast, ns, mut bound, mut seen, mut order)
+        },
+        .Interp(parts) => free_id_list(parts, ast, ns, mut bound, mut seen, mut order),
+        .ArrayLit(elems) => free_id_list(elems, ast, ns, mut bound, mut seen, mut order),
+        .MapLit(entries) => {
+            for i in 0..entries.len() { free_in_expr(entries[i].val, ast, ns, mut bound, mut seen, mut order) }
+        },
+        .Index(t, ix) => {
+            free_in_expr(t, ast, ns, mut bound, mut seen, mut order)
+            free_in_expr(ix, ast, ns, mut bound, mut seen, mut order)
+        },
+        .Field(t, _) => free_in_expr(t, ast, ns, mut bound, mut seen, mut order),
+        .Method(r, _, args) => {
+            free_in_expr(r, ast, ns, mut bound, mut seen, mut order)
+            free_id_list(args, ast, ns, mut bound, mut seen, mut order)
+        },
+        .If(cond, tb, eb) => {
+            free_in_expr(cond, ast, ns, mut bound, mut seen, mut order)
+            free_in_stmts(tb, ast, ns, mut bound, mut seen, mut order)
+            free_in_stmts(eb, ast, ns, mut bound, mut seen, mut order)
+        },
+        .While(cond, body) => {
+            free_in_expr(cond, ast, ns, mut bound, mut seen, mut order)
+            free_in_stmts(body, ast, ns, mut bound, mut seen, mut order)
+        },
+        .Loop(body) => free_in_stmts(body, ast, ns, mut bound, mut seen, mut order),
+        .Closure(cps, cbody) => {
+            let p_added: Vec<str> = []
+            for p in 0..cps.len() { b_add(mut bound, cps[p].name); p_added.push(cps[p].name.clone()) }
+            free_in_stmts(cbody, ast, ns, mut bound, mut seen, mut order)
+            for p in 0..p_added.len() { b_sub(mut bound, p_added[p]) }
+        },
+        _ => (),
+    }
+}
+
+fn walk_units_in_stmts(stmts: [u64], ast: Ast, parent_u: u64, mut units: Vec<FnUnit>, mut stmt_units: std.SecureMap<u64, u64>, mut expr_units: std.SecureMap<u64, u64>) {
+    for i in 0..stmts.len() {
+        let sid = stmts[i]
+        if sid >= ast.stmts.len() { continue }
+        match ast.stmts[sid].kind {
+            .Fn(nm, nspan, ps, body) => {
+                let known_u = stmt_units.get_cloned(sid)
+                if known_u is .None {
+                    units.push(FnUnit { name: nm.clone(), name_span: nspan, params: ps.clone(), body: body.clone(), span: ast.stmts[sid].span, is_global: false, is_closure: false, is_main: false, parent_unit: parent_u, captures: [] })
+                    stmt_units.insert(sid, units.len() - 1)
+                }
+                let child_u = stmt_units.get_cloned(sid) ?? parent_u
+                walk_units_in_stmts(body, ast, child_u, mut units, mut stmt_units, mut expr_units)
+            },
+            .Let(_, init) => walk_units_in_expr(init, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+            .Expr(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+            .Return(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+            .Break(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+            .Continue => (),
             .ForArr(_, it, body) => {
-                collect_in_expr(it, ast, mut defs, sp)?
-                collect_in_stmts(body, ast, mut defs)?
+                walk_units_in_expr(it, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+                walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units)
             },
             .ForRange(_, s, e, _, body) => {
-                collect_in_expr(s, ast, mut defs, sp)?
-                collect_in_expr(e, ast, mut defs, sp)?
-                collect_in_stmts(body, ast, mut defs)?
+                walk_units_in_expr(s, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+                walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+                walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units)
             },
-            .Break(e) => collect_in_expr(e, ast, mut defs, sp)?,
-            .Continue => (),
         }
     }
 }
 
-fn collect_in_expr(eid: u64, ast: Ast, mut defs: Vec<FnDef>, sp: Span) fails { ScriptError } {
-    if eid >= ast.exprs.len() { fail cerr("internal AST error", sp) }
+fn walk_units_id_list(ids: [u64], ast: Ast, parent_u: u64, mut units: Vec<FnUnit>, mut stmt_units: std.SecureMap<u64, u64>, mut expr_units: std.SecureMap<u64, u64>) {
+    for i in 0..ids.len() { walk_units_in_expr(ids[i], ast, parent_u, mut units, mut stmt_units, mut expr_units) }
+}
+
+fn walk_units_in_expr(eid: u64, ast: Ast, parent_u: u64, mut units: Vec<FnUnit>, mut stmt_units: std.SecureMap<u64, u64>, mut expr_units: std.SecureMap<u64, u64>) {
+    if eid >= ast.exprs.len() { return }
     match ast.exprs[eid].kind {
-        .Unary(_, a) => collect_in_expr(a, ast, mut defs, sp)?,
+        .Closure(cps, cbody) => {
+            if !expr_units.contains(eid) {
+                units.push(FnUnit { name: "<closure>", name_span: ast.exprs[eid].span, params: cps.clone(), body: cbody.clone(), span: ast.exprs[eid].span, is_global: false, is_closure: true, is_main: false, parent_unit: parent_u, captures: [] })
+                let ui = units.len() - 1
+                expr_units.insert(eid, ui)
+                walk_units_in_stmts(cbody, ast, ui, mut units, mut stmt_units, mut expr_units)
+            }
+        },
+        .Unary(_, a) => walk_units_in_expr(a, ast, parent_u, mut units, mut stmt_units, mut expr_units),
         .Binary(_, l, r) => {
-            collect_in_expr(l, ast, mut defs, sp)?
-            collect_in_expr(r, ast, mut defs, sp)?
+            walk_units_in_expr(l, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+            walk_units_in_expr(r, ast, parent_u, mut units, mut stmt_units, mut expr_units)
         },
         .Assign(t, v, _) => {
-            collect_in_expr(t, ast, mut defs, sp)?
-            collect_in_expr(v, ast, mut defs, sp)?
+            walk_units_in_expr(t, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+            walk_units_in_expr(v, ast, parent_u, mut units, mut stmt_units, mut expr_units)
         },
-        .Call(_, args) => {
-            for i in 0..args.len() { collect_in_expr(args[i], ast, mut defs, sp)? }
+        .Call(_, args) => walk_units_id_list(args, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+        .CallExpr(c, args) => {
+            walk_units_in_expr(c, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+            walk_units_id_list(args, ast, parent_u, mut units, mut stmt_units, mut expr_units)
         },
-        .Interp(parts) => {
-            for i in 0..parts.len() { collect_in_expr(parts[i], ast, mut defs, sp)? }
-        },
-        .ArrayLit(elems) => {
-            for i in 0..elems.len() { collect_in_expr(elems[i], ast, mut defs, sp)? }
-        },
+        .Interp(args) => walk_units_id_list(args, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+        .ArrayLit(args) => walk_units_id_list(args, ast, parent_u, mut units, mut stmt_units, mut expr_units),
         .MapLit(entries) => {
-            for i in 0..entries.len() { collect_in_expr(entries[i].val, ast, mut defs, sp)? }
+            for i in 0..entries.len() { walk_units_in_expr(entries[i].val, ast, parent_u, mut units, mut stmt_units, mut expr_units) }
         },
         .Index(t, ix) => {
-            collect_in_expr(t, ast, mut defs, sp)?
-            collect_in_expr(ix, ast, mut defs, sp)?
+            walk_units_in_expr(t, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+            walk_units_in_expr(ix, ast, parent_u, mut units, mut stmt_units, mut expr_units)
         },
-        .Field(t, _) => collect_in_expr(t, ast, mut defs, sp)?,
+        .Field(t, _) => walk_units_in_expr(t, ast, parent_u, mut units, mut stmt_units, mut expr_units),
         .Method(r, _, args) => {
-            collect_in_expr(r, ast, mut defs, sp)?
-            for i in 0..args.len() { collect_in_expr(args[i], ast, mut defs, sp)? }
+            walk_units_in_expr(r, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+            walk_units_id_list(args, ast, parent_u, mut units, mut stmt_units, mut expr_units)
         },
         .If(cond, tb, eb) => {
-            collect_in_expr(cond, ast, mut defs, sp)?
-            collect_in_stmts(tb, ast, mut defs)?
-            collect_in_stmts(eb, ast, mut defs)?
+            walk_units_in_expr(cond, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+            walk_units_in_stmts(tb, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+            walk_units_in_stmts(eb, ast, parent_u, mut units, mut stmt_units, mut expr_units)
         },
         .While(cond, body) => {
-            collect_in_expr(cond, ast, mut defs, sp)?
-            collect_in_stmts(body, ast, mut defs)?
+            walk_units_in_expr(cond, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+            walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units)
         },
-        .Loop(body) => collect_in_stmts(body, ast, mut defs)?,
+        .Loop(body) => walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units),
         _ => (),
     }
 }
@@ -153,11 +334,55 @@ fn emit(mut code: Vec<Instr>, move op: Op, sp: Span) {
 
 fn op_stack_delta(op: Op, tables: LookupTables, places: [PlaceSpec]) -> i64 {
     match op {
-        .ConstInt(_) | .ConstFloat(_) | .ConstBool(_) | .ConstStr(_) | .ConstUnit | .LoadLocal(_) | .LoadPlaceKeep(_) => 1,
-        .StoreLocal(_) | .Pop | .JumpIfFalse(_) | .JumpIfTrue(_) | .LoadIndex | .IndexGet | .Return => -1,
-        .Add | .Sub | .Mul | .Div | .Rem | .Eq | .Ne | .Lt | .Le | .Gt | .Ge => -1,
+        .ConstInt(_) => 1,
+        .ConstFloat(_) => 1,
+        .ConstBool(_) => 1,
+        .ConstStr(_) => 1,
+        .ConstUnit => 1,
+        .LoadLocal(_) => 1,
+        .MoveLocal(_) => 1,
+        .ArrLenSlot(_) => 1,
+        .SlotIndexGet(_, _) => 1,
+        .MakeClosure(_, _) => 1,
+        .MakeFnRef(_) => 1,
+        .LoadSelfFn => 1,
+        .LoadPlaceKeep(_) => 1,
+        .LoadPlace(pid) => {
+            if pid < places.len() { 1 - places[pid].n_indices.to_i64() } else { 0 }
+        },
+        .StoreLocal(_) => -1,
+        .StorePlace(pid) => {
+            if pid < places.len() { 0 - (places[pid].n_indices.to_i64() + 1) } else { 0 }
+        },
+        .Pop => -1,
+        .JumpIfFalse(_) => -1,
+        .JumpIfTrue(_) => -1,
+        .LoadIndex => -1,
+        .IndexGet => -1,
+        .Return => -1,
+        .Add => -1,
+        .Sub => -1,
+        .Mul => -1,
+        .Div => -1,
+        .Rem => -1,
+        .Eq => -1,
+        .Ne => -1,
+        .Lt => -1,
+        .Le => -1,
+        .Gt => -1,
+        .Ge => -1,
+        .Neg => 0,
+        .Not => 0,
+        .EnsureBool => 0,
+        .Jump(_) => 0,
+        .DropTo(_) => 0,
+        .ForRangeNext(_, _, _, _) => 0,
+        .ToInt => 0,
+        .ToFloat => 0,
+        .LoadField(_) => 0,
+        .ArrLen => 0,
         .CallScript(fi) => {
-            if fi > 0 && fi - 1 < tables.sigs.len() { 1 - tables.sigs[fi - 1].arity.to_i64() } else { 0 }
+            if fi < tables.fn_arities.len() { 1 - tables.fn_arities[fi].to_i64() } else { 0 }
         },
         .CallNative(_, argc) => 1 - argc.to_i64(),
         .MakeArray(n) => 1 - n.to_i64(),
@@ -167,14 +392,8 @@ fn op_stack_delta(op: Op, tables: LookupTables, places: [PlaceSpec]) -> i64 {
             if pid < places.len() { 1 - places[pid].n_indices.to_i64() - argc.to_i64() } else { 0 }
         },
         .CallBuiltinValue(_, argc) => 0 - argc.to_i64(),
-        .SlotIndexGet(_, _) => 1,
-        .LoadPlace(pid) => {
-            if pid < places.len() { 1 - places[pid].n_indices.to_i64() } else { 0 }
-        },
-        .StorePlace(pid) => {
-            if pid < places.len() { 0 - (places[pid].n_indices.to_i64() + 1) } else { 0 }
-        },
-        _ => 0,
+        .CallValue(argc) => 0 - argc.to_i64(),
+        .CallCode(_, argc, _) => 1 - argc.to_i64(),
     }
 }
 
@@ -244,17 +463,31 @@ fn declare_local(mut c: CState, name: str, slot: u64, limits: Limits, sp: Span) 
     c.locals.push(Local { name: name.clone(), prev: prev })
 }
 
-fn leave_scope(mut c: CState, saved_len: u64) {
+fn leave_scope(mut c: CState, saved_len: u64, saved_fn_len: u64) {
     while c.locals.len() > saved_len {
-        let last_idx = c.locals.len() - 1
+        let last_idx = locals_last_index(c, saved_len)
         let lname = c.locals[last_idx].name.clone()
         let prev = c.locals[last_idx].prev
         match prev {
             .Some(p) => c.by_name.insert(lname, p),
-            .None => { c.by_name.remove(lname); },
+            .None => { let _ = c.by_name.remove(lname); },
         }
         c.locals.truncate(last_idx)
     }
+    while c.fn_locals.len() > saved_fn_len {
+        let fidx = c.fn_locals.len() - 1
+        let fname = c.fn_locals[fidx].name.clone()
+        let fprev = c.fn_locals[fidx].prev
+        match fprev {
+            .Some(p) => c.fn_by_name.insert(fname, p),
+            .None => { let _ = c.fn_by_name.remove(fname); },
+        }
+        c.fn_locals.truncate(fidx)
+    }
+}
+
+fn locals_last_index(c: CState, saved_len: u64) -> u64 {
+    if c.locals.len() > saved_len { c.locals.len() - 1 } else { 0 }
 }
 
 fn arity_msg(name: str, want: u64, got: u64) -> str {
@@ -365,6 +598,7 @@ fn compile_loop_expr(body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut 
 
 fn compile_for_range(vname: str, start_e: u64, end_e: u64, inclusive: bool, body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
     let saved_outer = c.locals.len()
+    let saved_fn_outer = c.fn_locals.len()
     let base_stack = c.stack_depth
     let end_slot = alloc_slot(mut c, tables.limits, sp)?
     compile_expr(end_e, ast, mut code, mut c, tables, mut places)?
@@ -382,7 +616,7 @@ fn compile_for_range(vname: str, start_e: u64, end_e: u64, inclusive: bool, body
     c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [], res_slot: res_slot })
     declare_local(mut c, vname, var_slot, tables.limits, sp)?
     compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
-    leave_scope(mut c, saved_outer)
+    leave_scope(mut c, saved_outer, saved_fn_outer)
     let inc_target = code.len()
     c.stack_depth = base_stack
     emit_c(mut code, Op.ForRangeNext(var_slot, end_slot, loop_start, 0), sp, mut c, tables, places)
@@ -396,6 +630,7 @@ fn compile_for_range(vname: str, start_e: u64, end_e: u64, inclusive: bool, body
 
 fn compile_for_arr(vname: str, arr_e: u64, body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
     let saved_outer = c.locals.len()
+    let saved_fn_outer = c.fn_locals.len()
     let base_stack = c.stack_depth
     let arr_slot = alloc_slot(mut c, tables.limits, sp)?
     compile_expr(arr_e, ast, mut code, mut c, tables, mut places)?
@@ -416,7 +651,7 @@ fn compile_for_arr(vname: str, arr_e: u64, body: [u64], sp: Span, ast: Ast, mut 
     emit_c(mut code, Op.SlotIndexGet(arr_slot, idx_slot), sp, mut c, tables, places)
     emit_c(mut code, Op.StoreLocal(var_slot), sp, mut c, tables, places)
     compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
-    leave_scope(mut c, saved_outer)
+    leave_scope(mut c, saved_outer, saved_fn_outer)
     let inc_target = code.len()
     c.stack_depth = base_stack
     emit_c(mut code, Op.LoadLocal(idx_slot), sp, mut c, tables, places)
@@ -484,16 +719,13 @@ fn compile_assign_inner(target: u64, val: u64, cop: Option<BinOp>, want_val: boo
     if want_val { emit_c(mut code, Op.ConstUnit, sp, mut c, tables, places) }
 }
 
-fn compile_user_or_native_call(name: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
-    if args.len() > tables.limits.max_args {
-        fail cerr("too many call arguments (limit ${tables.limits.max_args})", sp)
-    }
+fn compile_known_named_call(name: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
     if tables.sigs_by_name.get_cloned(name) is .Some(si) {
         if args.len() != tables.sigs[si].arity {
             fail cerr(arity_msg(name, tables.sigs[si].arity, args.len()), sp)
         }
         for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
-        emit_c(mut code, Op.CallScript(si + 1), sp, mut c, tables, places)
+        emit_c(mut code, Op.CallScript(tables.sigs[si].fn_index), sp, mut c, tables, places)
         return
     }
     if tables.native_by_name.get_cloned(name) is .Some(ni) {
@@ -505,6 +737,35 @@ fn compile_user_or_native_call(name: str, args: [u64], sp: Span, ast: Ast, mut c
         return
     }
     fail cerr("unknown function '${name}'", sp)
+}
+
+fn compile_user_or_native_call(name: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    if args.len() > tables.limits.max_args {
+        fail cerr("too many call arguments (limit ${tables.limits.max_args})", sp)
+    }
+    if c.fn_by_name.get_cloned(name) is .Some(fui) {
+        if fui < tables.units.len() && !tables.units[fui].is_global {
+            for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
+            let srcs: Vec<u64> = []
+            for j in 0..tables.units[fui].captures.len() {
+                let cn = tables.units[fui].captures[j]
+                let .Some(sloc) = lookup_local(c, cn) else {
+                    fail cerr("cannot resolve capture '${cn}' for function '${name}'", sp)
+                }
+                srcs.push(sloc)
+            }
+            let cop = Op.CallCode(fui, args.len(), move srcs)
+            emit_c(mut code, move cop, sp, mut c, tables, places)
+            return
+        }
+    }
+    if lookup_local(c, name) is .Some(lslot) {
+        emit_c(mut code, Op.LoadLocal(lslot), sp, mut c, tables, places)
+        for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
+        emit_c(mut code, Op.CallValue(args.len()), sp, mut c, tables, places)
+        return
+    }
+    compile_known_named_call(name, args, sp, ast, mut code, mut c, tables, mut places)?
 }
 
 fn compile_free_call(name: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
@@ -531,6 +792,31 @@ fn compile_free_call(name: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<I
     compile_user_or_native_call(name, args, sp, ast, mut code, mut c, tables, mut places)?
 }
 
+fn compile_field_get_code(target: u64, fname: str, sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    if build_place(target, ast, c) is .Some(pb) {
+        compile_dyn_indices(pb, ast, mut code, mut c, tables, mut places)?
+        pb.steps.push(PlaceStep.Field(fname.clone(), sp))
+        let pid = add_place_spec(move pb, mut places)
+        emit_c(mut code, Op.LoadPlace(pid), sp, mut c, tables, places)
+    } else {
+        compile_expr(target, ast, mut code, mut c, tables, mut places)?
+        emit_c(mut code, Op.LoadField(fname.clone()), sp, mut c, tables, places)
+    }
+}
+
+fn emit_make_closure(ui: u64, sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    let srcs: Vec<u64> = []
+    for i in 0..tables.units[ui].captures.len() {
+        let cname = tables.units[ui].captures[i]
+        let .Some(s) = lookup_local(c, cname) else {
+            fail cerr("cannot capture undefined variable '${cname}'", sp)
+        }
+        srcs.push(s)
+    }
+    let mop = Op.MakeClosure(ui, move srcs)
+    emit_c(mut code, move mop, sp, mut c, tables, places)
+}
+
 fn compile_method_call(target: u64, mname: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
     if builtin_by_name(mname) is .Some(bid) {
         if !builtin_args_ok(bid, args.len() + 1) {
@@ -548,9 +834,19 @@ fn compile_method_call(target: u64, mname: str, args: [u64], sp: Span, ast: Ast,
         }
         return
     }
-    let combined: Vec<u64> = [target]
-    for i in 0..args.len() { combined.push(args[i]) }
-    compile_user_or_native_call(mname, combined, sp, ast, mut code, mut c, tables, mut places)?
+    if tables.sigs_by_name.contains(mname) || tables.native_by_name.contains(mname) {
+        let combined: Vec<u64> = [target]
+        for i in 0..args.len() { combined.push(args[i]) }
+        if combined.len() > tables.limits.max_args {
+            fail cerr("too many call arguments (limit ${tables.limits.max_args})", sp)
+        }
+        compile_known_named_call(mname, combined, sp, ast, mut code, mut c, tables, mut places)?
+        return
+    }
+    // No named method: treat `target.mname(args)` as calling the field function value `target.mname` with `args`.
+    compile_field_get_code(target, mname, sp, ast, mut code, mut c, tables, mut places)?
+    for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
+    emit_c(mut code, Op.CallValue(args.len()), sp, mut c, tables, places)
 }
 
 fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
@@ -569,6 +865,10 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         },
         .Var(name) => {
             let .Some(slot) = lookup_local(c, name) else {
+                if tables.sigs_by_name.get_cloned(name) is .Some(si) {
+                    emit_c(mut code, Op.MakeFnRef(tables.sigs[si].fn_index), sp, mut c, tables, places)
+                    return
+                }
                 fail cerr("undefined variable '${name}'", sp)
             }
             let do_move = false
@@ -586,6 +886,7 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         .Binary(op, l, r) => {
             let lhs_sp = ast.exprs[l].span
             if op == BinOp.And {
+                let lhs_base = c.stack_depth
                 compile_expr(l, ast, mut code, mut c, tables, mut places)?
                 let jf = code.len()
                 emit_c(mut code, Op.JumpIfFalse(0), lhs_sp, mut c, tables, places)
@@ -593,12 +894,12 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
                 emit_c(mut code, Op.EnsureBool, ast.exprs[r].span, mut c, tables, places)
                 let jend = code.len()
                 emit_c(mut code, Op.Jump(0), sp, mut c, tables, places)
-                let base_sd = c.stack_depth - 1
                 patch_target(mut code, jf, code.len())
                 emit_c(mut code, Op.ConstBool(false), sp, mut c, tables, places)
                 patch_target(mut code, jend, code.len())
-                c.stack_depth = base_sd
+                c.stack_depth = lhs_base + 1
             } else if op == BinOp.Or {
+                let lhs_base = c.stack_depth
                 compile_expr(l, ast, mut code, mut c, tables, mut places)?
                 let jt = code.len()
                 emit_c(mut code, Op.JumpIfTrue(0), lhs_sp, mut c, tables, places)
@@ -606,11 +907,10 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
                 emit_c(mut code, Op.EnsureBool, ast.exprs[r].span, mut c, tables, places)
                 let jend = code.len()
                 emit_c(mut code, Op.Jump(0), sp, mut c, tables, places)
-                let base_sd = c.stack_depth - 1
                 patch_target(mut code, jt, code.len())
                 emit_c(mut code, Op.ConstBool(true), sp, mut c, tables, places)
                 patch_target(mut code, jend, code.len())
-                c.stack_depth = base_sd
+                c.stack_depth = lhs_base + 1
             } else {
                 compile_expr(l, ast, mut code, mut c, tables, mut places)?
                 compile_expr(r, ast, mut code, mut c, tables, mut places)?
@@ -658,14 +958,7 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
             }
         },
         .Field(t, fname) => {
-            if build_place(eid, ast, c) is .Some(pb) {
-                compile_dyn_indices(pb, ast, mut code, mut c, tables, mut places)?
-                let pid = add_place_spec(move pb, mut places)
-                emit_c(mut code, Op.LoadPlace(pid), sp, mut c, tables, places)
-            } else {
-                compile_expr(t, ast, mut code, mut c, tables, mut places)?
-                emit_c(mut code, Op.LoadField(fname.clone()), sp, mut c, tables, places)
-            }
+            compile_field_get_code(t, fname, sp, ast, mut code, mut c, tables, mut places)?
         },
         .Interp(parts) => {
             for i in 0..parts.len() {
@@ -701,18 +994,34 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         .Loop(body) => {
             compile_loop_expr(body, sp, ast, mut code, mut c, tables, mut places)?
         },
+        .Closure(_, _) => {
+            let .Some(ui) = tables.expr_units.get_cloned(eid) else {
+                fail cerr("internal closure unit missing", sp)
+            }
+            emit_make_closure(ui, sp, ast, mut code, mut c, tables, mut places)?
+        },
+        .CallExpr(callee, cargs) => {
+            if cargs.len() > tables.limits.max_args {
+                fail cerr("too many call arguments (limit ${tables.limits.max_args})", sp)
+            }
+            compile_expr(callee, ast, mut code, mut c, tables, mut places)?
+            for i in 0..cargs.len() { compile_expr(cargs[i], ast, mut code, mut c, tables, mut places)? }
+            emit_c(mut code, Op.CallValue(cargs.len()), sp, mut c, tables, places)
+        },
     }
 }
 
-fn compile_stmt_list(stmts: [u64], want_value: bool, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>, top_list: bool) fails { ScriptError } {
+priv fn compile_stmt_list(stmts: [u64], want_value: bool, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>, top_list: bool) fails { ScriptError } {
     let saved_locals = c.locals.len()
     let entry_sd = c.stack_depth
+    let saved_fn_locals = c.fn_locals.len()
     let saved_move = c.move_stmt_ok
+    predeclare_block_fns(stmts, saved_locals, ast, mut c, tables)?
     if want_value {
         if stmts.len() == 0 {
             c.move_stmt_ok = false
             emit_c(mut code, Op.ConstUnit, Span { line: 1, col: 1 }, mut c, tables, places)
-            leave_scope(mut c, saved_locals)
+            leave_scope(mut c, saved_locals, saved_fn_locals)
             c.stack_depth = entry_sd + 1
             return
         }
@@ -743,7 +1052,7 @@ fn compile_stmt_list(stmts: [u64], want_value: bool, ast: Ast, mut code: Vec<Ins
             if top_list { subtract_vars_in_stmt(sid, ast, mut c.var_remaining) }
         }
     }
-    leave_scope(mut c, saved_locals)
+    leave_scope(mut c, saved_locals, saved_fn_locals)
     c.move_stmt_ok = saved_move
     if want_value { c.stack_depth = entry_sd + 1 } else { c.stack_depth = entry_sd }
 }
@@ -768,7 +1077,15 @@ fn compile_stmt(sid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
             compile_expr(e, ast, mut code, mut c, tables, mut places)?
             emit_c(mut code, Op.Pop, sp, mut c, tables, places)
         },
-        .Fn => (),
+        .Fn(nm, _, _, _) => {
+            if tables.stmt_units.get_cloned(sid) is .Some(ui) {
+                if !tables.units[ui].is_global {
+                    let slot = lookup_local(c, nm) ?? alloc_slot(mut c, tables.limits, sp)?
+                    emit_make_closure(ui, sp, ast, mut code, mut c, tables, mut places)?
+                    emit_c(mut code, Op.StoreLocal(slot), sp, mut c, tables, places)
+                }
+            }
+        },
         .Return(val) => {
             compile_expr(val, ast, mut code, mut c, tables, mut places)?
             emit_c(mut code, Op.Return, sp, mut c, tables, places)
@@ -812,7 +1129,14 @@ fn count_var_names_expr(eid: u64, ast: Ast, mut map: std.SecureMap<str, u64>, ad
             count_var_names_expr(t, ast, mut map, add)
             count_var_names_expr(v, ast, mut map, add)
         },
-        .Call(_, args) => { for i in 0..args.len() { count_var_names_expr(args[i], ast, mut map, add) } },
+        .Call(cname, args) => {
+            if add { let cur = map.get_cloned(cname) ?? 0; map.insert(cname.clone(), cur + 1) } else {
+                let cur = map.get_cloned(cname) ?? 0
+                if cur <= 1 { let _ = map.remove(cname); } else { map.insert(cname.clone(), cur - 1) }
+            }
+            for i in 0..args.len() { count_var_names_expr(args[i], ast, mut map, add) }
+        },
+        .CallExpr(_, args) => { for i in 0..args.len() { count_var_names_expr(args[i], ast, mut map, add) } },
         .Interp(parts) => { for i in 0..parts.len() { count_var_names_expr(parts[i], ast, mut map, add) } },
         .ArrayLit(elems) => { for i in 0..elems.len() { count_var_names_expr(elems[i], ast, mut map, add) } },
         .MapLit(entries) => { for i in 0..entries.len() { count_var_names_expr(entries[i].val, ast, mut map, add) } },
@@ -835,6 +1159,7 @@ fn count_var_names_expr(eid: u64, ast: Ast, mut map: std.SecureMap<str, u64>, ad
             count_var_names_in_stmts(body, ast, mut map, add)
         },
         .Loop(body) => count_var_names_in_stmts(body, ast, mut map, add),
+        .Closure(_, body) => count_var_names_in_stmts(body, ast, mut map, add),
         _ => (),
     }
 }
@@ -876,10 +1201,12 @@ fn expr_has_loop(eid: u64, ast: Ast) -> bool {
     match ast.exprs[eid].kind {
         .While(_, _) => true,
         .Loop(_) => true,
+        .Closure(_, _) => false,
         .Unary(_, a) => expr_has_loop(a, ast),
         .Binary(_, l, r) => expr_has_loop(l, ast) || expr_has_loop(r, ast),
         .Assign(t, v, _) => expr_has_loop(t, ast) || expr_has_loop(v, ast),
         .Call(_, args) => exprs_have_loop(args, ast),
+        .CallExpr(_, args) => exprs_have_loop(args, ast),
         .Interp(parts) => exprs_have_loop(parts, ast),
         .ArrayLit(elems) => exprs_have_loop(elems, ast),
         .MapLit(entries) => {
@@ -926,59 +1253,283 @@ fn build_native_map(natives: [NativeInfo]) -> std.SecureMap<str, u64> {
     m
 }
 
+fn local_declared_since(c: CState, since: u64, name: str) -> bool {
+    for i in 0..c.locals.len() {
+        if i >= since && c.locals[i].name == name { return true }
+    }
+    false
+}
+
+fn declare_fn_local(mut c: CState, name: str, ui: u64) {
+    let prev = c.fn_by_name.get_cloned(name)
+    c.fn_by_name.insert(name.clone(), ui)
+    c.fn_locals.push(FnLocal { name: name.clone(), unit_idx: ui, prev: prev })
+}
+
+fn predeclare_block_fns(stmts: [u64], saved_locals: u64, ast: Ast, mut c: CState, tables: LookupTables) fails { ScriptError } {
+    for i in 0..stmts.len() {
+        let sid = stmts[i]
+        if sid >= ast.stmts.len() { continue }
+        if ast.stmts[sid].kind is .Fn(nm, _, _, _) {
+            if tables.stmt_units.get_cloned(sid) is .Some(ui) {
+                if !tables.units[ui].is_global && !local_declared_since(c, saved_locals, nm) {
+                    let slot = alloc_slot(mut c, tables.limits, ast.stmts[sid].span)?
+                    declare_local(mut c, nm, slot, tables.limits, ast.stmts[sid].span)?
+                    declare_fn_local(mut c, nm, ui)
+                }
+            }
+        }
+    }
+}
+
+fn compile_unit_into(u_idx: u64, ast: Ast, mut code: Vec<Instr>, mut places: Vec<PlaceSpec>, tables: LookupTables) -> FnInfo fails { ScriptError } {
+    let start_pc = code.len()
+    let c = CState { locals: [], by_name: new_str_u64_map(), next_slot: 0, stack_depth: 0, loops: [], var_remaining: new_str_u64_map(), move_stmt_ok: false, fn_locals: [], fn_by_name: new_str_u64_map() }
+    for p in 0..tables.units[u_idx].params.len() {
+        let ps = tables.units[u_idx].params[p].span
+        let pn = tables.units[u_idx].params[p].name.clone()
+        declare_local(mut c, pn, p, tables.limits, ps)?
+        c.next_slot = p + 1
+    }
+    for i in 0..tables.units[u_idx].captures.len() {
+        let cspan = tables.units[u_idx].span
+        let cname = tables.units[u_idx].captures[i].clone()
+        let slot = alloc_slot(mut c, tables.limits, cspan)?
+        declare_local(mut c, cname, slot, tables.limits, cspan)?
+    }
+    // Register enclosing visible named function units (siblings/ancestors) for CallCode calls.
+    let anc_p = tables.units[u_idx].parent_unit
+    let cur_p = anc_p
+    let steps_guard: u64 = 0
+    while cur_p != u_idx && cur_p < tables.units.len() && !tables.units[u_idx].is_main && !tables.units[u_idx].is_global && steps_guard < tables.units.len() {
+        for ui in 1..tables.units.len() {
+            if !tables.units[ui].is_global && !tables.units[ui].is_closure && tables.units[ui].parent_unit == cur_p {
+                let fnm = tables.units[ui].name.clone()
+                if !c.fn_by_name.contains(fnm) { c.fn_by_name.insert(fnm, ui) }
+            }
+        }
+        cur_p = tables.units[cur_p].parent_unit
+        steps_guard += 1
+    }
+    let is_nested_named = !tables.units[u_idx].is_main && !tables.units[u_idx].is_global && !tables.units[u_idx].is_closure
+    if is_nested_named {
+        let self_nm = tables.units[u_idx].name.clone()
+        c.fn_by_name.insert(self_nm, u_idx)
+        let nspan = tables.units[u_idx].name_span
+        let uname = tables.units[u_idx].name.clone()
+        let self_slot = alloc_slot(mut c, tables.limits, nspan)?
+        declare_local(mut c, uname, self_slot, tables.limits, nspan)?
+        emit_c(mut code, Op.LoadSelfFn, nspan, mut c, tables, places)
+        emit_c(mut code, Op.StoreLocal(self_slot), nspan, mut c, tables, places)
+    }
+    prepare_var_remaining(tables.units[u_idx].body, ast, mut c.var_remaining)
+    let ubody = tables.units[u_idx].body.clone()
+    compile_stmt_list(ubody, true, ast, mut code, mut c, tables, mut places, true)?
+    emit_c(mut code, Op.Return, tables.units[u_idx].span, mut c, tables, places)
+    FnInfo { name: tables.units[u_idx].name.clone(), arity: tables.units[u_idx].params.len(), n_slots: c.next_slot, n_captures: tables.units[u_idx].captures.len(), start: start_pc, end: code.len() }
+}
+
+fn unit_has_param(params: [Param], name: str) -> bool {
+    for i in 0..params.len() { if params[i].name == name { return true } }
+    false
+}
+
+fn str_list_has(list: [str], name: str) -> bool {
+    for i in 0..list.len() { if list[i] == name { return true } }
+    false
+}
+
+fn add_propagated_captures(to_idx: u64, names: [str], mut units: Vec<FnUnit>) -> bool {
+    if to_idx >= units.len() { return false }
+    if units[to_idx].is_main || units[to_idx].is_global { return false }
+    let changed = false
+    for i in 0..names.len() {
+        let nm = names[i]
+        let hp = unit_has_param(units[to_idx].params, nm)
+        let has = str_list_has(units[to_idx].captures, nm)
+        if !hp && !has {
+            units[to_idx].captures.push(nm.clone())
+            changed = true
+        }
+    }
+    changed
+}
+
+fn direct_call_names_in_body(stmts: [u64], ast: Ast) -> std.SecureMap<str, u64> {
+    let m = new_str_u64_map()
+    direct_calls_stmts(stmts, ast, mut m)
+    m
+}
+
+fn direct_calls_id_list(ids: [u64], ast: Ast, mut m: std.SecureMap<str, u64>) {
+    for i in 0..ids.len() { direct_calls_expr(ids[i], ast, mut m) }
+}
+
+fn direct_calls_stmts(stmts: [u64], ast: Ast, mut m: std.SecureMap<str, u64>) {
+    for i in 0..stmts.len() {
+        let sid = stmts[i]
+        if sid >= ast.stmts.len() { continue }
+        match ast.stmts[sid].kind {
+            .Let(_, e) => direct_calls_expr(e, ast, mut m),
+            .Expr(e) => direct_calls_expr(e, ast, mut m),
+            .Return(e) => direct_calls_expr(e, ast, mut m),
+            .Break(e) => direct_calls_expr(e, ast, mut m),
+            .ForArr(_, it, body) => { direct_calls_expr(it, ast, mut m); direct_calls_stmts(body, ast, mut m) },
+            .ForRange(_, s, e, _, body) => { direct_calls_expr(s, ast, mut m); direct_calls_expr(e, ast, mut m); direct_calls_stmts(body, ast, mut m) },
+            _ => (),
+        }
+    }
+}
+
+fn direct_calls_expr(eid: u64, ast: Ast, mut m: std.SecureMap<str, u64>) {
+    if eid >= ast.exprs.len() { return }
+    match ast.exprs[eid].kind {
+        .Call(fname, args) => {
+            m.insert(fname.clone(), 1)
+            direct_calls_id_list(args, ast, mut m)
+        },
+        .CallExpr(c, args) => { direct_calls_expr(c, ast, mut m); direct_calls_id_list(args, ast, mut m) },
+        .Unary(_, a) => direct_calls_expr(a, ast, mut m),
+        .Binary(_, l, r) => { direct_calls_expr(l, ast, mut m); direct_calls_expr(r, ast, mut m) },
+        .Assign(t, v, _) => { direct_calls_expr(t, ast, mut m); direct_calls_expr(v, ast, mut m) },
+        .Interp(a) | .ArrayLit(a) => direct_calls_id_list(a, ast, mut m),
+        .MapLit(es) => { for i in 0..es.len() { direct_calls_expr(es[i].val, ast, mut m) } },
+        .Index(t, ix) => { direct_calls_expr(t, ast, mut m); direct_calls_expr(ix, ast, mut m) },
+        .Field(t, _) => direct_calls_expr(t, ast, mut m),
+        .Method(r, _, args) => { direct_calls_expr(r, ast, mut m); direct_calls_id_list(args, ast, mut m) },
+        .If(cond, tb, eb) => { direct_calls_expr(cond, ast, mut m); direct_calls_stmts(tb, ast, mut m); direct_calls_stmts(eb, ast, mut m) },
+        .While(cond, body) => { direct_calls_expr(cond, ast, mut m); direct_calls_stmts(body, ast, mut m) },
+        .Loop(body) => direct_calls_stmts(body, ast, mut m),
+        _ => (),
+    }
+}
+
+fn propagate_unit_captures(mut units: Vec<FnUnit>, ast: Ast) {
+    let call_sets: Vec<std.SecureMap<str, u64>> = []
+    for ui in 0..units.len() { call_sets.push(direct_call_names_in_body(units[ui].body, ast)) }
+    let running = true
+    while running {
+        running = false
+        for v in 1..units.len() {
+            if units[v].is_global { continue }
+            let p_idx = units[v].parent_unit
+            let vc = units[v].captures.clone()
+            if add_propagated_captures(p_idx, vc, mut units) { running = true }
+        }
+        for u in 0..units.len() {
+            if units[u].is_main || units[u].is_global { continue }
+            for v in 1..units.len() {
+                if units[v].is_closure || units[v].is_global { continue }
+                if units[u].parent_unit != units[v].parent_unit { continue }
+                let vn = units[v].name.clone()
+                let calls_v = u < call_sets.len() && call_sets[u].contains(vn)
+                if calls_v {
+                    let vc2 = units[v].captures.clone()
+                    if add_propagated_captures(u, vc2, mut units) { running = true }
+                }
+            }
+        }
+    }
+}
+
 fn compile_ast_script(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64) -> Script fails { ScriptError } {
-    let defs: Vec<FnDef> = []
-    collect_in_stmts(ast.root, ast, mut defs)?
     let native_by_name = build_native_map(natives)
     let native_arities: Vec<u64> = []
-    for i in 0..natives.len() { native_arities.push(natives[i].arity) }
-    let sigs_by_name = new_str_u64_map()
-    for i in 0..defs.len() {
-        if defs[i].params.len() > limits.max_params {
-            fail cerr("too many parameters (limit ${limits.max_params})", defs[i].name_span)
+    let native_name_set = new_str_u64_map()
+    for i in 0..natives.len() {
+        native_arities.push(natives[i].arity)
+        native_name_set.insert(natives[i].name.clone(), i)
+    }
+
+    let units: Vec<FnUnit> = [FnUnit { name: "<main>", name_span: Span { line: 1, col: 1 }, params: [], body: ast.root.clone(), span: Span { line: 1, col: 1 }, is_global: false, is_closure: false, is_main: true, parent_unit: 18_446_744_073_709_551_615, captures: [] }]
+    let global_fn_names = new_str_u64_map()
+    let stmt_units = new_u64_map()
+    let expr_units = new_u64_map()
+
+    // Direct top-level `fn` declarations are global named functions (compile-time arity on direct calls).
+    for i in 0..ast.root.len() {
+        let sid = ast.root[i]
+        if sid >= ast.stmts.len() { continue }
+        if ast.stmts[sid].kind is .Fn {
+            match ast.stmts[sid].kind {
+                .Fn(name, nspan, params, body) => {
+                    if global_fn_names.contains(name) {
+                        fail cerr("duplicate function '$name'", nspan)
+                    }
+                    if native_by_name.contains(name) {
+                        fail cerr("function name '${name}' conflicts with a native", nspan)
+                    }
+                    if is_builtin_name_reserved(name) {
+                        fail cerr("function name '${name}' conflicts with a built-in", nspan)
+                    }
+                    units.push(FnUnit { name: name.clone(), name_span: nspan, params: params.clone(), body: body.clone(), span: ast.stmts[sid].span, is_global: true, is_closure: false, is_main: false, parent_unit: 18_446_744_073_709_551_615, captures: [] })
+                    let ui = units.len() - 1
+                    stmt_units.insert(sid, ui)
+                    global_fn_names.insert(name.clone(), ui)
+                },
+                _ => (),
+            }
         }
-        if sigs_by_name.contains(defs[i].name) {
-            fail cerr("duplicate function '${defs[i].name}'", defs[i].name_span)
+    }
+
+    walk_units_in_stmts(ast.root, ast, 0, mut units, mut stmt_units, mut expr_units)
+    let nested_fn_set = new_str_u64_map()
+    for ui in 1..units.len() {
+        if !units[ui].is_closure && !units[ui].is_global { nested_fn_set.insert(units[ui].name.clone(), ui) }
+    }
+    let ns = NameSets { global_fns: global_fn_names, native_names: native_name_set, nested_fns: nested_fn_set }
+    for ui in 1..units.len() {
+        if !units[ui].is_global {
+            let caps = compute_free_names(units[ui].name, !units[ui].is_closure, units[ui].params, units[ui].body, ast, ns)
+            units[ui].captures = caps
         }
-        if is_builtin_name_reserved(defs[i].name) {
-            fail cerr("function name '${defs[i].name}' conflicts with a built-in", defs[i].name_span)
+    }
+    propagate_unit_captures(mut units, ast)
+
+    // Validate params and nested fn name collisions for all non-main units.
+    for ui in 1..units.len() {
+        if units[ui].params.len() > limits.max_params {
+            fail cerr("too many parameters (limit ${limits.max_params})", units[ui].name_span)
         }
-        if native_by_name.contains(defs[i].name) {
-            fail cerr("function name '${defs[i].name}' conflicts with a native", defs[i].name_span)
-        }
-        sigs_by_name.insert(defs[i].name.clone(), i)
         let seen_params = new_str_u64_map()
-        for p in 0..defs[i].params.len() {
-            let pname = defs[i].params[p].name
+        for p in 0..units[ui].params.len() {
+            let pname = units[ui].params[p].name
             if seen_params.contains(pname) {
-                fail cerr("duplicate parameter '$pname'", defs[i].params[p].span)
+                fail cerr("duplicate parameter '$pname'", units[ui].params[p].span)
             }
             seen_params.insert(pname.clone(), p)
         }
+        if !units[ui].is_closure {
+            let uname = units[ui].name
+            if !units[ui].is_global {
+                if is_builtin_name_reserved(uname) {
+                    fail cerr("function name '${uname}' conflicts with a built-in", units[ui].name_span)
+                }
+                if native_by_name.contains(uname) {
+                    fail cerr("function name '${uname}' conflicts with a native", units[ui].name_span)
+                }
+            }
+        }
     }
+
     let sigs: Vec<FnSig> = []
-    for i in 0..defs.len() {
-        sigs.push(FnSig { name: defs[i].name.clone(), arity: defs[i].params.len() })
+    let sigs_by_name = new_str_u64_map()
+    let fn_arities: Vec<u64> = []
+    for ui in 0..units.len() {
+        fn_arities.push(units[ui].params.len())
+        if units[ui].is_global {
+            let si = sigs.len()
+            sigs.push(FnSig { name: units[ui].name.clone(), arity: units[ui].params.len(), fn_index: ui })
+            sigs_by_name.insert(units[ui].name.clone(), si)
+        }
     }
-    let tables = LookupTables { sigs: sigs, sigs_by_name: sigs_by_name, native_arities: native_arities, native_by_name: native_by_name, limits: limits }
+
+    let tables = LookupTables { sigs: sigs, sigs_by_name: sigs_by_name, native_arities: native_arities, native_by_name: native_by_name, limits: limits, units: units, stmt_units: stmt_units, expr_units: expr_units, fn_arities: fn_arities }
     let code: Vec<Instr> = []
     let places: Vec<PlaceSpec> = []
-    let mc = CState { locals: [], by_name: new_str_u64_map(), next_slot: 0, stack_depth: 0, loops: [], var_remaining: new_str_u64_map(), move_stmt_ok: false }
-    prepare_var_remaining(ast.root, ast, mut mc.var_remaining)
-    compile_stmt_list(ast.root, true, ast, mut code, mut mc, tables, mut places, true)?
-    emit_c(mut code, Op.Return, Span { line: 1, col: 1 }, mut mc, tables, places)
-    let fns: Vec<FnInfo> = [FnInfo { name: "<main>", arity: 0, n_slots: mc.next_slot, start: 0, end: code.len() }]
-    for i in 0..defs.len() {
-        let fc = CState { locals: [], by_name: new_str_u64_map(), next_slot: 0, stack_depth: 0, loops: [], var_remaining: new_str_u64_map(), move_stmt_ok: false }
-        for p in 0..defs[i].params.len() {
-            declare_local(mut fc, defs[i].params[p].name, p, limits, defs[i].params[p].span)?
-            fc.next_slot = p + 1
-        }
-        let start = code.len()
-        prepare_var_remaining(defs[i].body, ast, mut fc.var_remaining)
-        compile_stmt_list(defs[i].body, true, ast, mut code, mut fc, tables, mut places, true)?
-        emit_c(mut code, Op.Return, defs[i].span, mut fc, tables, places)
-        fns.push(FnInfo { name: defs[i].name.clone(), arity: defs[i].params.len(), n_slots: fc.next_slot, start: start, end: code.len() })
+    let fns: Vec<FnInfo> = []
+    for ui in 0..tables.units.len() {
+        fns.push(compile_unit_into(ui, ast, mut code, mut places, tables)?)
     }
     Script { code: code, fns: fns, places: places, native_fp: native_fp }
 }

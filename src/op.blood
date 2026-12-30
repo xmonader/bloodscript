@@ -58,6 +58,11 @@ pub enum Op {
     ForRangeNext(u64, u64, u64, u64),
     CallBuiltinPlace(u64, u64, u64),
     CallBuiltinValue(u64, u64),
+    MakeClosure(u64, Vec<u64>),
+    MakeFnRef(u64),
+    LoadSelfFn,
+    CallValue(u64),
+    CallCode(u64, u64, Vec<u64>),
     Return,
 }
 
@@ -70,6 +75,7 @@ pub struct FnInfo {
     pub name: str,
     pub arity: u64,
     pub n_slots: u64,
+    pub n_captures: u64 = 0,
     pub start: u64,
     pub end: u64,
 }
