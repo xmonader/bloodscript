@@ -109,9 +109,34 @@ fn push_limited(mut out: str, piece: str, max_len: u64, line: u64, col: u64) fai
     out.push(piece)
 }
 
-fn display_into(mut out: str, v: Val, max_len: u64, depth: u64, line: u64, col: u64) fails { ScriptError } {
+fn push_quoted_str(mut out: str, s: str, max_len: u64, line: u64, col: u64) fails { ScriptError } {
+    push_limited(mut out, "\"", max_len, line, col)?
+    let n = s.len()
+    let i: u64 = 0
+    let chunk_from: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        let esc = if b == '"' { "\"" } else if b == '\\' { "\\" } else if b == '\n' { "\n" } else if b == '\r' { "\r" } else if b == '\t' { "\t" } else if b == 0 { "\0" } else { "" }
+        if esc.len() > 0 {
+            if i > chunk_from && i <= s.len() && s.is_char_boundary(chunk_from) && s.is_char_boundary(i) {
+                let part: view str = s[chunk_from..i]
+                push_limited(mut out, part, max_len, line, col)?
+            }
+            push_limited(mut out, esc, max_len, line, col)?
+            chunk_from = i + 1
+        }
+        i += 1
+    }
+    if n > chunk_from && chunk_from <= n && s.is_char_boundary(chunk_from) {
+        let part: view str = s[chunk_from..n]
+        push_limited(mut out, part, max_len, line, col)?
+    }
+    push_limited(mut out, "\"", max_len, line, col)?
+}
+
+fn display_into(mut out: str, v: Val, max_len: u64, depth: u64, line: u64, col: u64, nested: bool) fails { ScriptError } {
     if depth > 512 {
-        fail ScriptError { msg: "value nesting limit exceeded in display", line: line, col: col }
+        fail limit_script_err("value nesting limit exceeded in display", line, col)
     }
     match v {
         .Unit => push_limited(mut out, "()", max_len, line, col)?,
@@ -124,12 +149,14 @@ fn display_into(mut out: str, v: Val, max_len: u64, depth: u64, line: u64, col: 
             push_limited(mut out, s, max_len, line, col)?
         },
         .Bool(b) => push_limited(mut out, if b { "true" } else { "false" }, max_len, line, col)?,
-        .Text(s) => push_limited(mut out, s, max_len, line, col)?,
+        .Text(s) => {
+            if nested { push_quoted_str(mut out, s, max_len, line, col)? } else { push_limited(mut out, s, max_len, line, col)? }
+        },
         .Arr(xs) => {
             push_limited(mut out, "[", max_len, line, col)?
             for i in 0..xs.len() {
                 if i > 0 { push_limited(mut out, ", ", max_len, line, col)? }
-                display_into(mut out, xs[i], max_len, depth + 1, line, col)?
+                display_into(mut out, xs[i], max_len, depth + 1, line, col, true)?
             }
             push_limited(mut out, "]", max_len, line, col)?
         },
@@ -137,9 +164,9 @@ fn display_into(mut out: str, v: Val, max_len: u64, depth: u64, line: u64, col: 
             push_limited(mut out, "#{", max_len, line, col)?
             for i in 0..fs.len() {
                 if i > 0 { push_limited(mut out, ", ", max_len, line, col)? }
-                push_limited(mut out, fs[i].key, max_len, line, col)?
+                push_quoted_str(mut out, fs[i].key, max_len, line, col)?
                 push_limited(mut out, ": ", max_len, line, col)?
-                display_into(mut out, fs[i].val, max_len, depth + 1, line, col)?
+                display_into(mut out, fs[i].val, max_len, depth + 1, line, col, true)?
             }
             push_limited(mut out, "}", max_len, line, col)?
         },
@@ -147,12 +174,12 @@ fn display_into(mut out: str, v: Val, max_len: u64, depth: u64, line: u64, col: 
 }
 
 pub fn append_display_limited(mut out: str, v: Val, max_len: u64, line: u64, col: u64) fails { ScriptError } {
-    display_into(mut out, v, max_len, 0, line, col)?
+    display_into(mut out, v, max_len, 0, line, col, false)?
 }
 
 pub fn val_to_string_limited(v: Val, max_len: u64, line: u64, col: u64) -> str fails { ScriptError } {
     let out: str = ""
-    display_into(mut out, v, max_len, 0, line, col)?
+    display_into(mut out, v, max_len, 0, line, col, false)?
     out
 }
 

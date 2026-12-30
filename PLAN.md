@@ -197,8 +197,8 @@ Later: script modules, optional optimiser passes, `lsp`.
      insert-or-replace), `remove(x, k)` (removes and returns array element at index or map value by string
      key; missing key/index is a positioned script error), `contains(x, k)` (array element equality,
      map key membership or string substring), `keys(m)` and `values(m)` (arrays in sorted key order;
-     values deep-copied), `to_string(x)` (`Text` raw, numbers/bools formatted, arrays `[a, b]`, maps
-     `#{k: v}`; string limit checked before every append), `type_of(x)` (`unit`, `int`, `float`, `bool`,
+     values deep-copied), `to_string(x)` (top-level `Text` raw, numbers/bools formatted, arrays `[a, b]` and maps
+     `#{"k": v}` with strings inside containers quoted and escaped; string limit checked before every append), `type_of(x)` (`unit`, `int`, `float`, `bool`,
      `string`, `array`, `map`), `to_int` and `to_float`. Built-ins check `max_string_len`, `max_value_depth`
      and memory headroom before allocating.
    - Map keys are strings (`insert` with non-string key is a script error; map literals accept identifier

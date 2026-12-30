@@ -13,8 +13,8 @@ test "array and map literals indexing and fields" {
 
 test "map literal keys and duplicate keys" {
     assert val_eq(run_plain("#{ b: 2, a: 1 }")?, run_plain("#{ a: 1, b: 2 }")?)
-    assert val_display(run_plain("#{ b: 2, a: 1 }")?) == "#{a: 1, b: 2}"
-    assert val_display(run_plain("[1, true, \"x\"]")?) == "[1, true, x]"
+    assert val_display(run_plain("#{ b: 2, a: 1 }")?) == r#"#{"a": 1, "b": 2}"#
+    assert val_display(run_plain("[1, true, \"x\"]")?) == r#"[1, true, "x"]"#
     let err = compile_err_limits("#{ a: 1, a: 2 }", Limits.default())
     assert err.msg.contains("duplicate map key") && err.line == 1 && err.col == 10
 }

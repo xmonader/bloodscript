@@ -1,0 +1,21 @@
+namespace bloodscript
+
+test "p3 strings inside arrays and maps are quoted and escaped" {
+    let a = val_display(run_plain(r#"["1", 1]"#)?)
+    assert a == r#"["1", 1]"#
+    let esc = val_display(run_plain(r#"["a\"b", "x\ny", "\\", "\t"]"#)?)
+    assert esc == r#"["a\"b", "x\ny", "\\", "\t"]"#
+    let m = val_display(run_plain(r#"#{ a: "hi", "k 2": "there" }"#)?)
+    assert m == r#"#{"a": "hi", "k 2": "there"}"#
+    let nested = val_display(run_plain(r#"["a", ["b"]]"#)?)
+    assert nested == r#"["a", ["b"]]"#
+}
+
+test "p3 top level strings and interpolations stay raw" {
+    assert val_display(run_plain(r#""hello""#)?) == "hello"
+    assert val_eq(run_plain(r#""hi".to_string()"#)?, .Text("hi"))
+    assert val_eq(run_plain(r#"let s = "raw"
+"val: $s""#)?, .Text("val: raw"))
+    assert val_eq(run_plain(r#"let a = ["x", 1]
+"${a}""#)?, .Text(r#"["x", 1]"#))
+}
