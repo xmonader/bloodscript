@@ -49,12 +49,7 @@ fn exit_code_from_status(st: std.sys.Exit) -> i64 {
     }
 }
 
-fn run_shell_cmd(script_text: str) -> bloodscript.Val needs { std.sys.Env, std.sys.Process } fails { bloodscript.ScriptError } {
-    let cmd = std.sys.shell_command(script_text)
-    let out = std.sys.Process.run(cmd) catch {
-        std.sys.Nonzero { output: no } => no,
-        std.sys.IoError { .. } => fail host_err("run failed to spawn process"),
-    }
+fn proc_out_val(out: std.sys.Output) -> bloodscript.Val {
     let code = exit_code_from_status(out.status)
     let fs: Vec<bloodscript.MapField> = []
     let _ = bloodscript.map_set_in_place(mut fs, "stdout", .Text(out.stdout.clone()))
@@ -62,6 +57,31 @@ fn run_shell_cmd(script_text: str) -> bloodscript.Val needs { std.sys.Env, std.s
     let _ = bloodscript.map_set_in_place(mut fs, "code", .Int(code))
     let _ = bloodscript.map_set_in_place(mut fs, "ok", .Bool(code == 0))
     bloodscript.Val.Obj(fs)
+}
+
+fn run_direct_argv(program: str, arg_list: bloodscript.Val) -> bloodscript.Val needs { std.sys.Process } fails { bloodscript.ScriptError } {
+    if !(arg_list is .Arr) { fail host_err("run argument list must be an array of strings") }
+    let cmd = std.sys.command(program)
+    if arg_list is .Arr(xs) {
+        for i in 0..xs.len() {
+            if !(xs[i] is .Text) { fail host_err("run argument list must be an array of strings") }
+            if xs[i] is .Text(s) { std.sys.arg(mut cmd, s) }
+        }
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output: no } => no,
+        std.sys.IoError { .. } => fail host_err("run failed to start program '${program}'"),
+    }
+    proc_out_val(out)
+}
+
+fn run_shell_cmd(script_text: str) -> bloodscript.Val needs { std.sys.Env, std.sys.Process } fails { bloodscript.ScriptError } {
+    let cmd = std.sys.shell_command(script_text)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output: no } => no,
+        std.sys.IoError { .. } => fail host_err("run failed to spawn process"),
+    }
+    proc_out_val(out)
 }
 
 fn draw_u64_word() -> u64 needs { std.sys.Random } fails { bloodscript.ScriptError } {
@@ -74,9 +94,13 @@ fn draw_u64_word() -> u64 needs { std.sys.Random } fails { bloodscript.ScriptErr
 layer Host.Cli(move script_args: Vec<str>): bloodscript.Host needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
     fn call(name: str, args: [bloodscript.Val]) -> bloodscript.Val fails { bloodscript.ScriptError } {
         if name == "print" {
-            let t = bloodscript.val_display(host_arg_at(args, 0))
-            let ls = "${t}\n"
-            let bs: [u8] = ls
+            let line_s = ""
+            for i in 0..args.len() {
+                if i > 0 { line_s.push(" ") }
+                line_s.push(bloodscript.val_display(args[i]))
+            }
+            line_s.push("\n")
+            let bs: [u8] = line_s
             std.sys.Stdio.write_out(bs) catch { std.sys.IoError { .. } => fail host_err("print failed") }
             return .Unit
         }
@@ -86,6 +110,11 @@ layer Host.Cli(move script_args: Vec<str>): bloodscript.Host needs { std.sys.Fs,
             return .Unit
         }
         if name == "input" {
+            if args.len() > 0 {
+                let prompt_s = host_arg_text(host_arg_at(args, 0), 0, "input")?
+                let pb: [u8] = prompt_s
+                std.sys.Stdio.write_out(pb) catch { std.sys.IoError { .. } => fail host_err("input prompt write failed") }
+            }
             let ln = cli_read_line() catch { std.sys.IoError { .. } => fail host_err("input failed") }
             return match ln { .Some(s) => bloodscript.Val.Text(s), .None => bloodscript.Val.Unit }
         }
@@ -158,6 +187,7 @@ layer Host.Cli(move script_args: Vec<str>): bloodscript.Host needs { std.sys.Fs,
         }
         if name == "run" {
             let c = host_arg_text(host_arg_at(args, 0), 0, "run")?
+            if args.len() > 1 { return run_direct_argv(c, args[1])? }
             return run_shell_cmd(c)?
         }
         if name == "now" {
@@ -194,9 +224,9 @@ layer Host.Cli(move script_args: Vec<str>): bloodscript.Host needs { std.sys.Fs,
 }
 
 pub fn register_cli_natives(mut e: bloodscript.Engine<u64>) {
-    e.register_host("print", 1, "print value to stdout with newline")
+    e.register_host_range("print", 0, 64, "print space-separated values to stdout with newline")
     e.register_host("eprint", 1, "print value to stderr with newline")
-    e.register_host("input", 0, "read one line from stdin (unit at EOF)")
+    e.register_host_range("input", 0, 1, "read one line from stdin with optional prompt (unit at EOF)")
     e.register_host("args", 0, "script command-line arguments as array of strings")
     e.register_host("env", 1, "read environment variable (unit if unset)")
     e.register_host("exit", 1, "exit program with given integer code (never caught)")
@@ -207,7 +237,7 @@ pub fn register_cli_natives(mut e: bloodscript.Engine<u64>) {
     e.register_host("exists", 1, "whether a filesystem entry exists")
     e.register_host("make_dir", 1, "create directory and parents")
     e.register_host("remove_file", 1, "remove a file")
-    e.register_host("run", 1, "run a shell command and return #{stdout, stderr, code, ok}")
+    e.register_host_range("run", 1, 2, "1 arg: shell command string; 2 args: program and string array without shell -> #{stdout, stderr, code, ok}")
     e.register_host("now", 0, "wall-clock epoch seconds as float")
     e.register_host("sleep", 1, "sleep for given milliseconds")
     e.register_host("random", 1, "uniform random integer in 0..n")

@@ -473,3 +473,38 @@ test "modules through a custom in-memory ModuleLoader run once and report module
     }
 }
 ```
+
+## 11. Natives with a range of argument counts
+
+`e.register_range(name, min_arity, max_arity, run, doc)` and `e.register_host_range(name, min_arity, max_arity, doc)`
+register a native whose accepted call argument count is `min_arity..=max_arity` inclusive. `arity` in
+`RegisteredItem` is the minimum and `max_arity` is the effective maximum. Calling a range native with fewer
+than `min_arity` or more than `max_arity` arguments is a compile-time error
+(`"wrong arity for 'NAME': expected MIN..MAX, got N"`); inside the native or `Host` op `c.args` / `args` holds
+exactly the passed arguments (`c.args.len()`). Re-registering a range native with fixed `register`/`register_host`
+resets it to fixed arity. Range arities are part of the native registry fingerprint.
+
+```blood
+namespace doc_ex_10
+
+fn sum_range_impl(mut _ctx: u64, mut call: bloodscript.Call) {
+    let total: i64 = 0
+    for i in 0..call.args.len() {
+        if call.int(i) is .Some(n) { total += n }
+    }
+    call.ret = .Int(total)
+}
+
+test "register_range allows variable argument counts" {
+    let e = bloodscript.Engine.create<u64>()
+    e.register_range("sum_range", 0, 3, sum_range_impl)
+    let s = e.compile("sum_range() + sum_range(5) + sum_range(1, 2, 3)")?
+    let h: u64 = 0
+    assert bloodscript.val_eq(e.run(s, mut h)?, .Int(11))
+    let bad = try e.compile("sum_range(1, 2, 3, 4)")
+    match bad {
+        .Ok(_) => assert false,
+        .Err(err) => assert err.msg == "wrong arity for 'sum_range': expected 0..3, got 4",
+    }
+}
+```

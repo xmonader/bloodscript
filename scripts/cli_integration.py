@@ -124,6 +124,16 @@ print(p.stdout + ":" + p.code.to_string() + ":" + p.ok.to_string())
     rc, out, err = run([WORK / "fio.bs"])
     check((rc, out) == (0, "ab\n1\nfalse\nio-caught\nproc_ok:0:true\n"), "fs and process natives", f"{rc} {out} {err}")
 
+    # Variadic print, input prompt, run argv without shell.
+    rc, out, err = run(["-e", 'print("a", 1, [2])\nprint()'])
+    check((rc, out) == (0, "a 1 [2]\n\n"), "variadic print", f"{rc} {out} {err}")
+    rc, out, err = run(["-e", 'let x = input("Your name: ")\nprint(x)'], inp="Ada\n")
+    check((rc, out) == (0, "Your name: Ada\n"), "input prompt", f"{rc} {out} {err}")
+    rc, out, err = run(["-e", 'print(run("echo", ["hi"]).stdout)'])
+    check((rc, out) == (0, "hi\n\n"), "run argv basic", f"{rc} {out} {err}")
+    rc, out, err = run(["-e", 'let r = run("echo", ["$$HOME", "$(printf BAD)", "a;b"])\nprint(r.stdout)'])
+    check((rc, out) == (0, "$HOME $(printf BAD) a;b\n\n"), "run 2-arg never uses shell", f"{rc} {out} {err}")
+
     # CLI default has no tiny step cap: loop over 2,000,000 iterations completes without --max-steps.
     rc, out, err = run(["-e", "let t = 0\nfor i in 0..2000000 { t += i }\nt"], )
     check(rc == 0 and out.strip() == str(1999999000000), "CLI unlimited default steps", f"{rc} {out} {err}")

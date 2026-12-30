@@ -82,6 +82,7 @@ struct LookupTables {
     sigs: Vec<FnSig>,
     sigs_by_name: std.SecureMap<str, u64>,
     native_arities: Vec<u64>,
+    native_max_arities: Vec<u64>,
     native_by_name: std.SecureMap<str, u64>,
     limits: Limits,
     units: Vec<FnUnit>,
@@ -921,8 +922,8 @@ fn compile_known_named_call(name: str, args: [u64], sp: Span, ast: Ast, mut code
         return
     }
     if tables.native_by_name.get_cloned(name) is .Some(ni) {
-        if args.len() != tables.native_arities[ni] {
-            fail cerr(arity_msg(name, tables.native_arities[ni], args.len()), sp)
+        if !native_arity_ok(tables.native_arities[ni], tables.native_max_arities[ni], args.len()) {
+            fail cerr(native_arity_range_msg(name, tables.native_arities[ni], tables.native_max_arities[ni], args.len()), sp)
         }
         for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
         emit_c(mut code, Op.CallNative(ni, args.len()), sp, mut c, tables, places)
@@ -2061,9 +2062,11 @@ fn fn_file_lookup(nm: str, keys: [str], vals: [str]) -> str {
 fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64, consts: [MapField], app: ScopeAppend, main_file: str = "", fn_file_keys: [str] = [], fn_file_vals: [str] = []) -> (Script, Vec<FnSig>) fails { ScriptError } {
     let native_by_name = build_native_map(natives)
     let native_arities: Vec<u64> = []
+    let native_max_arities: Vec<u64> = []
     let native_name_set = new_str_u64_map()
     for i in 0..natives.len() {
         native_arities.push(natives[i].arity)
+        native_max_arities.push(natives[i].max_arity)
         native_name_set.insert(natives[i].name.clone(), i)
     }
 
@@ -2215,7 +2218,7 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
     }
     let new_sigs: Vec<FnSig> = []
     for i in app.sigs.len()..sigs.len() { new_sigs.push(sigs[i].clone()) }
-    let tables = LookupTables { sigs: sigs, sigs_by_name: sigs_by_name, native_arities: native_arities, native_by_name: native_by_name, limits: limits, units: units, stmt_units: stmt_units, expr_units: expr_units, fn_arities: fn_arities, const_index: const_index, fn_offset: base_fn, is_scope_main: app.active, init_names: app.init_names.clone(), init_slots: app.init_slots.clone(), global_slot_count: app.global_count, folded_consts: folded_consts, script_const_names: script_const_names }
+    let tables = LookupTables { sigs: sigs, sigs_by_name: sigs_by_name, native_arities: native_arities, native_max_arities: native_max_arities, native_by_name: native_by_name, limits: limits, units: units, stmt_units: stmt_units, expr_units: expr_units, fn_arities: fn_arities, const_index: const_index, fn_offset: base_fn, is_scope_main: app.active, init_names: app.init_names.clone(), init_slots: app.init_slots.clone(), global_slot_count: app.global_count, folded_consts: folded_consts, script_const_names: script_const_names }
     let code: Vec<Instr> = app.code.clone()
     let places: Vec<PlaceSpec> = app.places.clone()
     let fns: Vec<FnInfo> = app.fns.clone()

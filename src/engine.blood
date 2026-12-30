@@ -3,6 +3,7 @@ namespace bloodscript
 pub struct RegisteredItem {
     pub name: str,
     pub arity: u64,
+    pub max_arity: u64 = 0,
     pub doc: str,
     pub kind: str,
 }
@@ -21,6 +22,7 @@ pub fn Engine.register<C>(mut e: Engine<C>, name: str, arity: u64, run: fn(mut C
     for i in 0..e.natives.len() {
         if e.natives[i].name == name {
             e.natives[i].arity = arity
+            e.natives[i].max_arity = 0
             e.natives[i].run = .Some(run)
             e.natives[i].doc = doc.clone()
             e.natives[i].is_service = false
@@ -34,6 +36,7 @@ pub fn Engine.register_host<C>(mut e: Engine<C>, name: str, arity: u64, doc: str
     for i in 0..e.natives.len() {
         if e.natives[i].name == name {
             e.natives[i].arity = arity
+            e.natives[i].max_arity = 0
             e.natives[i].run = .None
             e.natives[i].doc = doc.clone()
             e.natives[i].is_service = true
@@ -41,6 +44,36 @@ pub fn Engine.register_host<C>(mut e: Engine<C>, name: str, arity: u64, doc: str
         }
     }
     e.natives.push(Native { name: name.clone(), arity: arity, run: .None, doc: doc.clone(), is_service: true })
+}
+
+pub fn Engine.register_range<C>(mut e: Engine<C>, name: str, min_arity: u64, max_arity: u64, run: fn(mut C, mut Call) -> (), doc: str = "") {
+    let hi = if max_arity < min_arity { min_arity } else { max_arity }
+    for i in 0..e.natives.len() {
+        if e.natives[i].name == name {
+            e.natives[i].arity = min_arity
+            e.natives[i].max_arity = hi
+            e.natives[i].run = .Some(run)
+            e.natives[i].doc = doc.clone()
+            e.natives[i].is_service = false
+            return
+        }
+    }
+    e.natives.push(Native { name: name.clone(), arity: min_arity, max_arity: hi, run: .Some(run), doc: doc.clone(), is_service: false })
+}
+
+pub fn Engine.register_host_range<C>(mut e: Engine<C>, name: str, min_arity: u64, max_arity: u64, doc: str = "") {
+    let hi = if max_arity < min_arity { min_arity } else { max_arity }
+    for i in 0..e.natives.len() {
+        if e.natives[i].name == name {
+            e.natives[i].arity = min_arity
+            e.natives[i].max_arity = hi
+            e.natives[i].run = .None
+            e.natives[i].doc = doc.clone()
+            e.natives[i].is_service = true
+            return
+        }
+    }
+    e.natives.push(Native { name: name.clone(), arity: min_arity, max_arity: hi, run: .None, doc: doc.clone(), is_service: true })
 }
 
 pub fn Engine.set_const<C>(mut e: Engine<C>, name: str, v: Val) {
@@ -51,7 +84,7 @@ pub fn Engine.registered<C>(e: Engine<C>) -> Vec<RegisteredItem> {
     let out: Vec<RegisteredItem> = []
     for i in 0..e.natives.len() {
         let kind = if e.natives[i].is_service { "host" } else { "native" }
-        out.push(RegisteredItem { name: e.natives[i].name.clone(), arity: e.natives[i].arity, doc: e.natives[i].doc.clone(), kind: kind })
+        out.push(RegisteredItem { name: e.natives[i].name.clone(), arity: e.natives[i].arity, max_arity: native_max_of(e.natives[i].arity, e.natives[i].max_arity), doc: e.natives[i].doc.clone(), kind: kind })
     }
     for i in 0..e.consts.len() {
         out.push(RegisteredItem { name: e.consts[i].key.clone(), arity: 0, doc: "constant", kind: "const" })
@@ -71,6 +104,7 @@ pub fn native_registry_fp<C>(natives: [Native<C>]) -> u64 {
             h = fnv_mix(h, natives[i].name.byte(j).to_u64())
         }
         h = fnv_mix(h, natives[i].arity)
+        h = fnv_mix(h, natives[i].max_arity)
         h = fnv_mix(h, if natives[i].is_service { 7 } else { 3 })
         h = fnv_mix(h, 0xFF)
     }
@@ -81,7 +115,7 @@ pub fn native_registry_fp<C>(natives: [Native<C>]) -> u64 {
 pub fn Engine.compile<C>(e: Engine<C>, src: str) -> Script fails { ScriptError } {
     let infos: Vec<NativeInfo> = []
     for i in 0..e.natives.len() {
-        infos.push(NativeInfo { name: e.natives[i].name.clone(), arity: e.natives[i].arity })
+        infos.push(NativeInfo { name: e.natives[i].name.clone(), arity: e.natives[i].arity, max_arity: e.natives[i].max_arity })
     }
     let fp = native_registry_fp(e.natives)
     compile_script(src, infos, e.limits, fp, e.consts)?
@@ -284,7 +318,7 @@ pub fn Engine.create_scope<C>(e: Engine<C>) -> Scope {
 fn scope_native_infos<C>(e: Engine<C>) -> Vec<NativeInfo> {
     let infos: Vec<NativeInfo> = []
     for i in 0..e.natives.len() {
-        infos.push(NativeInfo { name: e.natives[i].name.clone(), arity: e.natives[i].arity })
+        infos.push(NativeInfo { name: e.natives[i].name.clone(), arity: e.natives[i].arity, max_arity: e.natives[i].max_arity })
     }
     infos
 }

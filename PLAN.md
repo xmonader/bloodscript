@@ -1096,3 +1096,12 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
 - Module `.bs` fallback: `load_module_candidates` in `src/module.blood` tries the exact import path first
   and then `path + ".bs"` when path lacks `.bs`; failure message lists both tried request paths and both
   loader error details. CLI loader error names clean and resolved tried file path.
+
+- Native range arities: `Native`/`NativeInfo` `max_arity` field (`0` = fixed exact `arity`). Added
+  `Engine.register_range` and `Engine.register_host_range` (inclusive `min_arity..max_arity`, checked at
+  compile time with message `expected MIN..MAX, got N` and included in registry fingerprint; fixed
+  `register`/`register_host` resets `max_arity` to 0). `RegisteredItem.max_arity` reports effective maximum.
+- CLI `print` arity 0..64 prints arguments separated by single spaces plus newline; `input` arity 0..1
+  writes optional prompt string to stdout without newline before reading line; `run` arity 1..2: 1 arg
+  shell command string (legacy), 2 args direct program + string array via `std.sys.command`/`std.sys.arg`
+  with no shell (errors on non-array/non-string args).

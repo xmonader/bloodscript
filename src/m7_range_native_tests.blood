@@ -1,0 +1,50 @@
+namespace bloodscript
+
+fn rn_sum(mut h: u64, mut c: Call) {
+    let _ = h
+    let total: i64 = 0
+    for i in 0..c.args.len() {
+        if c.int(i) is .Some(n) { total += n }
+    }
+    c.ret = .Int(total)
+}
+
+layer Host.RnHostLayer: Host {
+    fn call(name: str, args: [Val]) -> Val fails { ScriptError } {
+        if name == "h_args" { return .Int(args.len().to_i64()) }
+        fail ScriptError { msg: "unknown ${name}", line: 0, col: 0 }
+    }
+}
+
+test "m7 pure native with range arity accepts min..max and rejects outside" {
+    let e = Engine.create<u64>()
+    e.register_range("sum3", 1, 3, rn_sum)
+    assert run_native_int(e, "sum3(5) + sum3(1, 2) + sum3(1, 2, 3)")? == 14
+    let err1 = match try e.compile("sum3()") { .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 }, .Err(se) => se }
+    assert err1.msg == "wrong arity for 'sum3': expected 1..3, got 0" && err1.line == 1 && err1.col == 1
+    let err2 = match try e.compile("sum3(1,2,3,4)") { .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 }, .Err(se) => se }
+    assert err2.msg == "wrong arity for 'sum3': expected 1..3, got 4"
+    let e_fixed = Engine.create<u64>()
+    e_fixed.register("sum3", 1, rn_sum)
+    let s_range = e.compile("sum3(1,2)")?
+    let hf: u64 = 0
+    let mm = match try e_fixed.run(s_range, mut hf) { .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 }, .Err(se) => se }
+    assert mm.msg == "native registry mismatch"
+}
+
+fn run_native_int(e: Engine<u64>, src: str) -> i64 fails { ScriptError } {
+    let s = e.compile(src)?
+    let h: u64 = 0
+    let v = e.run(s, mut h)?
+    if v is .Int(n) { return n }
+    0
+}
+
+test "m7 host native with range arity works through run_with_host" {
+    let e = Engine.create<u64>()
+    e.register_host_range("h_args", 0, 2)
+    let s = e.compile("h_args() * 100 + h_args(1) * 10 + h_args(1, 2)")?
+    let h: u64 = 0
+    let v = provide { Host.RnHostLayer } { e.run_with_host(s, mut h)? }
+    assert val_eq(v, .Int(12))
+}
