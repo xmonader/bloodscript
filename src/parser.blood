@@ -109,6 +109,7 @@ fn expr_kind_height(p: Parser, kind: ExprKind) -> u64 {
         .While(cond, body) => max2(expr_height_at(p, cond), stmts_height(p, body)) + 1,
         .Loop(body) => stmts_height(p, body) + 1,
         .TryCatch(tb, _, cb) => max2(stmts_height(p, tb), stmts_height(p, cb)) + 1,
+        .Block(b) => stmts_height(p, b) + 1,
         _ => 1,
     }
 }
@@ -389,9 +390,7 @@ fn parse_interp(mut p: Parser, segs: [StrSeg], sp: Span) -> u64 fails { ScriptEr
     add_expr(mut p, ExprKind.Interp(ids), sp)?
 }
 
-fn parse_block(mut p: Parser) -> (Vec<u64>, Span) fails { ScriptError } {
-    let open = p_expect(mut p, TokenKind.LBrace, "'{'")?
-    p_enter(mut p)?
+fn parse_brace_body(mut p: Parser, sp: Span) -> Vec<u64> fails { ScriptError } {
     let stmts: Vec<u64> = []
     loop {
         p_skip_nl(mut p)
@@ -401,7 +400,7 @@ fn parse_block(mut p: Parser) -> (Vec<u64>, Span) fails { ScriptError } {
             break
         }
         if t.kind == TokenKind.Eof {
-            fail err_at("unclosed block: expected '}'", open.span)
+            fail err_at("unclosed block: expected '}'", sp)
         }
         stmts.push(parse_stmt(mut p)?)
         let sep = p_peek(p)
@@ -411,8 +410,44 @@ fn parse_block(mut p: Parser) -> (Vec<u64>, Span) fails { ScriptError } {
             fail err_at("expected newline or '}' after statement", sep.span)
         }
     }
+    stmts
+}
+
+fn parse_block(mut p: Parser) -> (Vec<u64>, Span) fails { ScriptError } {
+    let open = p_expect(mut p, TokenKind.LBrace, "'{'")?
+    p_enter(mut p)?
+    let stmts = parse_brace_body(mut p, open.span)?
     p_leave(mut p)
     (stmts, open.span)
+}
+
+fn skip_nl_tok(p: Parser, i: u64) -> u64 {
+    let j = i
+    while j < p.tokens.len() {
+        if p.tokens[j].kind != TokenKind.Newline { break }
+        j += 1
+    }
+    j
+}
+
+fn looks_like_closure(p: Parser) -> bool {
+    let j = skip_nl_tok(p, p.pos)
+    if j >= p.tokens.len() { return false }
+    if p.tokens[j].kind == TokenKind.FatArrow { return true }
+    loop {
+        if j >= p.tokens.len() { return false }
+        if !(p.tokens[j].kind is .Ident) { return false }
+        j += 1
+        j = skip_nl_tok(p, j)
+        if j >= p.tokens.len() { return false }
+        if p.tokens[j].kind == TokenKind.FatArrow { return true }
+        if p.tokens[j].kind == TokenKind.Comma {
+            j = skip_nl_tok(p, j + 1)
+            if j < p.tokens.len() && p.tokens[j].kind == TokenKind.FatArrow { return true }
+            continue
+        }
+        return false
+    }
 }
 
 fn parse_if_body(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
@@ -692,7 +727,11 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
         return parse_array_lit(mut p, t.span)?
     }
     if t.kind == TokenKind.LBrace {
-        return parse_closure_lit(mut p, t.span)?
+        if looks_like_closure(p) { return parse_closure_lit(mut p, t.span)? }
+        p_enter(mut p)?
+        let bs = parse_brace_body(mut p, t.span)?
+        p_leave(mut p)
+        return add_expr(mut p, ExprKind.Block(bs), t.span)?
     }
     if t.kind == TokenKind.HashBrace {
         return parse_map_lit(mut p, t.span)?

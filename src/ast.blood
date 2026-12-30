@@ -76,6 +76,7 @@ pub enum ExprKind {
     CallExpr(u64, Vec<u64>),
     Match(u64, Vec<MatchArmAst>),
     TryCatch(Vec<u64>, str, Vec<u64>),
+    Block(Vec<u64>),
 }
 
 pub struct Expr {

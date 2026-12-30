@@ -1,0 +1,7 @@
+namespace bloodscript
+
+test "brace literals without arrow are block expressions" {
+    assert val_eq(th_run("let c = 0\nlet f = { => { c += 1\nc } }\nf()")?, .Int(1))
+    assert val_eq(th_run("let x = { let a = 2\na * 3 }\nx")?, .Int(6))
+    assert val_eq(th_run("let x = { } \ntype_of(x)")?, .Text("unit"))
+}

@@ -232,6 +232,7 @@ fn free_in_expr(eid: u64, ast: Ast, ns: NameSets, mut bound: std.SecureMap<str, 
             free_in_stmts(body, ast, ns, mut bound, mut seen, mut order)
         },
         .Loop(body) => free_in_stmts(body, ast, ns, mut bound, mut seen, mut order),
+        .Block(b) => free_in_stmts(b, ast, ns, mut bound, mut seen, mut order),
         .TryCatch(tb, cn, cb) => {
             free_in_stmts(tb, ast, ns, mut bound, mut seen, mut order)
             if cn.len() > 0 { b_add(mut bound, cn) }
@@ -334,6 +335,7 @@ fn walk_units_in_expr(eid: u64, ast: Ast, parent_u: u64, mut units: Vec<FnUnit>,
             walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units)
         },
         .Loop(body) => walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+        .Block(b) => walk_units_in_stmts(b, ast, parent_u, mut units, mut stmt_units, mut expr_units),
         .TryCatch(tb, _, cb) => {
             walk_units_in_stmts(tb, ast, parent_u, mut units, mut stmt_units, mut expr_units)
             walk_units_in_stmts(cb, ast, parent_u, mut units, mut stmt_units, mut expr_units)
@@ -1074,6 +1076,9 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         .TryCatch(tb, cn, cb) => {
             compile_try_catch(tb, cn, cb, sp, ast, mut code, mut c, tables, mut places)?
         },
+        .Block(stmts) => {
+            compile_stmt_list(stmts, true, ast, mut code, mut c, tables, mut places, false)?
+        },
         .Closure(_, _) => {
             let .Some(ui) = tables.expr_units.get_cloned(eid) else {
                 fail cerr("internal closure unit missing", sp)
@@ -1338,6 +1343,7 @@ fn count_var_names_expr(eid: u64, ast: Ast, mut map: std.SecureMap<str, u64>, ad
             count_var_names_in_stmts(body, ast, mut map, add)
         },
         .Loop(body) => count_var_names_in_stmts(body, ast, mut map, add),
+        .Block(b) => count_var_names_in_stmts(b, ast, mut map, add),
         .TryCatch(tb, _, cb) => {
             count_var_names_in_stmts(tb, ast, mut map, add)
             count_var_names_in_stmts(cb, ast, mut map, add)
@@ -1392,6 +1398,7 @@ fn expr_has_loop(eid: u64, ast: Ast) -> bool {
     match ast.exprs[eid].kind {
         .While(_, _) => true,
         .Loop(_) => true,
+        .Block(b) => stmts_have_loop(b, ast),
         .TryCatch(_, _, _) => true,
         .Match(_, _) => true,
         .Closure(_, _) => false,
@@ -1595,6 +1602,7 @@ fn direct_calls_expr(eid: u64, ast: Ast, mut m: std.SecureMap<str, u64>) {
         .If(cond, tb, eb) => { direct_calls_expr(cond, ast, mut m); direct_calls_stmts(tb, ast, mut m); direct_calls_stmts(eb, ast, mut m) },
         .While(cond, body) => { direct_calls_expr(cond, ast, mut m); direct_calls_stmts(body, ast, mut m) },
         .Loop(body) => direct_calls_stmts(body, ast, mut m),
+        .Block(b) => direct_calls_stmts(b, ast, mut m),
         .TryCatch(tb, _, cb) => { direct_calls_stmts(tb, ast, mut m); direct_calls_stmts(cb, ast, mut m) },
         .Match(scr, arms) => {
             direct_calls_expr(scr, ast, mut m)
