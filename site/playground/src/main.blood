@@ -8,7 +8,12 @@ struct Out {
 }
 
 fn print(mut o: Out, mut c: bloodscript.Call) {
-    if c.args.len() == 1 { o.lines.push(bloodscript.val_display(c.args[0])) }
+    let line = ""
+    for i in 0..c.args.len() {
+        if i > 0 { line.push(" ") }
+        line.push(bloodscript.val_display(c.args[i]))
+    }
+    o.lines.push(line)
 }
 
 fn quote(mut b: std.bytes.Bytes, s: str) {
@@ -33,6 +38,8 @@ fn push_error(mut b: std.bytes.Bytes, e: bloodscript.ScriptError) {
     b.push_u64(e.line)
     b.push_str(",\"col\":")
     b.push_u64(e.col)
+    b.push_str(",\"hint\":")
+    quote(mut b, e.hint)
     b.push_str(",\"limit\":")
     b.push_str(if e.limit_error { "true" } else { "false" })
 }
@@ -40,7 +47,7 @@ fn push_error(mut b: std.bytes.Bytes, e: bloodscript.ScriptError) {
 fn evaluate(src: str) -> std.bytes.Bytes {
     let b = std.bytes.Bytes.new()
     let e = bloodscript.Engine.create<Out>()
-    e.register("print", 1, print)
+    e.register_range("print", 0, 32, print)
     let script = e.compile(src) catch { err => {
         push_error(mut b, err)
         finish(mut b, Out { lines: [] }, 0)
