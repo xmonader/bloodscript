@@ -1,0 +1,33 @@
+namespace bloodscript
+
+test "m7 throw return break continue usable as expressions" {
+    assert val_eq(run_plain(r#"try { match 1 { _ => throw "bad" } } catch (e) { e }"#)?, .Text("bad"))
+    assert run_plain_int(r#"let x = try { if true { throw 42 } else { 0 } } catch (e) { e }
+x"#)? == 42
+    assert run_plain_int("fn f(x) { let a = if x > 0 { x } else { return 0 }\n a * 2 }\nf(3)")? == 6
+    assert run_plain_int("fn f(x) { let a = if x > 0 { x } else { return 0 }\n a * 2 }\nf(-1)")? == 0
+    assert run_plain_int("fn f() { let y = return 5\n 99 }\nf()")? == 5
+    assert run_plain_int("let s = 0\nfor i in 0..5 {\n  let x = if i < 2 { continue } else { i }\n  s += x\n}\ns")? == 9
+    assert run_plain_int("let x = loop { let y = if true { break 7 } else { 1 }\n y }\nx")? == 7
+
+    let e1 = run_plain_err("let x = break")
+    assert e1.msg == "break outside loop" && e1.line == 1 && e1.col == 9
+    let e2 = run_plain_err("if true { let y = continue\n y }")
+    assert e2.msg == "continue outside loop" && e2.line == 1
+}
+
+test "m7 unit coalescing operator ?? and short circuit" {
+    assert run_plain_int(r#"let m = #{ a: 1 }
+m.get("missing") ?? 42"#)? == 42
+    assert run_plain_int(r#"let m = #{ a: 1 }
+m.get("a") ?? 42"#)? == 1
+    assert run_plain_int("0 ?? 99")? == 0
+    assert val_eq(run_plain("false ?? true")?, .Bool(false))
+    assert run_plain_int(r#"let x = 5 ?? throw "should not happen"
+x"#)? == 5
+    assert run_plain_int("let a = ()\nlet b = ()\nlet c = a ?? b ?? 7\nc")? == 7
+    assert run_plain_int(r#"fn f(m) { let x = m.get("k") ?? return 0
+ x + 1 }
+f(#{ }) + f(#{ k: 4 })"#)? == 5
+    assert run_plain_int("let x = [1,2] ?? [9]\nx.len()")? == 2
+}

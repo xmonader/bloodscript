@@ -31,7 +31,9 @@ in UTF-8 byte/codepoint order. Negative integer literals and `-92233720368547758
 
 ## Operators and precedence
 
-From lowest to highest precedence (binary operators left-associative):
+From lowest to highest precedence (binary operators left-associative; `??` right-associative):
+
+Unit coalescing `a ?? b` (lowest precedence, below `||`): evaluates `a` once; if its value is unit `()` evaluates and returns `b`, otherwise returns `a` and skips `b` entirely. Works with `return`/`throw` expressions such as `m.get("k") ?? return 0` or `?? throw "missing"`. Also `throw`, `return`, `break` and `continue` can be used in expression position wherever a value is expected (e.g. `_ => throw "bad"`); they never produce a value at runtime because they transfer control.
 
 | Precedence | Operators | Rules |
 |---|---|---|
@@ -285,7 +287,8 @@ while_stmt       ::= 'while' expr block
 label_stmt       ::= LABEL ':' ( for_stmt | while_stmt | loop_block )
 
 expr             ::= assign_expr
-assign_expr      ::= or_expr [ ( '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' ) assign_expr ]
+assign_expr      ::= coalesce_expr [ ( '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' ) assign_expr ]
+coalesce_expr    ::= or_expr [ '??' coalesce_expr ]
 or_expr          ::= and_expr { '||' and_expr }
 and_expr         ::= bitor_expr { '&&' bitor_expr }
 bitor_expr       ::= bitxor_expr { '|' bitxor_expr }

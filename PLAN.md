@@ -1081,3 +1081,10 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
   `sigs_by_name`, `native_by_name`, `fn_by_name`) before HOF and built-in dispatch. `compile_method_call`
   keeps HOF/built-in methods first, so method calls on receivers that have them are unaffected. `fn sum`
   now compiles in scripts and modules without errors.
+
+- Match arm bodies and control expressions: `parse_match_after_kw` checks `looks_like_closure_from` so
+  closure literals are arm expressions while non-closure `{ ... }` stays an arm statement block. Shared
+  `parse_control_after_kw` parses `throw`, `return`, `break`, `continue` in both statement and primary
+  expression position (expression wrapper is a single-statement block; unreachable trailing unit never
+  executes after transfer). Unit coalescing `??` lexed as `Coalesce`, `ExprKind.Coalesce`, right-associative
+  below `||`; lowered to slot temporary + `Eq` against `()` + `JumpIfFalse`/`Jump` (lhs evaluated once).

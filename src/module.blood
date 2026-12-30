@@ -75,6 +75,7 @@ fn remap_ek(k: ExprKind, eo: u64, so: u64) -> ExprKind {
         .Block(b) => ExprKind.Block(remap_u64s(b, so)),
         .Slice(t, a, b) => ExprKind.Slice(t + eo, remap_opt_u64(a, eo), remap_opt_u64(b, eo)),
         .Labeled(l, inner) => ExprKind.Labeled(l.clone(), inner + eo),
+        .Coalesce(l, r) => ExprKind.Coalesce(l + eo, r + eo),
     }
 }
 

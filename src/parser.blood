@@ -112,6 +112,7 @@ fn expr_kind_height(p: Parser, kind: ExprKind) -> u64 {
         .TryCatch(tb, _, cb) => max2(stmts_height(p, tb), stmts_height(p, cb)) + 1,
         .Block(b) => stmts_height(p, b) + 1,
         .Labeled(_, inner) => expr_height_at(p, inner) + 1,
+        .Coalesce(l, r) => max2(expr_height_at(p, l), expr_height_at(p, r)) + 1,
         .Slice(t, a, b) => {
             let ha = if a is .Some(av) { expr_height_at(p, av) } else { 0 }
             let hb = if b is .Some(bv) { expr_height_at(p, bv) } else { 0 }
@@ -214,7 +215,7 @@ fn parse_expr(mut p: Parser) -> u64 fails { ScriptError } {
 }
 
 fn parse_assign(mut p: Parser) -> u64 fails { ScriptError } {
-    let lhs = parse_or(mut p)?
+    let lhs = parse_coalesce(mut p)?
     let t = p_peek(p)
     let compound: Option<BinOp> = if t.kind == TokenKind.PlusEq {
         .Some(BinOp.Add)
@@ -250,6 +251,16 @@ fn parse_assign(mut p: Parser) -> u64 fails { ScriptError } {
         return add_expr(mut p, ExprKind.Assign(lhs, rhs, compound), t.span)?
     }
     lhs
+}
+
+fn parse_coalesce(mut p: Parser) -> u64 fails { ScriptError } {
+    let lhs = parse_or(mut p)?
+    let cur = lhs
+    if p_peek(p).kind != TokenKind.Coalesce { return cur }
+    let t = p_bump(mut p)
+    p_skip_nl(mut p)
+    let rhs = parse_coalesce(mut p)?
+    return add_expr(mut p, ExprKind.Coalesce(cur, rhs), t.span)?
 }
 
 fn parse_or(mut p: Parser) -> u64 fails { ScriptError } {
@@ -773,9 +784,59 @@ fn parse_try_after_kw(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
     add_expr(mut p, ExprKind.TryCatch(tb, cname, cb), sp)?
 }
 
+fn parse_control_after_kw(mut p: Parser, t: Token) -> u64 fails { ScriptError } {
+    if t.kind == TokenKind.Break {
+        if p_peek(p).kind is .Label(lbl_nm) {
+            let lbl_s = lbl_nm.clone()
+            let _ = p_bump(mut p)
+            let nt2 = p_peek(p)
+            if nt2.kind == TokenKind.Newline || nt2.kind == TokenKind.RBrace || nt2.kind == TokenKind.Eof || nt2.kind == TokenKind.Comma {
+                let u = add_expr(mut p, ExprKind.Unit, t.span)?
+                return add_stmt(mut p, StmtKind.BreakLabel(lbl_s, u), t.span)?
+            }
+            let bv2 = parse_expr(mut p)?
+            return add_stmt(mut p, StmtKind.BreakLabel(lbl_s, bv2), t.span)?
+        }
+        let nt = p_peek(p)
+        if nt.kind == TokenKind.Newline || nt.kind == TokenKind.RBrace || nt.kind == TokenKind.Eof {
+            let u = add_expr(mut p, ExprKind.Unit, t.span)?
+            return add_stmt(mut p, StmtKind.Break(u), t.span)?
+        }
+        let bv = parse_expr(mut p)?
+        return add_stmt(mut p, StmtKind.Break(bv), t.span)?
+    }
+    if t.kind == TokenKind.Continue {
+        if p_peek(p).kind is .Label(cl_nm) {
+            let cs = cl_nm.clone()
+            let _ = p_bump(mut p)
+            return add_stmt(mut p, StmtKind.ContinueLabel(cs), t.span)?
+        }
+        return add_stmt(mut p, StmtKind.Continue, t.span)?
+    }
+    if t.kind == TokenKind.Throw {
+        let tv = parse_expr(mut p)?
+        return add_stmt(mut p, StmtKind.Throw(tv), t.span)?
+    }
+    if t.kind == TokenKind.Return {
+        let nt = p_peek(p)
+        if nt.kind == TokenKind.Newline || nt.kind == TokenKind.RBrace || nt.kind == TokenKind.Eof {
+            let u = add_expr(mut p, ExprKind.Unit, t.span)?
+            return add_stmt(mut p, StmtKind.Return(u), t.span)?
+        }
+        let val = parse_expr(mut p)?
+        return add_stmt(mut p, StmtKind.Return(val), t.span)?
+    }
+    fail err_at("internal control statement error", t.span)
+}
+
 fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
     p_skip_nl(mut p)
     let t = p_bump(mut p)
+    if t.kind == TokenKind.Break || t.kind == TokenKind.Continue || t.kind == TokenKind.Throw || t.kind == TokenKind.Return {
+        let csid = parse_control_after_kw(mut p, t)?
+        let one_stmts: Vec<u64> = [csid]
+        return add_expr(mut p, ExprKind.Block(one_stmts), t.span)?
+    }
     if t.kind is .Int(u) {
         if u > 9223372036854775807 {
             fail err_at("integer literal out of range", t.span)
@@ -970,50 +1031,9 @@ fn parse_stmt(mut p: Parser) -> u64 fails { ScriptError } {
         if !stmt_is_loop(p, inner) { fail err_at("label must be attached to a loop", t.span) }
         return add_stmt(mut p, StmtKind.Labeled(lbl_text, inner), t.span)?
     }
-    if t.kind == TokenKind.Break {
+    if t.kind == TokenKind.Break || t.kind == TokenKind.Continue || t.kind == TokenKind.Throw || t.kind == TokenKind.Return {
         let _ = p_bump(mut p)
-        if p_peek(p).kind is .Label(lbl_nm) {
-            let lbl_s = lbl_nm.clone()
-            let _ = p_bump(mut p)
-            let nt2 = p_peek(p)
-            if nt2.kind == TokenKind.Newline || nt2.kind == TokenKind.RBrace || nt2.kind == TokenKind.Eof || nt2.kind == TokenKind.Comma {
-                let u = add_expr(mut p, ExprKind.Unit, t.span)?
-                return add_stmt(mut p, StmtKind.BreakLabel(lbl_s, u), t.span)?
-            }
-            let bv2 = parse_expr(mut p)?
-            return add_stmt(mut p, StmtKind.BreakLabel(lbl_s, bv2), t.span)?
-        }
-        let nt = p_peek(p)
-        if nt.kind == TokenKind.Newline || nt.kind == TokenKind.RBrace || nt.kind == TokenKind.Eof {
-            let u = add_expr(mut p, ExprKind.Unit, t.span)?
-            return add_stmt(mut p, StmtKind.Break(u), t.span)?
-        }
-        let bv = parse_expr(mut p)?
-        return add_stmt(mut p, StmtKind.Break(bv), t.span)?
-    }
-    if t.kind == TokenKind.Continue {
-        let _ = p_bump(mut p)
-        if p_peek(p).kind is .Label(cl_nm) {
-            let cs = cl_nm.clone()
-            let _ = p_bump(mut p)
-            return add_stmt(mut p, StmtKind.ContinueLabel(cs), t.span)?
-        }
-        return add_stmt(mut p, StmtKind.Continue, t.span)?
-    }
-    if t.kind == TokenKind.Throw {
-        let _ = p_bump(mut p)
-        let tv = parse_expr(mut p)?
-        return add_stmt(mut p, StmtKind.Throw(tv), t.span)?
-    }
-    if t.kind == TokenKind.Return {
-        let _ = p_bump(mut p)
-        let nt = p_peek(p)
-        if nt.kind == TokenKind.Newline || nt.kind == TokenKind.RBrace || nt.kind == TokenKind.Eof {
-            let u = add_expr(mut p, ExprKind.Unit, t.span)?
-            return add_stmt(mut p, StmtKind.Return(u), t.span)?
-        }
-        let val = parse_expr(mut p)?
-        return add_stmt(mut p, StmtKind.Return(val), t.span)?
+        return parse_control_after_kw(mut p, t)?
     }
     let e = parse_expr(mut p)?
     add_stmt(mut p, StmtKind.Expr(e), t.span)?

@@ -25,6 +25,7 @@ pub enum TokenKind {
     AmpEq,
     PipeEq,
     CaretEq,
+    Coalesce,
     Lt,
     Le,
     Gt,
@@ -586,6 +587,12 @@ fn lex_at_depth(src: str, start_line: u64, start_col: u64, str_depth: u64) -> Ve
         }
         if matched2 {
             tokens.push(Token { kind: kind2, span: span })
+            i += 2
+            col += 2
+            continue
+        }
+        if b == '?' && b2 == '?' {
+            tokens.push(Token { kind: TokenKind.Coalesce, span: span })
             i += 2
             col += 2
             continue

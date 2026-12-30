@@ -247,7 +247,7 @@ fn uf_expr(eid: u64, units: [FnUnit], ast: Ast, stmt_units: std.SecureMap<u64, u
             uf_id_list(args, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
         },
         .Unary(_, a) | .Field(a, _) | .Labeled(_, a) => uf_expr(a, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order),
-        .Binary(_, l, r) | .Index(l, r) | .Assign(l, r, _) => {
+        .Binary(_, l, r) | .Index(l, r) | .Assign(l, r, _) | .Coalesce(l, r) => {
             uf_expr(l, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
             uf_expr(r, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
         },
@@ -361,6 +361,10 @@ fn walk_units_in_expr(eid: u64, ast: Ast, parent_u: u64, mut units: Vec<FnUnit>,
             }
         },
         .Unary(_, a) => walk_units_in_expr(a, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+        .Coalesce(l, r) => {
+            walk_units_in_expr(l, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+            walk_units_in_expr(r, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+        },
         .Binary(_, l, r) => {
             walk_units_in_expr(l, ast, parent_u, mut units, mut stmt_units, mut expr_units)
             walk_units_in_expr(r, ast, parent_u, mut units, mut stmt_units, mut expr_units)
@@ -1210,6 +1214,24 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
             compile_expr(inner, ast, mut code, mut c, tables, mut places)?
             c.pending_label = prev_lbl
         },
+        .Coalesce(l, r) => {
+            let base_d = c.stack_depth
+            let tmp_slot = alloc_slot(mut c, tables.limits, sp)?
+            compile_expr(l, ast, mut code, mut c, tables, mut places)?
+            emit_c(mut code, Op.StoreLocal(tmp_slot), sp, mut c, tables, places)
+            emit_c(mut code, Op.LoadLocal(tmp_slot), sp, mut c, tables, places)
+            emit_c(mut code, Op.ConstUnit, sp, mut c, tables, places)
+            emit_c(mut code, Op.Eq, sp, mut c, tables, places)
+            let jf = code.len()
+            emit_c(mut code, Op.JumpIfFalse(0), sp, mut c, tables, places)
+            compile_expr(r, ast, mut code, mut c, tables, mut places)?
+            let jend = code.len()
+            emit_c(mut code, Op.Jump(0), sp, mut c, tables, places)
+            patch_target(mut code, jf, code.len())
+            emit_c(mut code, Op.LoadLocal(tmp_slot), sp, mut c, tables, places)
+            patch_target(mut code, jend, code.len())
+            c.stack_depth = base_d + 1
+        },
         .Slice(t, a, b) => {
             compile_expr(t, ast, mut code, mut c, tables, mut places)?
             if a is .Some(av) { compile_expr(av, ast, mut code, mut c, tables, mut places)? } else { emit_c(mut code, Op.ConstInt(0), sp, mut c, tables, places) }
@@ -1535,6 +1557,10 @@ fn count_var_names_expr(eid: u64, ast: Ast, mut map: std.SecureMap<str, u64>, ad
             }
         },
         .Unary(_, a) => count_var_names_expr(a, ast, mut map, add),
+        .Coalesce(l, r) => {
+            count_var_names_expr(l, ast, mut map, add)
+            count_var_names_expr(r, ast, mut map, add)
+        },
         .Binary(_, l, r) => {
             count_var_names_expr(l, ast, mut map, add)
             count_var_names_expr(r, ast, mut map, add)
@@ -1647,6 +1673,7 @@ fn expr_has_loop(eid: u64, ast: Ast) -> bool {
         .Closure(_, _) => false,
         .Unary(_, a) => expr_has_loop(a, ast),
         .Binary(_, l, r) => expr_has_loop(l, ast) || expr_has_loop(r, ast),
+        .Coalesce(l, r) => expr_has_loop(l, ast) || expr_has_loop(r, ast),
         .Assign(t, v, _) => expr_has_loop(t, ast) || expr_has_loop(v, ast),
         .Call(_, args) => exprs_have_loop(args, ast),
         .CallExpr(_, args) => exprs_have_loop(args, ast),
