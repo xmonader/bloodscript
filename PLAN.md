@@ -1126,3 +1126,18 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
   files derived independently in Python, bringing total golden examples to 33. `check_docs.py` now also
   runs every `sh`+`out` shell block via `bash -c` with built CLI on PATH (`sh` tag reserved for tested
   runnable blocks; non-run prose commands tagged `text`).
+
+### Round-7 benchmark rerun (`fib12` against `pkg/lua`)
+
+Command: `blood bench -k fib12 --samples 41 --warmup-ms 200 --min-ms 300` (and confirmation pass with
+`--samples 51`). Host load average during these runs was 20–26 from unrelated jobs on the shared machine,
+inflating absolute ns for both runtimes vs quiet-room runs and widening p95 tails; the bloodscript-to-Lua
+ratio in the same harness is the target metric:
+
+| Pass | bloodscript median ns | pkg/lua median ns | ratio (blood / lua) |
+|---|---:|---:|---:|
+| Focused pass 1 (`--samples 41`) | 223,248 | 202,456 | **1.10x** |
+| Focused pass 2 (`--samples 51`) | 443,408 | 356,443 | **1.24x** |
+
+Both focused passes meet the target `fib12` <= 1.5x of `pkg/lua`. For reference, pre-round-7 quiet-host
+numbers were 123,594 ns vs 82,099 ns (`1.51x` full suite) and 108,524 ns vs 80,593 ns (`1.35x` dedicated).
