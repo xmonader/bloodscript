@@ -17,13 +17,23 @@ work is done. License: **Apache-2.0** (see `LICENSE`).
 
 With Blood 0.0.25 (`~/.local/blood/blood`) on `PATH`, from this checkout:
 
+Install: `make install` builds a release CLI into `~/.local/bin/bloodscript` (add that directory to `PATH`).
+Run modes are `bloodscript script.bs arg1 arg2`, `bloodscript -e EXPR`, piped `bloodscript -`, or bare
+`bloodscript` for the interactive REPL (`:help`, `:vars`, `:quit`). These shell commands are run by the docs test:
+
 ```sh
-make install        # builds release CLI into ~/.local/bin/bloodscript
-bloodscript script.bs arg1 arg2
-bloodscript -e 'let a = [1, 2, 3].map({ x => x * 2 })\nprint(a)'
+bloodscript -e 'let a = [1, 2, 3].map({ x => x * 2 }); print(a)'
+bloodscript -e 'let a = [1, 2, 3]
+print(a)'
 echo 'print("hi from stdin")' | bloodscript -
-bloodscript         # interactive REPL (:help, :vars, :quit); also works piped
-bloodscript --check script.bs
+bloodscript --version
+```
+
+```out
+[2, 4, 6]
+[1, 2, 3]
+hi from stdin
+bloodscript 0.6.0
 ```
 
 Or without installing, from the repository root: `blood build bloodscript_cli.main -o .work/bloodscript`
@@ -82,7 +92,7 @@ test "embedding example in README" {
   `examples/embed/`: order-rules host embedding example. `examples/scripts/`: **30** runnable scripts
   with expected outputs computed independently in Python (`scripts/derive_examples.py`).
 - Checks: `make check` runs `blood check`, `blood lint`, `blood test`, fuzz/seed sweeps, hostile-input
-  smoke tests, CLI integration tests, all 30 golden examples, and every `blood` and `bs` block in docs
+  smoke tests, CLI integration tests, all 30 golden examples, and every `blood`, `bs` and `sh` block in docs
   in parallel waves. `make fuzz` runs larger fuzz/seed sweeps.
 - Docs: [Tutorial](docs/tutorial.md) · [Language reference & grammar](docs/language.md) ·
   [Standard library](docs/stdlib.md) · [Embedding guide](docs/embedding.md) ·

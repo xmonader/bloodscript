@@ -3,10 +3,11 @@
 
 - `blood` blocks in docs/embedding.md and README.md are extracted into standalone Blood files and run
   through `blood check` and `blood test` as a temporary workspace member (restored in `finally`).
-- `bs` blocks (each paired with an immediately following `out` block) in README.md and docs/*.md are
+- `sh` blocks (each paired with an `out` block, run via `bash -c` with built CLI on PATH) and `bs` blocks in README.md and docs/*.md are
   written under .work/ and run by the built bloodscript CLI, asserting exit code 0 and exact stdout.
 All scratch output stays under .work/doccheck/ (git-ignored).
 """
+import os
 import re
 import subprocess
 import sys
@@ -101,4 +102,37 @@ for md in md_files:
             sys.exit(1)
         bs_count += 1
 
-print(f"check_docs: {bs_count} bs+out blocks executed with exact stdout match; all doc blocks verified")
+sh_count = 0
+sh_bin_dir = member / "sh-bin"
+sh_bin_dir.mkdir(parents=True, exist_ok=True)
+sh_link = sh_bin_dir / "bloodscript"
+if sh_link.exists() or sh_link.is_symlink():
+    sh_link.unlink()
+sh_link.symlink_to(build_bin)
+sh_env = dict(os.environ)
+sh_env["PATH"] = str(sh_bin_dir) + ":" + sh_env.get("PATH", "")
+for md in md_files:
+    text = md.read_text()
+    n_sh = len(re.findall(r"```sh\n", text))
+    sh_pairs = list(re.finditer(r"```sh\n(.*?)```\n+```out\n(.*?)```", text, flags=re.S))
+    if len(sh_pairs) != n_sh:
+        print(f"check_docs: {md.name} has {n_sh} sh blocks but only {len(sh_pairs)} paired with an out block")
+        sys.exit(1)
+    for match in sh_pairs:
+        shell_src = match.group(1)
+        expected_out = match.group(2)
+        r = subprocess.run(["bash", "-c", shell_src], cwd=str(root), env=sh_env, input="", capture_output=True, text=True, timeout=60)
+        if r.returncode != 0 or r.stdout != expected_out:
+            print(f"check_docs: sh block #{sh_count} in {md.name} FAILED (rc={r.returncode})")
+            print("--- shell ---")
+            print(shell_src)
+            print("--- expected ---")
+            print(repr(expected_out))
+            print("--- actual stdout ---")
+            print(repr(r.stdout))
+            print("--- stderr ---")
+            print(r.stderr)
+            sys.exit(1)
+        sh_count += 1
+
+print(f"check_docs: {bs_count} bs+out and {sh_count} sh+out blocks executed with exact stdout match; all doc blocks verified")

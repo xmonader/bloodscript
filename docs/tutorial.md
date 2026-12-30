@@ -17,6 +17,20 @@ Run scripts in any of these ways (inline shell commands shown in prose):
 - Add `#!/usr/bin/env bloodscript` on the first line, `chmod +x hello.bs`, then run `./hello.bs`.
 - Bare `bloodscript` starts the REPL (`:help`, `:vars`, `:quit`), which also works with piped stdin.
 
+Shell mode examples (run verbatim by the docs test against a built `bloodscript`):
+
+```sh
+bloodscript -e 'print(6 * 7)'
+printf 'print("piped works")\n' | bloodscript -
+bloodscript --version
+```
+
+```out
+42
+piped works
+bloodscript 0.6.0
+```
+
 A script's last expression is its return value when embedded; the script CLI does not auto-print a file's
 last value, so scripts use `print(...)` for output. `-e` prints non-unit last values.
 

@@ -24,7 +24,7 @@ Package {
 
 From the command line:
 
-```sh
+```text
 blood pkg add github:xmonader/bloodscript --branch main   # or --tag v0.1.0 / --rev <40-hex sha>
 blood pkg lock
 ```
