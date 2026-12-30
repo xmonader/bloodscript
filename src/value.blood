@@ -7,7 +7,8 @@ pub enum Val {
     Text(str),
 }
 
-pub fn val_eq(a: Val, b: Val) -> bool {
+fn val_eq_depth(a: Val, b: Val, depth: u64) -> bool {
+    if depth > 128 { return false }
     match a {
         .Unit => b is .Unit,
         .Int(x) => b is .Int(y) && x == y,
@@ -16,12 +17,54 @@ pub fn val_eq(a: Val, b: Val) -> bool {
     }
 }
 
-pub fn val_display(v: Val) -> str {
+pub fn val_eq(a: Val, b: Val) -> bool {
+    val_eq_depth(a, b, 0)
+}
+
+fn val_display_depth(v: Val, depth: u64) -> str {
+    if depth > 128 { return "..." }
     match v {
         .Unit => "()",
         .Int(n) => "$n",
         .Bool(b) => if b { "true" } else { "false" },
         .Text(s) => s.clone(),
+    }
+}
+
+pub fn val_display(v: Val) -> str {
+    val_display_depth(v, 0)
+}
+
+pub fn val_mem(v: Val) -> u64 {
+    val_mem_depth(v, 0)
+}
+
+fn sat_add(a: u64, b: u64) -> u64 {
+    a.checked_add(b) catch { std.Overflow {} => return 4_000_000_000_000_000_000 }
+}
+
+fn val_mem_depth(v: Val, depth: u64) -> u64 {
+    if depth > 256 { return 4_000_000_000_000_000_000 }
+    match v {
+        .Unit => 32,
+        .Int(n) => 32,
+        .Bool(b) => 32,
+        .Text(s) => sat_add(32, s.len()),
+    }
+}
+
+pub fn val_within_limits(v: Val, max_string_len: u64, max_value_depth: u64) -> bool {
+    val_within_depth(v, max_string_len, max_value_depth, 0)
+}
+
+fn val_within_depth(v: Val, max_string_len: u64, max_value_depth: u64, depth: u64) -> bool {
+    if depth > max_value_depth { return false }
+    if depth > 256 { return false }
+    match v {
+        .Unit => true,
+        .Int(n) => true,
+        .Bool(b) => true,
+        .Text(s) => s.len() <= max_string_len,
     }
 }
 

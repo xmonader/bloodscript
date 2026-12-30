@@ -38,7 +38,7 @@ pub fn Engine.run<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val fails { Sc
                     fail ScriptError { msg: msg.clone(), line: sp.line, col: sp.col }
                 }
                 let ret = std.mem.replace(mut call.ret, .Unit)
-                vm.resume_host(move ret)
+                vm.resume_host(move ret, sp)?
             },
         }
     }

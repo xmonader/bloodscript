@@ -1,0 +1,70 @@
+namespace bloodscript
+
+fn native_big_string(mut _h: TestHost, mut c: Call) {
+    let s = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"
+    c.ret = .Text(s)
+}
+
+test "p1 string doubling default limits errors without abort" {
+    let err = run_plain_err("let s = \"aaaaaaaaaaaaaaaa\"\nwhile true { s = s + s }")
+    assert err.msg == "string length limit exceeded"
+    assert err.line == 2 && err.col == 20
+}
+
+test "p1 string length limit checked before concat and literal" {
+    let e = Engine.create<TestHost>()
+    e.limits.max_string_len = 100
+    e.limits.max_memory = 10_000_000
+    let err = run_err_on(e, "let a = \"123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890\"\nlet b = a + a")
+    assert err.msg == "string length limit exceeded"
+    assert err.line == 2 && err.col == 11
+    let body150 = repeat_part("a", 150, "", "")
+    let lit_err = compile_err_limits("let a = 1
+\"${body150}\"", e.limits)
+    assert lit_err.msg == "string length limit exceeded"
+    assert lit_err.line == 2 && lit_err.col == 1
+}
+
+test "p1 max_memory bounds retained strings" {
+    let e = Engine.create<TestHost>()
+    e.limits.max_string_len = 1_000_000
+    e.limits.max_memory = 2_000
+    let many_lets = repeat_part("let v = \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\"", 40, "\n", "")
+    let err = run_err_on(e, many_lets)
+    assert err.msg == "memory limit exceeded"
+    assert err.line >= 1 && err.col >= 1
+}
+
+test "p1 copying big values charges steps in proportion to size" {
+    let src_big = "let s = \"abcdefghijklmnop\"\nlet i = 0\nwhile i < 12 { s = s + s\n i += 1 }\nlet j = 0\nwhile j < 100 { let t = s\n j += 1 }"
+    let src_tiny = "let s = \"a\"\nlet i = 0\nwhile i < 1 { i += 1 }\nlet j = 0\nwhile j < 100 { let t = s\n j += 1 }"
+    let e1 = Engine.create<TestHost>()
+    e1.limits.max_steps = 30_000
+    let ok = run_err_on(e1, src_tiny)
+    assert ok.msg.contains("expected script error")
+    let err_big = run_err_on(e1, src_big)
+    assert err_big.msg == "step limit exceeded"
+}
+
+test "p1 call slot allocation counts towards memory and steps" {
+    let body = repeat_part("let local_v = 1", 500, "\n", "\nhog(n + 1)")
+    let rec_src = "fn hog(n) {\n${body}\n}\nhog(0)"
+    let e = Engine.create<TestHost>()
+    e.limits.max_memory = 40_000
+    let err = run_err_on(e, rec_src)
+    assert err.msg == "memory limit exceeded"
+    assert err.line >= 1 && err.col >= 1
+
+    let e2 = Engine.create<TestHost>()
+    e2.limits.max_steps = 5_000
+    let err2 = run_err_on(e2, rec_src)
+    assert err2.msg == "step limit exceeded"
+}
+
+test "p1 native returning oversized string rejected cleanly" {
+    let e = Engine.create<TestHost>()
+    e.register("big_str", 0, native_big_string)
+    e.limits.max_string_len = 64
+    let err = run_err_on(e, "big_str()")
+    assert err.msg.contains("string or nesting limits")
+}

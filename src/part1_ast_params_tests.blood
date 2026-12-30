@@ -49,6 +49,7 @@ test "p1 else if chain 20000 bounded with position" {
 
 fn compile_err_limits(src: str, l: Limits) -> ScriptError {
     let e = Engine.create<TestHost>()
+    e.limits = l
     let _ = e.compile(src) catch { err => return err }
     ScriptError { msg: "expected error", line: 0, col: 0 }
 }

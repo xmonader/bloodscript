@@ -149,7 +149,12 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         .Int(n) => { emit(mut code, Op.ConstInt(n), sp) },
         .Bool(b) => { emit(mut code, Op.ConstBool(b), sp) },
         .Unit => { emit(mut code, Op.ConstUnit, sp) },
-        .Str(s) => { emit(mut code, Op.ConstStr(s.clone()), sp) },
+        .Str(s) => {
+            if s.len() > tables.limits.max_string_len {
+                fail cerr("string length limit exceeded", sp)
+            }
+            emit(mut code, Op.ConstStr(s.clone()), sp)
+        },
         .Var(name) => {
             let .Some(slot) = lookup_local(c, name) else {
                 fail cerr("undefined variable '${name}'", sp)
