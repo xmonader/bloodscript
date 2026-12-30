@@ -1,0 +1,36 @@
+namespace bloodscript
+
+test "m7 unicode braced escapes decode 1 to 4 byte characters" {
+    assert val_eq(run_plain(r#""\u{41}\u{e9}\u{20ac}\u{1F600}""#)?, .Text("Aé€😀"))
+    assert val_eq(run_plain(r#""\u{1F600}\u{1f600}""#)?, .Text("😀😀"))
+    assert val_eq(run_plain("\"\n\\u{1F600}\\t\"")?, .Text("\n😀\t"))
+    assert val_eq(run_plain("\"\u{1F600}\"")?, .Text("😀")) // host raw unicode in script string still fine
+    // Inside interpolated literal text parts:
+    assert val_eq(run_plain(r#""\u{1F600}x${1 + 1}\u{21}""#)?, .Text("😀x2!"))
+    // As map key:
+    assert run_plain_int("let m = #{ \"\\u{1F600}\": 5 }\nm[\"\\u{1F600}\"]")? == 5
+    // Raw strings do not decode escapes:
+    assert val_eq(run_plain(r#"`\u{1F600}`"#)?, .Text(r#"\u{1F600}"#))
+    let err = run_plain_err("let s = \"\\u{1F600}\" + 1")
+    assert err.msg.len() > 0 && err.line == 1
+}
+
+test "m7 invalid unicode escapes are positioned errors not traps" {
+    let bads = [
+        r#""\u{}""#,
+        r#""\u{zz}""#,
+        r#""\u{110000}""#,
+        r#""\u{D800}""#,
+        r#""\u{1234567}""#,
+        r#""\u41""#,
+        r#""\u{123""#,
+    ]
+    for src in bads {
+        let err = run_plain_err(src)
+        assert err.line == 1 && err.col == 2
+        assert err.msg.contains("unicode")
+    }
+    // Second line position:
+    let e2 = run_plain_err("let ok = 1\n\"\\u{110000}\"")
+    assert e2.line == 2 && e2.col == 2
+}

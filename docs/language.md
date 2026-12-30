@@ -24,7 +24,7 @@ the newline.
 | function | `fn` declarations and closures `{ x => x * 2 }` | First-class values, stored in variables/arrays/maps and called through values. |
 | handle | Created by host functions | Opaque host object (`Val.Handle { kind, id }`), compared by identity, displayed `<Kind #id>`. |
 
-Escapes in `"..."` are `\n`, `\r`, `\t`, `\\`, `\"` and `\0` (other escapes are positioned lex errors).
+Escapes in `"..."` are `\n`, `\r`, `\t`, `\\`, `\"`, `\0` and Unicode scalar escapes `\u{HEX}` (1 to 6 hex digits, e.g. `\u{1F600}` -> `"😀"`, `\u{41}` -> `"A"`; surrogates and values above U+10FFFF are errors). Other escapes are positioned lex errors at the backslash.
 String interpolation is `$name` or `${expr}`; `$$` emits a literal `$`. Nested string interpolation is
 limited to depth 32. Strings support `+` concatenation (`string + string` only) and `< <= > >=` comparisons
 in UTF-8 byte/codepoint order. Negative integer literals and `-9223372036854775808` use unary minus.

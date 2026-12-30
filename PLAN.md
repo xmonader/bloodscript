@@ -1105,3 +1105,7 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
   writes optional prompt string to stdout without newline before reading line; `run` arity 1..2: 1 arg
   shell command string (legacy), 2 args direct program + string array via `std.sys.command`/`std.sys.arg`
   with no shell (errors on non-array/non-string args).
+
+- Unicode string escapes: `scan_string` supports `\u{1..6 hex digits}` for Unicode scalar values (rejects
+  empty/non-hex/>6 digits/unterminated braces, surrogates and > U+10FFFF) with errors at the backslash
+  line/col; advances source col by ASCII char count of the escape sequence.
