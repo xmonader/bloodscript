@@ -92,28 +92,38 @@ fn store_steps(mut root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val], mo
         .Obj(fs) => {
             if steps[sidx] is .Field(key, _) {
                 let (idx, found) = map_search(fs, key)
-                if !found || idx >= fs.len() {
-                    root = .Obj(fs)
-                    fail place_err("missing key '$key'", sp)
-                }
-                store_steps(mut fs[idx].val, steps, sidx + 1, idx_vals, move new_v)?
-                root = .Obj(fs)
-                return
-            }
-            if steps[sidx] is .At(dpos, _) {
-                if dpos < idx_vals.len() && idx_vals[dpos] is .Text(ik) {
-                    let (idx, found) = map_search(fs, ik)
-                    if !found || idx >= fs.len() {
-                        root = .Obj(fs)
-                        fail place_err("missing key '$ik'", sp)
-                    }
+                if found && idx < fs.len() {
                     store_steps(mut fs[idx].val, steps, sidx + 1, idx_vals, move new_v)?
                     root = .Obj(fs)
                     return
                 }
+                if sidx + 1 == steps.len() {
+                    let _ = map_set_in_place(mut fs, key, move new_v)
+                    root = .Obj(fs)
+                    return
+                }
+                root = .Obj(fs)
+                fail place_err("missing key '$key'", sp)
+            }
+            if steps[sidx] is .At(dpos, _) {
+                if dpos < idx_vals.len() && idx_vals[dpos] is .Text(ik) {
+                    let (idx, found) = map_search(fs, ik)
+                    if found && idx < fs.len() {
+                        store_steps(mut fs[idx].val, steps, sidx + 1, idx_vals, move new_v)?
+                        root = .Obj(fs)
+                        return
+                    }
+                    if sidx + 1 == steps.len() {
+                        let _ = map_set_in_place(mut fs, ik, move new_v)
+                        root = .Obj(fs)
+                        return
+                    }
+                    root = .Obj(fs)
+                    fail place_err("missing key '$ik'", sp)
+                }
             }
             root = .Obj(fs)
-            fail place_err("map assignment requires an existing string key", sp)
+            fail place_err("map assignment requires a string key", sp)
         },
         other => {
             root = other

@@ -619,7 +619,7 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 if val_depth_of(new_v, vm.max_value_depth + 1) + path_depth > vm.max_value_depth + 1 {
                     fail limit_script_err("value nesting limit exceeded", sp.line, sp.col)
                 }
-                check_mem_fits(vm, vmem + 64, sp)?
+                check_mem_fits(vm, vmem + 256, sp)?
                 let before_mem = val_mem(vm.frames[ti].slots[root_slot])
                 let mut_root = std.mem.replace(mut vm.frames[ti].slots[root_slot], Val.Unit)
                 place_store(mut mut_root, script.places[pid].steps, idx_vals, move new_v)? // root taken; write back below
