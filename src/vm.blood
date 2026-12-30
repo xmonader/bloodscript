@@ -512,7 +512,7 @@ fn add_values(mut vm: Vm, a: Val, b: Val, sp: Span) -> Val fails { ScriptError }
 fn place_work_cost(steps: [PlaceStep], idx_vals: [Val]) -> u64 {
     let c: u64 = 2 + steps.len() * 2
     for i in 0..steps.len() {
-        if steps[i] is .Field(k, _) { c += k.len() / 16 }
+        if steps[i] is .Field(k, _) { c += k.len() / 16 } else if steps[i] is .Method(mk, _) { c += mk.len() / 16 }
     }
     for i in 0..idx_vals.len() {
         if idx_vals[i] is .Text(k) { c += k.len() / 16 }
@@ -1210,6 +1210,13 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 let out_f = field_get_value(target, fname, sp)?
                 charge_steps(mut vm, copy_extra_steps(val_mem(out_f)), sp)?
                 push_val(mut vm, move out_f, sp)?
+            },
+            .LoadMethodField(fname) => {
+                let target = pop_val(mut vm, sp)?
+                charge_steps(mut vm, 2 + fname.len() / 16, sp)?
+                let out_mf = method_get_value(target, fname, sp)?
+                charge_steps(mut vm, copy_extra_steps(val_mem(out_mf)), sp)?
+                push_val(mut vm, move out_mf, sp)?
             },
             .LoadPlace(pid) => {
                 if pid >= script.places.len() { fail vm_err("place id out of range", sp) }

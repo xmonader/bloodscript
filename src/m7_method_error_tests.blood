@@ -1,0 +1,38 @@
+namespace bloodscript
+
+fn idx_of_sub(s: str, sub: str) -> i64 {
+    if sub.len() == 0 { return 0 }
+    if sub.len() > s.len() { return -1 }
+    let lim = s.len() - sub.len()
+    let i: u64 = 0
+    while i <= lim {
+        if s[i..i + sub.len()] == sub { return i.to_i64() }
+        i += 1
+    }
+    -1
+}
+
+test "m7 array and method typos report type has no method then suggestion" {
+    let src = "let a = [1, 2]\na.pussh(2)\n"
+    let err = match try run_plain(src) { .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 }, .Err(se) => se }
+    assert err.msg == "array has no method 'pussh'" && err.line == 2 && err.col == 3
+    assert err.hint == "did you mean 'push'?"
+    let txt = format_error_with_source(err, src)
+    let mp = idx_of_sub(txt, "array has no method 'pussh'")
+    let hp = idx_of_sub(txt, "did you mean 'push'?")
+    let tp = idx_of_sub(txt, "  at ")
+    assert mp >= 0 && hp > mp && (tp < 0 || hp < tp)
+
+    let e_lit = match try run_plain("[1,2].pussh(2)") { .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 }, .Err(se) => se }
+    assert e_lit.msg == "array has no method 'pussh'" && e_lit.hint == "did you mean 'push'?"
+
+    let es = match try run_plain("\"abc\".uppre()") { .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 }, .Err(se) => se }
+    assert es.msg == "string has no method 'uppre'" && es.hint == "did you mean 'upper'?"
+
+    // Plain field access keeps missing-key message.
+    let ef = match try run_plain("let m = #{ a: 1 }\nm.missing_field") { .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 }, .Err(se) => se }
+    assert ef.msg == "missing key 'missing_field'"
+
+    // Existing map function fields still callable via method syntax.
+    assert run_plain_int("let m = #{ go: { x => x + 1 } }\nm.go(4)")? == 5
+}

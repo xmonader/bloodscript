@@ -55,6 +55,10 @@ fn read_steps(v: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> Val fai
             }
             fail place_err("indexing requires an array, map or string", sp)
         },
+        .Method(key, _) => {
+            let mv = method_get_value(v, key, sp)?
+            return read_steps(mv, steps, sidx + 1, idx_vals)?
+        },
     }
 }
 
@@ -69,7 +73,7 @@ fn v_span_fallback(steps: [PlaceStep], sidx: u64) -> Span {
 fn step_span_at(steps: [PlaceStep], sidx: u64) -> Span {
     if sidx < steps.len() {
         match steps[sidx] {
-            .Field(_, sp) => sp,
+            .Field(_, sp) | .Method(_, sp) => sp,
             .At(_, sp) => sp,
         }
     } else {
@@ -362,6 +366,13 @@ fn place_text_steps(v: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> u
             }
             0
         },
+        .Method(key, _) => {
+            if v is .Obj(fs) {
+                let (idx, found) = map_search(fs, key)
+                if found && idx < fs.len() { return place_text_steps(fs[idx].val, steps, sidx + 1, idx_vals) }
+            }
+            0
+        },
         .At(dpos, _) => {
             if dpos >= idx_vals.len() { return 0 }
             if v is .Arr(xs) {
@@ -387,4 +398,29 @@ fn place_text_steps(v: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> u
 
 pub fn place_extra_text_steps(v: Val, steps: [PlaceStep], idx_vals: [Val]) -> u64 {
     place_text_steps(v, steps, 0, idx_vals)
+}
+
+fn method_type_label(v: Val) -> str {
+    if v is .Arr(_) { return "array" }
+    if v is .Text(_) { return "string" }
+    if v is .Int(_) { return "int" }
+    if v is .Float(_) { return "float" }
+    if v is .Bool(_) { return "bool" }
+    if v is .Unit { return "unit" }
+    if v is .Func(_) { return "function" }
+    "handle"
+}
+
+pub fn method_get_value(target: Val, key: str, sp: Span) -> Val fails { ScriptError } {
+    if target is .Obj(fs) {
+        if map_get_cloned(fs, key) is .Some(out) { return out }
+        let me = place_err("map has no method '${key}'", sp)
+        let mh = map_keys_hint(fs, key)
+        me.hint = if mh.len() > 0 { mh } else { did_you_mean_for(key, all_method_names()) }
+        fail me
+    }
+    let tlabel = method_type_label(target)
+    let me2 = place_err("${tlabel} has no method '${key}'", sp)
+    me2.hint = did_you_mean_for(key, all_method_names())
+    fail me2
 }

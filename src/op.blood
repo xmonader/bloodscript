@@ -3,6 +3,7 @@ namespace bloodscript
 pub enum PlaceStep {
     Field(str, Span),
     At(u64, Span),
+    Method(str, Span),
 }
 
 pub struct PlaceSpec {
@@ -49,6 +50,7 @@ pub enum Op {
     MakeMap(Vec<str>),
     LoadIndex,
     LoadField(str),
+    LoadMethodField(str),
     LoadPlace(u64),
     LoadPlaceKeep(u64),
     StorePlace(u64),

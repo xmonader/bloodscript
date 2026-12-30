@@ -527,6 +527,7 @@ pub fn limit_script_err(msg: str, line: u64, col: u64) -> ScriptError {
 
 pub fn ScriptError.display(e: ScriptError) -> str {
     let out: str = if e.file.len() > 0 { "${e.file}:${e.line}:${e.col}: ${e.msg}" } else { "line ${e.line}, col ${e.col}: ${e.msg}" }
+    if e.hint.len() > 0 { out.push("\n  ${e.hint}") }
     for i in 0..e.trace.len() {
         let t = e.trace[i]
         if t.file.len() > 0 {
@@ -535,6 +536,5 @@ pub fn ScriptError.display(e: ScriptError) -> str {
             out.push("\n  at ${t.name} (line ${t.line}, col ${t.col})")
         }
     }
-    if e.hint.len() > 0 { out.push("\n  ${e.hint}") }
     out
 }

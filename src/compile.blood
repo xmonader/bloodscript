@@ -488,7 +488,7 @@ fn op_stack_delta(op: Op, tables: LookupTables, places: [PlaceSpec]) -> i64 {
         .LocalCmpJump(_, _, _, _) => 0,
         .ToInt => 0,
         .ToFloat => 0,
-        .LoadField(_) => 0,
+        .LoadField(_) | .LoadMethodField(_) => 0,
         .ArrLen => 0,
         .CallScript(fi) => {
             if fi < tables.fn_arities.len() { 1 - tables.fn_arities[fi].to_i64() } else { 0 }
@@ -1019,6 +1019,18 @@ fn compile_field_get_code(target: u64, fname: str, sp: Span, ast: Ast, mut code:
     }
 }
 
+fn compile_method_get_code(target: u64, fname: str, sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    if build_place(target, ast, c) is .Some(pb) {
+        compile_dyn_indices(pb, ast, mut code, mut c, tables, mut places)?
+        pb.steps.push(PlaceStep.Method(fname.clone(), sp))
+        let pid = add_place_spec(move pb, mut places)
+        emit_c(mut code, Op.LoadPlace(pid), sp, mut c, tables, places)
+    } else {
+        compile_expr(target, ast, mut code, mut c, tables, mut places)?
+        emit_c(mut code, Op.LoadMethodField(fname.clone()), sp, mut c, tables, places)
+    }
+}
+
 fn emit_make_closure(ui: u64, sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
     let srcs: Vec<u64> = []
     for i in 0..tables.units[ui].captures.len() {
@@ -1071,7 +1083,7 @@ fn compile_method_call(target: u64, mname: str, args: [u64], sp: Span, ast: Ast,
         return
     }
     // No named method: treat `target.mname(args)` as calling the field function value `target.mname` with `args`.
-    compile_field_get_code(target, mname, sp, ast, mut code, mut c, tables, mut places)?
+    compile_method_get_code(target, mname, sp, ast, mut code, mut c, tables, mut places)?
     for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
     emit_c(mut code, Op.CallValue(args.len()), sp, mut c, tables, places)
 }
@@ -1917,6 +1929,7 @@ fn op_h(h: u64, op: Op) -> u64 {
         .MakeMap(keys) => strs_hash(mix_h(h, 36), keys),
         .LoadIndex => mix_h(h, 37),
         .LoadField(s) => hash_str_h(mix_h(h, 38), s),
+        .LoadMethodField(s) => hash_str_h(mix_h(h, 77), s),
         .LoadPlace(a) => mix_h(mix_h(h, 39), a),
         .LoadPlaceKeep(a) => mix_h(mix_h(h, 40), a),
         .StorePlace(a) => mix_h(mix_h(h, 41), a),

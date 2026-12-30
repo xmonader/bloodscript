@@ -86,6 +86,7 @@ pub fn format_error_with_source(e: ScriptError, src: str) -> str {
             out.push("\n${pad}^")
         }
     }
+    if e.hint.len() > 0 { out.push("\n  ${e.hint}") }
     for i in 0..e.trace.len() {
         let t = e.trace[i]
         if t.file.len() > 0 {
@@ -94,6 +95,5 @@ pub fn format_error_with_source(e: ScriptError, src: str) -> str {
             out.push("\n  at ${t.name} (line ${t.line}, col ${t.col})")
         }
     }
-    if e.hint.len() > 0 { out.push("\n  ${e.hint}") }
     out
 }

@@ -1109,3 +1109,10 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
 - Unicode string escapes: `scan_string` supports `\u{1..6 hex digits}` for Unicode scalar values (rejects
   empty/non-hex/>6 digits/unterminated braces, surrogates and > U+10FFFF) with errors at the backslash
   line/col; advances source col by ASCII char count of the escape sequence.
+
+- Method lookup errors: `PlaceStep.Method` and `Op.LoadMethodField` used by method fallback lookup;
+  `method_get_value` returns existing map fields as before, and on missing method names reports
+  `"array has no method 'x'"` / `"string has no method 'x'"` / `"map has no method 'x'"` (type label via
+  `method_type_label`) with `hint` suggestion (`did_you_mean_for` over method names, or map keys then
+  method names). Plain field access errors are unchanged. `display()` and `format_error_with_source`
+  now print `hint` before stack trace frames.
