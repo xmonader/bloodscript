@@ -52,6 +52,7 @@ pub enum ExprKind {
     Index(u64, u64),
     Field(u64, str),
     Interp(Vec<u64>),
+    Method(u64, str, Vec<u64>),
 }
 
 pub struct Expr {

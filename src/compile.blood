@@ -127,6 +127,10 @@ fn collect_in_expr(eid: u64, ast: Ast, mut defs: Vec<FnDef>, sp: Span) fails { S
             collect_in_expr(ix, ast, mut defs, sp)?
         },
         .Field(t, _) => collect_in_expr(t, ast, mut defs, sp)?,
+        .Method(r, _, args) => {
+            collect_in_expr(r, ast, mut defs, sp)?
+            for i in 0..args.len() { collect_in_expr(args[i], ast, mut defs, sp)? }
+        },
         .If(cond, tb, eb) => {
             collect_in_expr(cond, ast, mut defs, sp)?
             collect_in_stmts(tb, ast, mut defs)?
@@ -156,6 +160,10 @@ fn op_stack_delta(op: Op, tables: LookupTables, places: [PlaceSpec]) -> i64 {
         .MakeArray(n) => 1 - n.to_i64(),
         .MakeMap(keys) => 1 - keys.len().to_i64(),
         .Interp(n) => 1 - n.to_i64(),
+        .CallBuiltinPlace(_, pid, argc) => {
+            if pid < places.len() { 1 - places[pid].n_indices.to_i64() - argc.to_i64() } else { 0 }
+        },
+        .CallBuiltinValue(_, argc) => 0 - argc.to_i64(),
         .LoadPlace(pid) => {
             if pid < places.len() { 1 - places[pid].n_indices.to_i64() } else { 0 }
         },
@@ -422,6 +430,76 @@ fn compile_jump_stmt(is_break: bool, sp: Span, mut code: Vec<Instr>, mut c: CSta
     c.stack_depth = saved_sd
 }
 
+
+fn compile_user_or_native_call(name: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    if args.len() > tables.limits.max_args {
+        fail cerr("too many call arguments (limit ${tables.limits.max_args})", sp)
+    }
+    if tables.sigs_by_name.get_cloned(name) is .Some(si) {
+        if args.len() != tables.sigs[si].arity {
+            fail cerr(arity_msg(name, tables.sigs[si].arity, args.len()), sp)
+        }
+        for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
+        emit_c(mut code, Op.CallScript(si + 1), sp, mut c, tables, places)
+        return
+    }
+    if tables.native_by_name.get_cloned(name) is .Some(ni) {
+        if args.len() != tables.native_arities[ni] {
+            fail cerr(arity_msg(name, tables.native_arities[ni], args.len()), sp)
+        }
+        for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
+        emit_c(mut code, Op.CallNative(ni, args.len()), sp, mut c, tables, places)
+        return
+    }
+    fail cerr("unknown function '${name}'", sp)
+}
+
+fn compile_free_call(name: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    if builtin_by_name(name) is .Some(bid) {
+        if !builtin_args_ok(bid, args.len()) {
+            fail cerr(arity_msg(name, builtin_want_total(bid), args.len()), sp)
+        }
+        if args.len() > 0 {
+            if build_place(args[0], ast, c) is .Some(pb) {
+                compile_dyn_indices(pb, ast, mut code, mut c, tables, mut places)?
+                let pid = add_place_spec(move pb, mut places)
+                for i in 1..args.len() {
+                    compile_expr(args[i], ast, mut code, mut c, tables, mut places)?
+                }
+                emit_c(mut code, Op.CallBuiltinPlace(bid, pid, args.len() - 1), sp, mut c, tables, places)
+                return
+            }
+        }
+        for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
+        if args.len() == 0 { fail cerr("builtin requires an argument", sp) }
+        emit_c(mut code, Op.CallBuiltinValue(bid, args.len() - 1), sp, mut c, tables, places)
+        return
+    }
+    compile_user_or_native_call(name, args, sp, ast, mut code, mut c, tables, mut places)?
+}
+
+fn compile_method_call(target: u64, mname: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    if builtin_by_name(mname) is .Some(bid) {
+        if !builtin_args_ok(bid, args.len() + 1) {
+            fail cerr(arity_msg(mname, builtin_want_total(bid), args.len() + 1), sp)
+        }
+        if build_place(target, ast, c) is .Some(pb) {
+            compile_dyn_indices(pb, ast, mut code, mut c, tables, mut places)?
+            let pid = add_place_spec(move pb, mut places)
+            for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
+            emit_c(mut code, Op.CallBuiltinPlace(bid, pid, args.len()), sp, mut c, tables, places)
+        } else {
+            compile_expr(target, ast, mut code, mut c, tables, mut places)?
+            for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
+            emit_c(mut code, Op.CallBuiltinValue(bid, args.len()), sp, mut c, tables, places)
+        }
+        return
+    }
+    let combined: Vec<u64> = [target]
+    for i in 0..args.len() { combined.push(args[i]) }
+    compile_user_or_native_call(mname, combined, sp, ast, mut code, mut c, tables, mut places)?
+}
+
 fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
     if eid >= ast.exprs.len() { fail cerr("internal AST error", Span { line: 1, col: 1 }) }
     let sp = ast.exprs[eid].span
@@ -567,36 +645,10 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
             emit_c(mut code, Op.Interp(parts.len()), sp, mut c, tables, places)
         },
         .Call(name, args) => {
-            if name == "to_int" || name == "to_float" {
-                if args.len() != 1 {
-                    fail cerr(arity_msg(name, 1, args.len()), sp)
-                }
-                compile_expr(args[0], ast, mut code, mut c, tables, mut places)?
-                if name == "to_int" { emit_c(mut code, Op.ToInt, sp, mut c, tables, places) } else { emit_c(mut code, Op.ToFloat, sp, mut c, tables, places) }
-                return
-            }
-            if args.len() > tables.limits.max_args {
-                fail cerr("too many call arguments (limit ${tables.limits.max_args})", sp)
-            }
-            if tables.sigs_by_name.get_cloned(name) is .Some(si) {
-                if args.len() != tables.sigs[si].arity {
-                    fail cerr(arity_msg(name, tables.sigs[si].arity, args.len()), sp)
-                }
-                for i in 0..args.len() {
-                    compile_expr(args[i], ast, mut code, mut c, tables, mut places)?
-                }
-                emit_c(mut code, Op.CallScript(si + 1), sp, mut c, tables, places)
-            } else if tables.native_by_name.get_cloned(name) is .Some(ni) {
-                if args.len() != tables.native_arities[ni] {
-                    fail cerr(arity_msg(name, tables.native_arities[ni], args.len()), sp)
-                }
-                for i in 0..args.len() {
-                    compile_expr(args[i], ast, mut code, mut c, tables, mut places)?
-                }
-                emit_c(mut code, Op.CallNative(ni, args.len()), sp, mut c, tables, places)
-            } else {
-                fail cerr("unknown function '${name}'", sp)
-            }
+            compile_free_call(name, args, sp, ast, mut code, mut c, tables, mut places)?
+        },
+        .Method(target, mname, args) => {
+            compile_method_call(target, mname, args, sp, ast, mut code, mut c, tables, mut places)?
         },
         .If(cond, tb, eb) => {
             let cond_sp = ast.exprs[cond].span

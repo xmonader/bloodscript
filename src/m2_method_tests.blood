@@ -1,0 +1,92 @@
+namespace bloodscript
+
+test "len push and method calls by reference on places" {
+    assert run_plain_int("\"abc\".len()")? == 3
+    assert run_plain_int("let s = \"abc\"\ns.len()")? == 3
+    assert run_plain_int("let a = [1, 2]\na.push(3)\na.len()")? == 3
+    assert run_plain_int("let a = [1, 2]\na.push(3)\na[2]")? == 3
+    assert run_plain_int("len([4, 5, 6])")? == 3
+    assert run_plain_int("let m = #{ a: 1, b: 2 }\nm.len()")? == 2
+    // prompt examples: m.items.push(1) changes nested array in map
+    assert run_plain_int("let m = #{ items: [10] }\nm.items.push(20)\nm.items[1] + m.items.len()")? == 22
+    // nested array element receiver place
+    assert run_plain_int("let a = [[1], [2]]\na[0].push(9)\na[0].len() * 10 + a[1].len()")? == 21
+    // string push method appends in place
+    assert val_eq(run_plain("let s = \"ab\"\ns.push(\"cd\")\ns")?, .Text("abcd"))
+    // non-place receiver works on temporary
+    assert run_plain_int("[1, 2].len()")? == 2
+}
+
+test "copy semantics with push by reference" {
+    assert run_plain_int("let a = [1]\nlet b = a\nb.push(2)\na.len() * 10 + b.len()")? == 12
+    assert run_plain_int("let m = #{ items: [1] }\nlet n = m\nn.items.push(2)\nm.items.len() * 10 + n.items.len()")? == 12
+}
+
+test "pop insert remove array and map" {
+    assert run_plain_int("let a = [1, 2, 3]\nlet l = a.pop()\nl * 10 + a.len()")? == 32
+    let ep = run_plain_err("let a = []\na.pop()")
+    assert ep.msg == "pop on empty array" && ep.line == 2 && ep.col == 3
+
+    assert run_plain_int("let a = [1, 3]\na.insert(1, 99)\na[1] * 10 + a.len()")? == 993
+    assert run_plain_int("let a = [1]\na.insert(1, 5)\na[1]")? == 5
+    let ei = run_plain_err("let a = [1]\na.insert(5, 9)")
+    assert ei.msg == "insert index out of range" && ei.line == 2 && ei.col == 3
+
+    assert run_plain_int("let m = #{}\nm.insert(\"new\", 42)\nm.new")? == 42
+    assert run_plain_int("let m = #{ a: 1 }\nm.insert(\"a\", 7)\nm.len() * 10 + m.a")? == 17
+    let ek = run_plain_err("let m = #{}\nm.insert(5, 1)")
+    assert ek.msg == "map keys must be strings"
+
+    assert run_plain_int("let a = [10, 20]\nlet r = a.remove(0)\nr + a[0] + a.len()")? == 31
+    assert run_plain_int("let m = #{ k: 9 }\nlet r = m.remove(\"k\")\nr + m.len()")? == 9
+    let em = run_plain_err("let m = #{ a: 1 }\nm.remove(\"gone\")")
+    assert em.msg == "missing key 'gone'" && em.line == 2 && em.col == 3
+}
+
+test "contains keys values to_string type_of" {
+    assert run_plain_bool("[1, 2, 3].contains(2)")?
+    assert run_plain_bool("![1, 2].contains(5)")?
+    assert run_plain_bool("#{ a: 1 }.contains(\"a\")")?
+    assert run_plain_bool("\"hello world\".contains(\"lo wo\")")?
+    let kv = run_plain("let m = #{ b: 20, a: 10 }\nlet ks = m.keys()\nlet vs = m.values()\n[ks[0], ks[1], vs[0], vs[1]]")?
+    assert val_eq(kv, Val.Arr([Val.Text("a"), Val.Text("b"), Val.Int(10), Val.Int(20)]))
+    assert run_plain_int("let m = #{ a: 10 }\nlet vs = m.values()\nvs[0] = 99\nm.a")? == 10
+    assert val_eq(run_plain("let n = 42\nn.to_string()")?, .Text("42"))
+    assert val_eq(run_plain("let a = [1, 2]\na.to_string()")?, .Text("[1, 2]"))
+    assert val_eq(run_plain("type_of(1)")?, .Text("int"))
+    assert val_eq(run_plain("type_of(1.5)")?, .Text("float"))
+    assert val_eq(run_plain("\"s\".type_of()")?, .Text("string"))
+    assert val_eq(run_plain("type_of(true)")?, .Text("bool"))
+    assert val_eq(run_plain("type_of(())")?, .Text("unit"))
+    assert val_eq(run_plain("type_of([])")?, .Text("array"))
+    assert val_eq(run_plain("type_of(#{})")?, .Text("map"))
+    assert val_eq(run_plain("(3.9).to_int()")?, .Int(3))
+}
+
+test "method errors and arity checked with positions" {
+    let e1 = compile_err_limits("let a = [1]\na.frobnicate(2)", Limits.default())
+    assert e1.msg.contains("frobnicate") && e1.line == 2 && e1.col == 3
+    let e2 = compile_err_limits("let a = [1]\na.push(1, 2)", Limits.default())
+    assert e2.msg == "wrong arity for 'push': expected 2, got 3" && e2.line == 2 && e2.col == 3
+    let e3 = run_plain_err("let x = 5\nx.push(1)")
+    assert e3.line == 2
+}
+
+test "builtin memory limits and balanced push/pop memory accounting" {
+    let e = Engine.create<TestHost>()
+    e.limits.max_memory = 10_000
+    e.limits.max_steps = 5_000_000
+    let err = run_err_on(e, "let a = []\nlet i = 0\nwhile true {\n a.push(i)\n i += 1\n}")
+    assert err.msg == "memory limit exceeded"
+
+    let e2 = Engine.create<TestHost>()
+    e2.limits.max_memory = 20_000
+    e2.limits.max_steps = 10_000_000
+    assert run_plain_int_on(e2, "let a = []\nlet i = 0\nwhile i < 20000 {\n a.push(i)\n a.pop()\n i += 1\n}\na.len()")? == 0
+
+    // string push length limit checked before concat
+    let e3 = Engine.create<TestHost>()
+    e3.limits.max_string_len = 5
+    let err3 = run_err_on(e3, "let s = \"abc\"\ns.push(\"def\")")
+    assert err3.msg == "string length limit exceeded"
+}

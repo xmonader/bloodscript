@@ -22,6 +22,7 @@ pub struct Vm {
     max_string_len: u64,
     max_value_depth: u64,
     mem_bytes: u64,
+    limits: Limits,
 }
 
 fn vm_err(msg: str, sp: Span) -> ScriptError {
@@ -33,7 +34,7 @@ pub fn Vm.create(limits: Limits, script: Script) -> Vm {
     let start = if script.fns.len() > 0 { script.fns[0].start } else { 0 }
     let init_slots = slots.len()
     let frames: Vec<Frame> = [Frame { fn_index: 0, ip: start, slots: slots, stack: [] }]
-    Vm { frames: frames, steps: 0, max_steps: limits.max_steps, max_call_depth: limits.max_call_depth, max_memory: limits.max_memory, max_string_len: limits.max_string_len, max_value_depth: limits.max_value_depth, mem_bytes: init_slots * 32 }
+    Vm { frames: frames, steps: 0, max_steps: limits.max_steps, max_call_depth: limits.max_call_depth, max_memory: limits.max_memory, max_string_len: limits.max_string_len, max_value_depth: limits.max_value_depth, mem_bytes: init_slots * 32, limits: limits }
 }
 
 pub fn Vm.resume_host(mut vm: Vm, move v: Val, sp: Span) fails { ScriptError } {
@@ -537,6 +538,46 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 while vm.frames[ti].stack.len() > target {
                     let _ = pop_val(mut vm, sp)?
                 }
+            },
+            .CallBuiltinPlace(bid, pid, argc) => {
+                if pid >= script.places.len() { fail vm_err("place id out of range", sp) }
+                let root_slot = script.places[pid].root_slot
+                let nix = script.places[pid].n_indices
+                if root_slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
+                if argc > vm.frames[ti].stack.len() || nix > vm.frames[ti].stack.len() - argc {
+                    fail vm_err("builtin stack underflow", sp)
+                }
+                let bargs = pop_vec_in_order(mut vm, argc, sp)?
+                let idx_vals = pop_vec_in_order(mut vm, nix, sp)?
+                let headroom = if vm.max_memory > vm.mem_bytes { vm.max_memory - vm.mem_bytes } else { 0 }
+                let before_root_mem = val_mem(vm.frames[ti].slots[root_slot])
+                let root_holder = std.mem.replace(mut vm.frames[ti].slots[root_slot], Val.Unit)
+                let recv_leaf = place_take(mut root_holder, script.places[pid].steps, idx_vals)?
+                let lims = vm.limits
+                let (ret_v, new_leaf) = run_builtin(bid, move recv_leaf, mut bargs, lims, headroom, sp)?
+                place_store(mut root_holder, script.places[pid].steps, idx_vals, move new_leaf)?
+                vm.frames[ti].slots[root_slot] = root_holder
+                let after_root_mem = val_mem(vm.frames[ti].slots[root_slot])
+                if after_root_mem > before_root_mem {
+                    vm.mem_bytes += after_root_mem - before_root_mem
+                } else {
+                    release_mem(mut vm, before_root_mem - after_root_mem)
+                }
+                let rmem = val_mem(ret_v)
+                charge_steps(mut vm, 1 + rmem / 64, sp)?
+                push_val(mut vm, move ret_v, sp)?
+            },
+            .CallBuiltinValue(bid, argc) => {
+                if argc + 1 > vm.frames[ti].stack.len() { fail vm_err("builtin stack underflow", sp) }
+                let bargs = pop_vec_in_order(mut vm, argc, sp)?
+                let recv = pop_val(mut vm, sp)?
+                let headroom = if vm.max_memory > vm.mem_bytes { vm.max_memory - vm.mem_bytes } else { 0 }
+                let lims = vm.limits
+                let (ret_v, _unused_recv) = run_builtin(bid, move recv, mut bargs, lims, headroom, sp)?
+                let _ = _unused_recv
+                let rmem = val_mem(ret_v)
+                charge_steps(mut vm, 1 + rmem / 64, sp)?
+                push_val(mut vm, move ret_v, sp)?
             },
             .Return => {
                 let ret = if vm.frames[ti].stack.len() > 0 { pop_val(mut vm, sp)? } else { Val.Unit }

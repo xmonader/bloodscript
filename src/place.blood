@@ -152,3 +152,51 @@ pub fn field_get_value(target: Val, key: str, sp: Span) -> Val fails { ScriptErr
     }
     fail place_err("field access requires a map", sp)
 }
+
+fn take_steps(mut root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> Val fails { ScriptError } {
+    if sidx >= steps.len() { return std.mem.replace(mut root, Val.Unit) }
+    let sp = step_span_at(steps, sidx)
+    if sidx > 1024 { fail place_err("place path too deep", sp) }
+    match move std.mem.replace(mut root, Val.Unit) {
+        .Arr(xs) => {
+            if steps[sidx] is .At(dpos, _) {
+                if dpos >= idx_vals.len() { root = .Arr(xs); fail place_err("index operand missing", sp) }
+                let u = step_index(idx_vals[dpos], sp)?
+                if u >= xs.len() { root = .Arr(xs); fail place_err("index out of range", sp) }
+                let out = take_steps(mut xs[u], steps, sidx + 1, idx_vals)?
+                root = .Arr(xs)
+                return out
+            }
+            root = .Arr(xs)
+            fail place_err("field access on array requires map", sp)
+        },
+        .Obj(fs) => {
+            if steps[sidx] is .Field(key, _) {
+                let (idx, found) = map_search(fs, key)
+                if !found || idx >= fs.len() { root = .Obj(fs); fail place_err("missing key '$key'", sp) }
+                let out = take_steps(mut fs[idx].val, steps, sidx + 1, idx_vals)?
+                root = .Obj(fs)
+                return out
+            }
+            if steps[sidx] is .At(dpos, _) {
+                if dpos < idx_vals.len() && idx_vals[dpos] is .Text(ik) {
+                    let (idx, found) = map_search(fs, ik)
+                    if !found || idx >= fs.len() { root = .Obj(fs); fail place_err("missing key '$ik'", sp) }
+                    let out = take_steps(mut fs[idx].val, steps, sidx + 1, idx_vals)?
+                    root = .Obj(fs)
+                    return out
+                }
+            }
+            root = .Obj(fs)
+            fail place_err("map field access requires string key", sp)
+        },
+        other => {
+            root = other
+            fail place_err("method receiver path is not a container", sp)
+        },
+    }
+}
+
+pub fn place_take(mut root: Val, steps: [PlaceStep], idx_vals: [Val]) -> Val fails { ScriptError } {
+    take_steps(mut root, steps, 0, idx_vals)?
+}

@@ -87,6 +87,7 @@ fn expr_kind_height(p: Parser, kind: ExprKind) -> u64 {
         },
         .Index(t, ix) => max2(expr_height_at(p, t), expr_height_at(p, ix)) + 1,
         .Field(t, _) => expr_height_at(p, t) + 1,
+        .Method(r, _, args) => max2(expr_height_at(p, r), args_height(p, args)) + 1,
         .If(cond, tb, eb) => {
             let t = max2(expr_height_at(p, cond), stmts_height(p, tb))
             max2(t, stmts_height(p, eb)) + 1
@@ -442,7 +443,13 @@ fn parse_postfix(mut p: Parser) -> u64 fails { ScriptError } {
         } else if t.kind == TokenKind.Dot {
             let _ = p_bump(mut p)
             let (fname, fspan) = p_ident(mut p)?
-            base = add_expr(mut p, ExprKind.Field(base, fname), fspan)?
+            if p_is(p, TokenKind.LParen) {
+                let _ = p_bump(mut p)
+                let margs = parse_expr_list(mut p)?
+                base = add_expr(mut p, ExprKind.Method(base, fname, margs), fspan)?
+            } else {
+                base = add_expr(mut p, ExprKind.Field(base, fname), fspan)?
+            }
         } else {
             break
         }
