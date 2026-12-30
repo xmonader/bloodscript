@@ -1,0 +1,62 @@
+namespace embedspike
+
+pub enum Dyn {
+    Unit,
+    Int(i64),
+    Arr(Vec<Dyn>),
+    Obj(Vec<Field>),
+}
+
+pub struct Field {
+    pub key: str,
+    pub val: Dyn,
+}
+
+pub enum Step {
+    At(u64),
+    Key(str),
+}
+
+fn store(mut root: Dyn, path: [Step], i: u64, move x: Dyn) -> bool {
+    if i == path.len() {
+        root = x
+        return true
+    }
+    // `match` cannot mutate a payload: take the container out, edit it, put it back.
+    let done = false
+    match move std.mem.replace(mut root, .Unit) {
+        .Arr(xs) => {
+            if path[i] is .At(n) {
+                if n < xs.len() { done = store(mut xs[n], path, i + 1, move x) }
+            }
+            root = .Arr(xs)
+        },
+        .Obj(fs) => {
+            if path[i] is .Key(k) {
+                if fs.find_index({ f => f.key == k }) is .Some(j) {
+                    done = store(mut fs[j].val, path, i + 1, move x)
+                }
+            }
+            root = .Obj(fs)
+        },
+        other => { root = other },
+    }
+    done
+}
+
+fn at(v: Dyn, i: u64) -> i64 {
+    if v is .Obj(fs) {
+        if fs[0].val is .Arr(xs) {
+            if xs[i] is .Int(n) { return n }
+        }
+    }
+    -1
+}
+
+test "F nested in-place store with value semantics" {
+    let a: Dyn = .Obj([Field { key: "b", val: .Arr([.Int(1), .Int(2), .Int(3)]) }])
+    let copy = a.clone()
+    assert store(mut a, [.Key("b"), .At(2)], 0, .Int(9))
+    assert at(a, 2) == 9
+    assert at(copy, 2) == 3
+}

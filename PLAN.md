@@ -1,0 +1,137 @@
+# bloodscript: plan
+
+An embeddable, sandboxed, dynamically typed scripting language for Blood programs, in the spirit of
+Rhai: easy to embed, safe on untrusted scripts, familiar to someone who writes the host language.
+Target: Blood 0.0.25, pure Blood, `caps: []`, no FFI.
+
+## Why, given `pkg/lua` and `bloodscm`
+
+`pkg/lua` already gives Blood a sandboxed script VM. bloodscript is worth building only for what it lacks:
+
+- Blood-flavoured syntax, real `i64` integers (Lua 5.1 has only `f64`), and no `nil`-on-typo surprises.
+- Host functions registered on the engine with mutable access to host state, not one string-dispatched `Host.call`.
+- Value semantics: no aliasing between script values and no garbage collector.
+- Script errors with line and column.
+
+## What it looks like
+
+```
+fn discount(order) {
+    if order.total > 100 { 0.1 } else { 0.0 }
+}
+
+let order = #{ id: 7, total: 0, lines: [40, 75] }
+for n in order.lines { order.total += n }
+
+let big = order.lines.filter({ x => x > 50 })
+try {
+    charge(order.id, order.total)        // host function
+} catch (e) {
+    log("order ${order.id} failed: $e")
+}
+discount(order)                          // last expression is the result
+```
+
+Host side:
+
+```blood
+let e = Engine.create<App>()
+e.register("charge", 2, charge)          // fn charge(mut app: App, mut c: Call)
+let script = e.compile(src)?             // unknown functions are refused here
+let v = e.run(script, mut app)?
+```
+
+## Language, v1
+
+| Area | Decision |
+|---|---|
+| Types | unit, bool, `i64`, `f64`, string, array, object map, function, host handle |
+| Syntax | Blood-like: newline-terminated, `"$x ${e}"`, `{ x => ... }` closures, `#{ }` maps |
+| Statements | `let`, `const`, `fn`, `if`, `while`, `loop`, `for in`, `match` on literals, `break`, `continue`, `return`, `throw`, `try/catch` |
+| Assignment | copies. `let b = a` then changing `b` leaves `a` alone |
+| Closures | capture **by value** when created |
+| Methods | `x.f(y)` is `f(x, y)`, with `x` passed by reference so `push` can change it |
+| Arithmetic | checked; overflow and division by zero are catchable script errors, never a Blood trap |
+| Not in v1 | classes, coroutines, `eval`, script modules, custom operators, bigint |
+
+Capture by value differs from Rhai, which turns captured variables into shared ones. It is what makes
+reference cycles impossible, and so what lets us have no GC. A closure cannot be used as a mutable counter.
+
+## Architecture
+
+    source -> lexer -> parser (AST with spans) -> compiler (slots, native ids) -> bytecode -> VM
+
+- **Bytecode stack VM** with its own frame stack. Script recursion never uses the host stack, which
+  Blood does not protect with tail calls.
+- **Locals are resolved to slots** and natives to an index at compile time; no name lookup at run time.
+- **Moves on last use:** the compiler moves a local instead of copying it when it is not read again,
+  because copying arrays is the main cost of value semantics.
+- **The VM is resumable:** its core returns `Done(value)` or `HostCall(name, args)`. One interpreter
+  then serves both kinds of host function below.
+- **Limits:** steps, call depth, memory, string and array size, parser nesting. Exceeding one ends
+  the script and cannot be caught by it.
+
+| File | Holds |
+|---|---|
+| `src/value.blood` | `Val`, conversions, equality, display |
+| `src/lexer.blood`, `src/ast.blood`, `src/parser.blood` | front end |
+| `src/compile.blood`, `src/op.blood` | slots, captures, bytecode |
+| `src/vm.blood`, `src/limits.blood` | execution and budgets |
+| `src/engine.blood` | public API, registration |
+| `src/lib_*.blood` | built-in string, array, map and math functions |
+| `cli/` | separate workspace member: run a file, `-e`, REPL. The library stays `caps: []` |
+
+## Embedding: what Blood allows
+
+Rhai's API rests on storing capturing closures and on trait objects. Blood has neither, so the API had
+to differ. `spikes/embedding` holds the probes; all 6 tests pass on 0.0.25.
+
+| Probe | Result | Used for |
+|---|---|---|
+| Stored `fn(mut C, mut Call)` | works | **Main API.** Host state travels in `C` instead of being captured |
+| Same, returning `Result` | refused: the result is assumed to borrow from the arguments | so natives write `c.ret` / `c.err` |
+| `service Host` | works | **Second API**, for host functions that do I/O: a stored `fn` cannot have `needs` |
+| Capturing closure passed down each call | works | not used; would fix one closure per run |
+| Trait-based argument conversion | works | typed argument helpers |
+| Engine generic over a host value type | works | not used; it makes every type generic |
+| Nested in-place store in owned values | works by take, edit, put back | `a.b[2] = x` without copying the containers |
+
+Consequences:
+
+- Rhai's `register_fn("add", |a: i64, b: i64| a + b)` is **not possible**. A native reads its own arguments:
+  `let .Some(n) = c.int(0) else { return }`, where `c.int` records the type error.
+- Host objects stay in `C`; scripts hold a `Handle { kind, id }`.
+- In v1 a native cannot call back into a script. `map`, `filter` and `sort` are therefore implemented
+  by the VM, not as natives.
+
+## Milestones
+
+Each ends with `blood check`, `blood lint` and `blood test` clean.
+
+1. **Walking skeleton.** Integers, strings, `let`, `if`, `while`, `fn`, calls, one registered native,
+   step limit, CLI running a file. Proves the whole path, including the resumable VM.
+2. **Values.** Floats, arrays, maps, nested assignment, `for`, interpolation, methods by reference.
+   Benchmark here: if copying dominates, add move-on-last-use now rather than later.
+3. **Control and errors.** Closures, `match`, `throw`/`try`, spans in every error, stack traces.
+4. **Embedding.** `Host` service, handles, argument helpers, calling a script function from the host,
+   reusing a compiled script, persistent scope.
+5. **Hardening.** All limits; fuzz the lexer, parser and compiler (`blood test --fuzz`) with the rule
+   that no input may trap; hostile scripts for memory and time.
+6. **Library and docs.** Built-ins, REPL, golden example programs as in `bloodscm`, a guide, and
+   benchmarks against `pkg/lua`.
+
+Later: script modules, optional optimiser passes, `lsp`.
+
+## Risks
+
+- **Copy cost** is the largest unknown; nothing has been measured. Fallback: copy-on-write for large arrays.
+- **Traps:** a Blood trap in the interpreter kills the host. All script arithmetic, indexing and
+  string slicing must use checked forms; the fuzzing in milestone 5 checks this.
+- **Map keys from untrusted input:** `std.Map` is open to hash flooding. Use `std.SecureMap` or a
+  sorted vector; decide by benchmark in milestone 2.
+- **Blood is pre-1.0** and breaks compatibility. Pin `toolchain: "0.0.25"`.
+
+## Decisions made
+
+1. Syntax is Blood-like, not Rhai-compatible.
+2. Closures capture by value; there is no garbage collector.

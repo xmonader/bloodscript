@@ -1,0 +1,98 @@
+namespace embedspike
+
+pub enum Val {
+    Unit,
+    Int(i64),
+    Text(str),
+}
+
+// The native ABI: arguments in, result or error written back.
+pub struct Call {
+    pub args: Vec<Val>,
+    pub ret: Val,
+    pub err: Option<str>,
+}
+
+pub struct ScriptErr {
+    pub msg: str,
+}
+
+// A: registry of capture-free function pointers over a host context C
+pub struct Native<C> {
+    pub name: str,
+    pub arity: u64,
+    pub run: fn(mut C, mut Call) -> (),
+}
+
+pub struct Engine<C> {
+    pub fns: Vec<Native<C>>,
+}
+
+pub fn Engine.create<C>() -> Engine<C> {
+    Engine { fns: [] }
+}
+
+pub fn Engine.register<C>(mut e: Engine<C>, name: str, arity: u64, run: fn(mut C, mut Call) -> ()) {
+    e.fns.push(Native { name: name.clone(), arity: arity, run: run })
+}
+
+pub fn Engine.invoke<C>(e: Engine<C>, mut ctx: C, name: str, move args: Vec<Val>) -> Val fails { ScriptErr } {
+    for f in e.fns {
+        if f.name == name && f.arity == args.len() {
+            let run = f.run
+            let call = Call { args: args, ret: .Unit, err: .None }
+            run(mut ctx, mut call)
+            if call.err is .Some(m) { fail ScriptErr { msg: m.clone() } }
+            return call.ret
+        }
+    }
+    fail ScriptErr { msg: "function not found: $name" }
+}
+
+// B: host as a service
+pub service Host {
+    fn call(name: str, args: [Val]) -> Val fails { ScriptErr };
+}
+
+pub fn drive_service() -> Val needs { Host } fails { ScriptErr } {
+    Host.call("add", [Val.Int(2), Val.Int(3)])?
+}
+
+// C: second-class capturing closure threaded through the interpreter
+pub fn drive_closure<E>(host: (str, [Val]) -> Val fails E, depth: u64) -> Val fails E {
+    if depth > 0 {
+        return drive_closure<E>(host, depth - 1)?
+    }
+    host("add", [Val.Int(2), Val.Int(3)])?
+}
+
+// D: typed conversion through traits
+pub trait FromVal {
+    fn from_val(v: Val) -> Option<Self>;
+}
+
+impl FromVal for i64 {
+    fn from_val(v: Val) -> Option<i64> {
+        match v {
+            .Int(n) => .Some(n),
+            _ => .None,
+        }
+    }
+}
+
+pub fn arg<T: FromVal>(args: [Val], i: u64) -> T fails { ScriptErr } {
+    if i < args.len() {
+        if T.from_val(args[i]) is .Some(x) { return x }
+    }
+    fail ScriptErr { msg: "argument $i has the wrong type" }
+}
+
+// E: engine generic over a host-chosen opaque payload type
+pub enum GVal<X> {
+    Int(i64),
+    Host(X),
+}
+
+pub struct GEngine<C, X> {
+    pub fns: Vec<fn(mut C, [GVal<X>]) -> Result<GVal<X>, ScriptErr>>,
+}

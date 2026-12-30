@@ -1,0 +1,75 @@
+namespace embedspike
+
+struct App {
+    hits: u64,
+}
+
+fn native_hit(mut a: App, mut c: Call) {
+    a.hits += 1
+    if c.args[0] is .Int(n) {
+        c.ret = .Int(n + 1)
+    } else {
+        c.err = .Some("expected int")
+    }
+}
+
+test "A registry with host context" {
+    let e = Engine.create<App>()
+    e.register("hit", 1, native_hit)
+    e.register("lit", 0, { mut a: App, mut c: Call => c.ret = .Int(7) })
+    let app = App { hits: 0 }
+    let v = e.invoke(mut app, "hit", [Val.Int(41)])?
+    assert v is .Int(42)
+    assert app.hits == 1
+    let w = e.invoke(mut app, "lit", [])?
+    assert w is .Int(7)
+}
+
+layer Host.Adder: Host {
+    fn call(name: str, args: [Val]) -> Val fails { ScriptErr } {
+        if args[0] is .Int(a) {
+            if args[1] is .Int(b) { return Val.Int(a + b) }
+        }
+        fail ScriptErr { msg: "bad args" }
+    }
+}
+
+test "B host service" {
+    provide { Host.Adder } {
+        assert drive_service()? is .Int(5)
+    }
+}
+
+fn fallible(n: i64) -> Val fails { ScriptErr } {
+    if n < 0 { fail ScriptErr { msg: "negative" } }
+    Val.Int(n)
+}
+
+test "C capturing closure" {
+    let base: i64 = 100
+    let v = drive_closure<ScriptErr>({ name, args => fallible(base)? }, 3)?
+    assert v is .Int(100)
+}
+
+test "D typed args" {
+    let n: i64 = arg<i64>([Val.Int(9)], 0)?
+    assert n == 9
+}
+
+struct Point {
+    x: i64,
+}
+
+fn make_point(mut a: App, args: [GVal<Point>]) -> Result<GVal<Point>, ScriptErr> {
+    a.hits += 1
+    .Ok(GVal.Host(Point { x: 5 }))
+}
+
+test "E opaque host payload" {
+    let e: GEngine<App, Point> = GEngine { fns: [] }
+    e.fns.push(make_point)
+    let app = App { hits: 0 }
+    let run = e.fns[0]
+    let r = run(mut app, [])
+    assert r.is_ok()
+}
