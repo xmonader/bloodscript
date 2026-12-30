@@ -1,0 +1,30 @@
+namespace bloodscript
+
+test "p3 inclusive range ending at i64 MAX runs three times without overflow" {
+    assert run_plain_int("let c = 0\nfor i in 9223372036854775805..=9223372036854775807 { c += 1 }\nc")? == 3
+    assert run_plain_int("let last = 0\nfor i in 9223372036854775805..=9223372036854775807 { last = i }\nlast")? == 9223372036854775807
+    assert run_plain_int("let c = 0\nfor i in 9223372036854775806..9223372036854775807 { c += 1 }\nc")? == 1
+    assert run_plain_int("let c = 0\nfor i in -9223372036854775808..=-9223372036854775806 { c += 1 }\nc")? == 3
+}
+
+test "p3 loop as expression and break value" {
+    assert run_plain("let x = loop { break }\nx")? is .Unit
+    assert run_plain_int("let x = loop { break 42 }\nx")? == 42
+    assert run_plain_int("let x = loop { let a = 1\n if a == 1 { break a + 41 }\n 0 }\nx")? == 42
+    let s1 = run_plain(r#"let c = true
+let x = loop {
+  if c { break "yes" }
+  break "no"
+}
+x"#)?
+    assert val_eq(s1, .Text("yes"))
+    let s2 = run_plain(r#"let c = false
+let x = loop {
+  if c { break "yes" }
+  break "no"
+}
+x"#)?
+    assert val_eq(s2, .Text("no"))
+    assert run_plain_int("let c = 0\nlet x = loop { c += 1\n if c < 3 { continue }\n break c * 10 }\nx")? == 30
+    assert run_plain_int("let x = loop { if true { break } }\n1")? == 1
+}

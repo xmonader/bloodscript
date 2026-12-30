@@ -9,6 +9,7 @@ struct LoopCtx {
     base_stack: u64,
     breaks: Vec<u64>,
     continues: Vec<u64>,
+    res_slot: u64,
 }
 
 struct FnDef {
@@ -93,8 +94,7 @@ fn collect_in_stmts(stmts: [u64], ast: Ast, mut defs: Vec<FnDef>) fails { Script
                 collect_in_expr(e, ast, mut defs, sp)?
                 collect_in_stmts(body, ast, mut defs)?
             },
-            .Loop(body) => collect_in_stmts(body, ast, mut defs)?,
-            .Break => (),
+            .Break(e) => collect_in_expr(e, ast, mut defs, sp)?,
             .Continue => (),
         }
     }
@@ -142,6 +142,7 @@ fn collect_in_expr(eid: u64, ast: Ast, mut defs: Vec<FnDef>, sp: Span) fails { S
             collect_in_expr(cond, ast, mut defs, sp)?
             collect_in_stmts(body, ast, mut defs)?
         },
+        .Loop(body) => collect_in_stmts(body, ast, mut defs)?,
         _ => (),
     }
 }
@@ -202,6 +203,17 @@ fn patch_target(mut code: Vec<Instr>, idx: u64, target: u64) {
             .JumpIfFalse(_) => code[idx].op = Op.JumpIfFalse(target),
             .JumpIfTrue(_) => code[idx].op = Op.JumpIfTrue(target),
             _ => code[idx].op = Op.Jump(target),
+        }
+    }
+}
+
+fn patch_range_end(mut code: Vec<Instr>, idx: u64, target: u64) {
+    if idx < code.len() {
+        if code[idx].op is .ForRangeNext {
+            match code[idx].op {
+                .ForRangeNext(a, b, ls, _) => code[idx].op = Op.ForRangeNext(a, b, ls, target),
+                _ => (),
+            }
         }
     }
 }
@@ -322,17 +334,32 @@ fn compile_while(cond: u64, body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr
     let cond_sp = ast.exprs[cond].span
     let start = code.len()
     let loop_base = c.stack_depth
+    let res_slot = alloc_slot(mut c, tables.limits, sp)?
     compile_expr(cond, ast, mut code, mut c, tables, mut places)?
     let jf = code.len()
     emit_c(mut code, Op.JumpIfFalse(0), cond_sp, mut c, tables, places)
-    c.loops.push(LoopCtx { base_stack: loop_base, breaks: [], continues: [] })
+    c.loops.push(LoopCtx { base_stack: loop_base, breaks: [], continues: [], res_slot: res_slot })
     compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     c.stack_depth = loop_base
     emit_c(mut code, Op.Jump(start), sp, mut c, tables, places)
     let end_lbl = code.len()
     patch_target(mut code, jf, end_lbl)
     finish_loops_at(mut code, mut c, end_lbl, start)
-    emit_c(mut code, Op.ConstUnit, sp, mut c, tables, places)
+    emit_c(mut code, Op.LoadLocal(res_slot), sp, mut c, tables, places)
+    c.stack_depth = loop_base + 1
+}
+
+fn compile_loop_expr(body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    let loop_base = c.stack_depth
+    let loop_start = code.len()
+    let res_slot = alloc_slot(mut c, tables.limits, sp)?
+    c.loops.push(LoopCtx { base_stack: loop_base, breaks: [], continues: [], res_slot: res_slot })
+    compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
+    c.stack_depth = loop_base
+    emit_c(mut code, Op.Jump(loop_start), sp, mut c, tables, places)
+    let end_lbl = code.len()
+    finish_loops_at(mut code, mut c, end_lbl, loop_start)
+    emit_c(mut code, Op.LoadLocal(res_slot), sp, mut c, tables, places)
     c.stack_depth = loop_base + 1
 }
 
@@ -345,27 +372,26 @@ fn compile_for_range(vname: str, start_e: u64, end_e: u64, inclusive: bool, body
     let var_slot = alloc_slot(mut c, tables.limits, sp)?
     compile_expr(start_e, ast, mut code, mut c, tables, mut places)?
     emit_c(mut code, Op.StoreLocal(var_slot), sp, mut c, tables, places)
+    let res_slot = alloc_slot(mut c, tables.limits, sp)?
     let loop_start = code.len()
     emit_c(mut code, Op.LoadLocal(var_slot), sp, mut c, tables, places)
     emit_c(mut code, Op.LoadLocal(end_slot), sp, mut c, tables, places)
     if inclusive { emit_c(mut code, Op.Le, sp, mut c, tables, places) } else { emit_c(mut code, Op.Lt, sp, mut c, tables, places) }
     let jf = code.len()
     emit_c(mut code, Op.JumpIfFalse(0), sp, mut c, tables, places)
-    c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [] })
+    c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [], res_slot: res_slot })
     declare_local(mut c, vname, var_slot, tables.limits, sp)?
     compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     leave_scope(mut c, saved_outer)
     let inc_target = code.len()
     c.stack_depth = base_stack
-    emit_c(mut code, Op.LoadLocal(var_slot), sp, mut c, tables, places)
-    emit_c(mut code, Op.ConstInt(1), sp, mut c, tables, places)
-    emit_c(mut code, Op.Add, sp, mut c, tables, places)
-    emit_c(mut code, Op.StoreLocal(var_slot), sp, mut c, tables, places)
-    emit_c(mut code, Op.Jump(loop_start), sp, mut c, tables, places)
+    emit_c(mut code, Op.ForRangeNext(var_slot, end_slot, loop_start, 0), sp, mut c, tables, places)
     let end_lbl = code.len()
     patch_target(mut code, jf, end_lbl)
+    patch_range_end(mut code, inc_target, end_lbl)
     finish_loops_at(mut code, mut c, end_lbl, inc_target)
-    c.stack_depth = base_stack
+    emit_c(mut code, Op.LoadLocal(res_slot), sp, mut c, tables, places)
+    c.stack_depth = base_stack + 1
 }
 
 fn compile_for_arr(vname: str, arr_e: u64, body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
@@ -378,15 +404,15 @@ fn compile_for_arr(vname: str, arr_e: u64, body: [u64], sp: Span, ast: Ast, mut 
     emit_c(mut code, Op.ConstInt(0), sp, mut c, tables, places)
     emit_c(mut code, Op.StoreLocal(idx_slot), sp, mut c, tables, places)
     let var_slot = alloc_slot(mut c, tables.limits, sp)?
+    let res_slot = alloc_slot(mut c, tables.limits, sp)?
     let loop_start = code.len()
     emit_c(mut code, Op.LoadLocal(idx_slot), sp, mut c, tables, places)
     emit_c(mut code, Op.ArrLenSlot(arr_slot), sp, mut c, tables, places)
     emit_c(mut code, Op.Lt, sp, mut c, tables, places)
     let jf = code.len()
     emit_c(mut code, Op.JumpIfFalse(0), sp, mut c, tables, places)
-    c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [] })
+    c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [], res_slot: res_slot })
     declare_local(mut c, vname, var_slot, tables.limits, sp)?
-    // Bind loop variable for this iteration: x = arr[idx]
     emit_c(mut code, Op.SlotIndexGet(arr_slot, idx_slot), sp, mut c, tables, places)
     emit_c(mut code, Op.StoreLocal(var_slot), sp, mut c, tables, places)
     compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
@@ -401,35 +427,28 @@ fn compile_for_arr(vname: str, arr_e: u64, body: [u64], sp: Span, ast: Ast, mut 
     let end_lbl = code.len()
     patch_target(mut code, jf, end_lbl)
     finish_loops_at(mut code, mut c, end_lbl, inc_target)
-    c.stack_depth = base_stack
+    emit_c(mut code, Op.LoadLocal(res_slot), sp, mut c, tables, places)
+    c.stack_depth = base_stack + 1
 }
 
-fn compile_loop_stmt(body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
-    let base_stack = c.stack_depth
-    let loop_start = code.len()
-    c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [] })
-    compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
-    c.stack_depth = base_stack
-    emit_c(mut code, Op.Jump(loop_start), sp, mut c, tables, places)
-    let end_lbl = code.len()
-    finish_loops_at(mut code, mut c, end_lbl, loop_start)
-    c.stack_depth = base_stack
-}
-
-fn compile_jump_stmt(is_break: bool, sp: Span, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, places: [PlaceSpec]) fails { ScriptError } {
+fn compile_jump_stmt(is_break: bool, val_eid: u64, sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
     if c.loops.len() == 0 {
         if is_break { fail cerr("break outside loop", sp) } else { fail cerr("continue outside loop", sp) }
     }
     let li = c.loops.len() - 1
     let base = c.loops[li].base_stack
     let saved_sd = c.stack_depth
+    if is_break {
+        compile_expr(val_eid, ast, mut code, mut c, tables, mut places)?
+        let rs = c.loops[li].res_slot
+        emit_c(mut code, Op.StoreLocal(rs), sp, mut c, tables, places)
+    }
     emit_c(mut code, Op.DropTo(base), sp, mut c, tables, places)
     let ji = code.len()
     emit(mut code, Op.Jump(0), sp)
     if is_break { c.loops[li].breaks.push(ji) } else { c.loops[li].continues.push(ji) }
     c.stack_depth = saved_sd
 }
-
 
 fn compile_assign_inner(target: u64, val: u64, cop: Option<BinOp>, want_val: bool, sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
     if ast.exprs[target].kind is .Var(vname) {
@@ -679,6 +698,9 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         .While(cond, body) => {
             compile_while(cond, body, sp, ast, mut code, mut c, tables, mut places)?
         },
+        .Loop(body) => {
+            compile_loop_expr(body, sp, ast, mut code, mut c, tables, mut places)?
+        },
     }
 }
 
@@ -752,14 +774,19 @@ fn compile_stmt(sid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
             emit_c(mut code, Op.Return, sp, mut c, tables, places)
         },
         .ForRange(vname, s, e, incl, body) => {
+            let bsd = c.stack_depth
             compile_for_range(vname, s, e, incl, body, sp, ast, mut code, mut c, tables, mut places)?
+            emit_c(mut code, Op.Pop, sp, mut c, tables, places)
+            c.stack_depth = bsd
         },
         .ForArr(vname, it, body) => {
+            let bsd = c.stack_depth
             compile_for_arr(vname, it, body, sp, ast, mut code, mut c, tables, mut places)?
+            emit_c(mut code, Op.Pop, sp, mut c, tables, places)
+            c.stack_depth = bsd
         },
-        .Loop(body) => compile_loop_stmt(body, sp, ast, mut code, mut c, tables, mut places)?,
-        .Break => compile_jump_stmt(true, sp, mut code, mut c, tables, places)?,
-        .Continue => compile_jump_stmt(false, sp, mut code, mut c, tables, places)?,
+        .Break(bv) => compile_jump_stmt(true, bv, sp, ast, mut code, mut c, tables, mut places)?,
+        .Continue => compile_jump_stmt(false, 0, sp, ast, mut code, mut c, tables, mut places)?,
     }
 }
 
@@ -807,6 +834,7 @@ fn count_var_names_expr(eid: u64, ast: Ast, mut map: std.SecureMap<str, u64>, ad
             count_var_names_expr(cond, ast, mut map, add)
             count_var_names_in_stmts(body, ast, mut map, add)
         },
+        .Loop(body) => count_var_names_in_stmts(body, ast, mut map, add),
         _ => (),
     }
 }
@@ -829,8 +857,7 @@ fn count_var_names_in_stmts(stmts: [u64], ast: Ast, mut map: std.SecureMap<str, 
                 count_var_names_expr(e, ast, mut map, add)
                 count_var_names_in_stmts(body, ast, mut map, add)
             },
-            .Loop(body) => count_var_names_in_stmts(body, ast, mut map, add),
-            .Break => (),
+            .Break(bv) => count_var_names_expr(bv, ast, mut map, add),
             .Continue => (),
         }
     }
@@ -848,6 +875,7 @@ fn expr_has_loop(eid: u64, ast: Ast) -> bool {
     if eid >= ast.exprs.len() { return false }
     match ast.exprs[eid].kind {
         .While(_, _) => true,
+        .Loop(_) => true,
         .Unary(_, a) => expr_has_loop(a, ast),
         .Binary(_, l, r) => expr_has_loop(l, ast) || expr_has_loop(r, ast),
         .Assign(t, v, _) => expr_has_loop(t, ast) || expr_has_loop(v, ast),
@@ -881,12 +909,11 @@ fn stmt_has_loop(sid: u64, ast: Ast) -> bool {
     match ast.stmts[sid].kind {
         .ForArr(_, _, _) => true,
         .ForRange(_, _, _, _, _) => true,
-        .Loop(_) => true,
         .Let(_, e) => expr_has_loop(e, ast),
         .Expr(e) => expr_has_loop(e, ast),
         .Return(e) => expr_has_loop(e, ast),
         .Fn(_, _, _, _) => false,
-        .Break => false,
+        .Break(bv) => expr_has_loop(bv, ast),
         .Continue => false,
     }
 }

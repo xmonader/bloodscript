@@ -670,6 +670,24 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 let arr = pop_val(mut vm, sp)?
                 push_val(mut vm, move index_get_value(arr, ix, sp)?, sp)?
             },
+            .ForRangeNext(is, es, loop_start, end_target) => {
+                if is >= vm.frames[ti].slots.len() || es >= vm.frames[ti].slots.len() {
+                    fail vm_err("range loop slot out of range", sp)
+                }
+                if vm.frames[ti].slots[is] is .Int(iv) && vm.frames[ti].slots[es] is .Int(_) {
+                    if iv == std.i64.MAX {
+                        if end_target >= script.code.len() { fail vm_err("range end target out of range", sp) }
+                        vm.frames[ti].ip = end_target
+                    } else {
+                        let nxt = iv + 1
+                        vm.frames[ti].slots[is] = Val.Int(nxt)
+                        if loop_start >= script.code.len() { fail vm_err("range loop target out of range", sp) }
+                        vm.frames[ti].ip = loop_start
+                    }
+                } else {
+                    fail vm_err("range loop bounds must be integers", sp)
+                }
+            },
             .DropTo(target) => {
                 if vm.frames[ti].stack.len() < target { fail vm_err("stack underflow on loop control jump", sp) }
                 while vm.frames[ti].stack.len() > target {

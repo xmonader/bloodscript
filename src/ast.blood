@@ -53,6 +53,7 @@ pub enum ExprKind {
     Field(u64, str),
     Interp(Vec<u64>),
     Method(u64, str, Vec<u64>),
+    Loop(Vec<u64>),
 }
 
 pub struct Expr {
@@ -68,8 +69,7 @@ pub enum StmtKind {
     Return(u64),
     ForArr(str, u64, Vec<u64>),
     ForRange(str, u64, u64, bool, Vec<u64>),
-    Loop(Vec<u64>),
-    Break,
+    Break(u64),
     Continue,
 }
 

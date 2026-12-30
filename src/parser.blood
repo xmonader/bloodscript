@@ -93,6 +93,7 @@ fn expr_kind_height(p: Parser, kind: ExprKind) -> u64 {
             max2(t, stmts_height(p, eb)) + 1
         },
         .While(cond, body) => max2(expr_height_at(p, cond), stmts_height(p, body)) + 1,
+        .Loop(body) => stmts_height(p, body) + 1,
         _ => 1,
     }
 }
@@ -105,8 +106,7 @@ fn stmt_kind_height(p: Parser, kind: StmtKind) -> u64 {
         .Fn(_, _, _, body) => stmts_height(p, body) + 1,
         .ForArr(_, e, body) => max2(expr_height_at(p, e), stmts_height(p, body)) + 1,
         .ForRange(_, s, e, _, body) => max2(max2(expr_height_at(p, s), expr_height_at(p, e)), stmts_height(p, body)) + 1,
-        .Loop(body) => stmts_height(p, body) + 1,
-        .Break => 1,
+        .Break(e) => expr_height_at(p, e) + 1,
         .Continue => 1,
     }
 }
@@ -497,6 +497,10 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
     if t.kind == TokenKind.If {
         return parse_if_body(mut p, t.span)?
     }
+    if t.kind == TokenKind.Loop {
+        let (body, _) = parse_block(mut p)?
+        return add_expr(mut p, ExprKind.Loop(body), t.span)?
+    }
     fail err_at("expected expression", t.span)
 }
 
@@ -561,14 +565,16 @@ fn parse_stmt(mut p: Parser) -> u64 fails { ScriptError } {
     if t.kind == TokenKind.For {
         return parse_for_stmt(mut p, t)?
     }
-    if t.kind == TokenKind.Loop {
-        let _ = p_bump(mut p)
-        let (body, _) = parse_block(mut p)?
-        return add_stmt(mut p, StmtKind.Loop(body), t.span)?
-    }
+
     if t.kind == TokenKind.Break {
         let _ = p_bump(mut p)
-        return add_stmt(mut p, StmtKind.Break, t.span)?
+        let nt = p_peek(p)
+        if nt.kind == TokenKind.Newline || nt.kind == TokenKind.RBrace || nt.kind == TokenKind.Eof {
+            let u = add_expr(mut p, ExprKind.Unit, t.span)?
+            return add_stmt(mut p, StmtKind.Break(u), t.span)?
+        }
+        let bv = parse_expr(mut p)?
+        return add_stmt(mut p, StmtKind.Break(bv), t.span)?
     }
     if t.kind == TokenKind.Continue {
         let _ = p_bump(mut p)

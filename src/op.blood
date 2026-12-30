@@ -55,6 +55,7 @@ pub enum Op {
     ArrLen,
     IndexGet,
     DropTo(u64),
+    ForRangeNext(u64, u64, u64, u64),
     CallBuiltinPlace(u64, u64, u64),
     CallBuiltinValue(u64, u64),
     Return,

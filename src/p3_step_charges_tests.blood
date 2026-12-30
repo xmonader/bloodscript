@@ -26,7 +26,7 @@ test "p3 contains equality keys values work charged before loops" {
 
     // string equality on long strings
     let sbody = repeat_part("abcdefghijklmnop", 12, "", "") // 192 bytes
-    let src2 = "let a = \"${sbody}\"\nlet b = a\nfor i in 0..800 { a == b }"
+    let src2 = "let a = \"${sbody}\"\nlet b = a\nfor i in 0..1500 { a == b }"
     let e2 = Engine.create<TestHost>()
     e2.limits.max_steps = 20_000
     assert run_err_on(e2, src2).msg == "step limit exceeded"
