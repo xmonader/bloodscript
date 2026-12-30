@@ -1,5 +1,72 @@
 namespace bloodscript_cli
 
-pub fn main() -> u8 {
+@derive(Copy)
+struct CliHost {
+    calls: u64,
+}
+
+enum CliMode {
+    File(str),
+    Expr(str),
+}
+
+priv fn usage_error(msg: str) -> bloodscript.ScriptError {
+    bloodscript.ScriptError { msg: msg.clone(), line: 0, col: 0 }
+}
+
+priv fn parse_mode(args: [str]) -> CliMode fails { bloodscript.ScriptError } {
+    if args.len() == 0 {
+        fail usage_error("usage: bloodscript (-e EXPR | FILE)")
+    }
+    if args[0] == "-e" {
+        if args.len() != 2 {
+            fail usage_error("usage: -e expects one EXPR argument")
+        }
+        return CliMode.Expr(args[1].clone())
+    }
+    if args.len() != 1 {
+        fail usage_error("usage: pass one script file or -e EXPR")
+    }
+    CliMode.File(args[0].clone())
+}
+
+priv fn execute(src: str) -> bloodscript.Val fails { bloodscript.ScriptError } {
+    let e = bloodscript.Engine.create<CliHost>()
+    let script = e.compile(src)?
+    let h = CliHost { calls: 0 }
+    e.run(script, mut h)?
+}
+
+priv fn report_error(err: bloodscript.ScriptError) needs { std.sys.Stdio } {
+    let text = if err.line > 0 { err.display() } else { err.msg.clone() }
+    std.sys.Stdio.eprintln("bloodscript error: $text")
+}
+
+fn cli_entry() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let mode = parse_mode(args) catch { e => {
+        report_error(e)
+        return 2
+    } }
+    let src: str = match mode {
+        .Expr(s) => s.clone(),
+        .File(path) => std.sys.Fs.read_text(path) catch { _ => {
+            std.sys.Stdio.eprintln("cannot read script file: $path")
+            return 1
+        } },
+    }
+    let v = execute(src) catch { e => {
+        report_error(e)
+        return 1
+    } }
+    if !(v is .Unit) {
+        let text = bloodscript.val_display(v)
+        let line = std.text.concat(text, "\n")
+        std.sys.Stdio.write_out(std.bytes.of_str(line)) catch { std.sys.IoError { .. } => return 1 }
+    }
     0
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    cli_entry()
 }

@@ -55,4 +55,6 @@ test "lexer rejects malformed input without trapping" {
     let e4 = lex_err("99999999999999999999999999")
     assert e4.line == 1 && e4.col == 1
     assert e4.msg == "integer literal is too large"
+    let semi = lex("let a = 1; a")?
+    assert semi[4].kind is .Newline
 }

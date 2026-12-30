@@ -1,0 +1,47 @@
+namespace bloodscript_cli
+
+fn mode_err_msg(args: [str]) -> str {
+    let _ = parse_mode(args) catch { e => return e.msg }
+    "no error"
+}
+
+test "cli parses -e and file arguments" {
+    let m1 = parse_mode(["-e", "1 + 2"])?
+    if m1 is .Expr(s) { assert s == "1 + 2" } else { assert false }
+    let m2 = parse_mode(["prog.bs"])?
+    if m2 is .File(s) { assert s == "prog.bs" } else { assert false }
+    assert mode_err_msg(["-e"]) == "usage: -e expects one EXPR argument"
+    assert mode_err_msg([]) == "usage: bloodscript (-e EXPR | FILE)"
+    assert mode_err_msg(["a", "b"]) == "usage: pass one script file or -e EXPR"
+}
+
+fn exec_err_msg(src: str) -> str {
+    let _ = execute(src) catch { e => return "${e.msg} at ${e.line}:${e.col}" }
+    "no error"
+}
+
+test "cli executes scripts and surfaces library errors across packages" {
+    let v = execute("fn sq(x) { x * x }\nsq(6) + 6")?
+    assert bloodscript.val_eq(v, bloodscript.Val.Int(42))
+    assert exec_err_msg("1 / 0") == "division by zero at 1:3"
+}
+
+struct ExtHost {
+    sum: i64,
+}
+
+fn ext_add(mut h: ExtHost, mut c: bloodscript.Call) {
+    let .Some(n) = c.int(0) else { return }
+    h.sum += n
+    c.ret = bloodscript.Val.Int(n * 2)
+}
+
+test "external package registers natives with fn(mut C, mut Call) ABI" {
+    let e = bloodscript.Engine.create<ExtHost>()
+    e.register("ext_add", 1, ext_add)
+    let script = e.compile("ext_add(5) + ext_add(6)")?
+    let h = ExtHost { sum: 0 }
+    let v = e.run(script, mut h)?
+    assert bloodscript.val_eq(v, bloodscript.Val.Int(22))
+    assert h.sum == 11
+}

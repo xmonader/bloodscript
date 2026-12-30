@@ -150,6 +150,12 @@ pub fn lex(src: str) -> Vec<Token> fails { ScriptError } {
             i += 1
             continue
         }
+        if b == ';' {
+            tokens.push(Token { kind: .Newline, span: Span { line: line, col: col } })
+            i += 1
+            col += 1
+            continue
+        }
         if b == '\n' {
             tokens.push(Token { kind: .Newline, span: Span { line: line, col: col } })
             i += 1
