@@ -337,7 +337,7 @@ fn build_native_map(natives: [NativeInfo]) -> std.SecureMap<str, u64> {
     m
 }
 
-fn compile_ast_script(ast: Ast, natives: [NativeInfo], limits: Limits) -> Script fails { ScriptError } {
+fn compile_ast_script(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64) -> Script fails { ScriptError } {
     let defs: Vec<FnDef> = []
     collect_in_stmts(ast.root, ast, mut defs)?
     let native_by_name = build_native_map(natives)
@@ -385,10 +385,10 @@ fn compile_ast_script(ast: Ast, natives: [NativeInfo], limits: Limits) -> Script
         emit(mut code, Op.Return, defs[i].span)
         fns.push(FnInfo { name: defs[i].name.clone(), arity: defs[i].params.len(), n_slots: fc.next_slot, start: start, end: code.len() })
     }
-    Script { code: code, fns: fns }
+    Script { code: code, fns: fns, native_fp: native_fp }
 }
 
-fn compile_script(src: str, natives: [NativeInfo], limits: Limits) -> Script fails { ScriptError } {
+fn compile_script(src: str, natives: [NativeInfo], limits: Limits, native_fp: u64) -> Script fails { ScriptError } {
     let ast = parse_ast(src, limits.max_parse_depth)?
-    compile_ast_script(ast, natives, limits)?
+    compile_ast_script(ast, natives, limits, native_fp)?
 }

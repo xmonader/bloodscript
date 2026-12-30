@@ -46,4 +46,5 @@ pub struct FnInfo {
 pub struct Script {
     pub code: Vec<Instr>,
     pub fns: Vec<FnInfo>,
+    pub native_fp: u64,
 }

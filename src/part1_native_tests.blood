@@ -1,0 +1,55 @@
+namespace bloodscript
+
+test "p1 script from another engine does not call wrong native" {
+    let e1 = Engine.create<TestHost>()
+    e1.register("a", 0, native_ping)
+    let script = e1.compile("a()")?
+    let e2 = Engine.create<TestHost>()
+    e2.register("b", 0, native_boom)
+    let err = run_script_err_on(e2, script)
+    assert err.msg == "native registry mismatch"
+}
+
+test "p1 running after more registrations is detected" {
+    let e1 = Engine.create<TestHost>()
+    e1.register("a", 0, native_ping)
+    let script = e1.compile("a()")?
+    e1.register("extra", 0, native_boom)
+    let err = run_script_err_on(e1, script)
+    assert err.msg == "native registry mismatch"
+}
+
+test "p1 compatible engine with identical native list runs script" {
+    let e1 = Engine.create<TestHost>()
+    e1.register("a", 0, native_ping)
+    let script = e1.compile("a()")?
+    let e2 = Engine.create<TestHost>()
+    e2.register("a", 0, native_ping)
+    let h = TestHost { hits: 0, acc: 0 }
+    let v = e2.run(script, mut h)?
+    assert val_eq(v, .Int(1))
+    assert h.hits == 1
+}
+
+test "p1 duplicate native registration replaces in place" {
+    let e = Engine.create<TestHost>()
+    e.register("dup", 0, native_ping)
+    e.register("dup", 0, native_boom)
+    let s = e.compile("dup()")?
+    let err = run_script_err_on(e, s)
+    assert err.msg == "native exploded"
+
+    e.register("dup", 2, native_sum2)
+    let bad_arity = compile_err_for(e, "dup(1)")
+    assert bad_arity.msg == "wrong arity for 'dup': expected 2, got 1"
+    let ok = e.compile("dup(3, 4)")?
+    let h = TestHost { hits: 0, acc: 0 }
+    let v = e.run(ok, mut h)?
+    assert val_eq(v, .Int(7))
+}
+
+fn run_script_err_on(e: Engine<TestHost>, s: Script) -> ScriptError {
+    let h = TestHost { hits: 0, acc: 0 }
+    let v = e.run(s, mut h) catch { x => return x }
+    ScriptError { msg: "expected script error, got ${val_display(v)}", line: 0, col: 0 }
+}

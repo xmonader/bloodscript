@@ -5,13 +5,13 @@ fn test_natives() -> Vec<NativeInfo> {
 }
 
 priv fn comp_err(src: str, natives: [NativeInfo]) -> ScriptError {
-    let _ = compile_script(src, natives, Limits.default()) catch { e => return e }
+    let _ = compile_script(src, natives, Limits.default(), 0) catch { e => return e }
     ScriptError { msg: "expected compile error", line: 0, col: 0 }
 }
 
 test "compiler resolves slots, script fns and native ids" {
     let src = "fn twice(n) { n * 2 }\nlet a = add1(3)\nlet b = twice(a)\nb + log2(a, b)"
-    let s = compile_script(src, test_natives(), Limits.default())?
+    let s = compile_script(src, test_natives(), Limits.default(), 0)?
     assert s.fns.len() == 2
     assert s.fns[0].name == "<main>" && s.fns[0].arity == 0
     assert s.fns[0].n_slots == 2
@@ -60,14 +60,14 @@ test "compiler rejects undefined variables and bad declarations" {
 
 test "compiler scope and shadowing resolve to distinct slots" {
     let src = "let x = 1\nif true {\n let x = 2\n x\n} else { 0 }\nx"
-    let s = compile_script(src, [], Limits.default())?
+    let s = compile_script(src, [], Limits.default(), 0)?
     assert s.fns[0].n_slots == 2
     let e = comp_err("if true { let y = 1 }\ny", test_natives())
     assert e.msg == "undefined variable 'y'" && e.line == 2 && e.col == 1
 }
 
 priv fn comp_err_limits(src: str, l: Limits) -> ScriptError {
-    let _ = compile_script(src, [], l) catch { e => return e }
+    let _ = compile_script(src, [], l, 0) catch { e => return e }
     ScriptError { msg: "expected compile error", line: 0, col: 0 }
 }
 

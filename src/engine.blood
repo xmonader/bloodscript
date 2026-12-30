@@ -10,7 +10,32 @@ pub fn Engine.create<C>() -> Engine<C> {
 }
 
 pub fn Engine.register<C>(mut e: Engine<C>, name: str, arity: u64, run: fn(mut C, mut Call) -> ()) {
+    for i in 0..e.natives.len() {
+        if e.natives[i].name == name {
+            e.natives[i].arity = arity
+            e.natives[i].run = run
+            return
+        }
+    }
     e.natives.push(Native { name: name.clone(), arity: arity, run: run })
+}
+
+fn fnv_mix(h: u64, word: u64) -> u64 {
+    (h ^ word).wrapping_mul(1_099_511_628_211)
+}
+
+pub fn native_registry_fp<C>(natives: [Native<C>]) -> u64 {
+    let h: u64 = 14_695_981_039_346_656_037
+    for i in 0..natives.len() {
+        h = fnv_mix(h, natives[i].name.len())
+        for j in 0..natives[i].name.len() {
+            h = fnv_mix(h, natives[i].name.byte(j).to_u64())
+        }
+        h = fnv_mix(h, natives[i].arity)
+        h = fnv_mix(h, 0xFF)
+    }
+    h = fnv_mix(h, natives.len())
+    h
 }
 
 pub fn Engine.compile<C>(e: Engine<C>, src: str) -> Script fails { ScriptError } {
@@ -18,10 +43,24 @@ pub fn Engine.compile<C>(e: Engine<C>, src: str) -> Script fails { ScriptError }
     for i in 0..e.natives.len() {
         infos.push(NativeInfo { name: e.natives[i].name.clone(), arity: e.natives[i].arity })
     }
-    compile_script(src, infos, e.limits)?
+    let fp = native_registry_fp(e.natives)
+    compile_script(src, infos, e.limits, fp)?
+}
+
+fn first_native_span(script: Script) -> Span {
+    for i in 0..script.code.len() {
+        if script.code[i].op is .CallNative {
+            return script.code[i].span
+        }
+    }
+    Span { line: 1, col: 1 }
 }
 
 pub fn Engine.run<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val fails { ScriptError } {
+    if script.native_fp != native_registry_fp(e.natives) {
+        let sp = first_native_span(script)
+        fail ScriptError { msg: "native registry mismatch", line: sp.line, col: sp.col }
+    }
     let vm = Vm.create(e.limits, script)
     loop {
         match vm.run(script) {
