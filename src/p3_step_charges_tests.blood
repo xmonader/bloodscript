@@ -105,13 +105,14 @@ test "p3 default limits bound steps for insert-at-zero loop deterministically" {
     let r = run_loop_charge(ldef, "let a=[]\nloop { a.insert(0, 1) }")?
     assert !r.completed && r.msg == "step limit exceeded"
     assert r.steps <= ldef.max_steps && r.steps >= 990_000
-    // Fixed-iteration work growth between N=2000 and N=4000 is bounded (< 5x steps), never unbounded.
+    // Every insert at 0 shifts the whole array, so doubling N must more than double the charge.
+    // An uncharged shift would give exactly linear growth; the upper bound rejects worse than quadratic.
     let lm = Limits.default()
     lm.max_steps = 20_000_000
     let r2 = run_loop_charge(lm, "let a=[]\nlet i = 0\nwhile i < 2000 { a.insert(0, i)\n i += 1 }\ni")?
     let r4 = run_loop_charge(lm, "let a=[]\nlet i = 0\nwhile i < 4000 { a.insert(0, i)\n i += 1 }\ni")?
     assert r2.completed && r4.completed
-    assert r4.steps > r2.steps && r4.steps < r2.steps * 5
+    assert r4.steps > r2.steps * 2 + 50_000 && r4.steps < r2.steps * 5
 }
 
 test "p3 default limits bound steps for map growth insert loop deterministically" {
@@ -124,5 +125,5 @@ test "p3 default limits bound steps for map growth insert loop deterministically
     let r2 = run_loop_charge(lm, "let m = #{}\nlet i = 0\nwhile i < 2000 { m.insert(\"k$$i\", i)\n i += 1 }\ni")?
     let r4 = run_loop_charge(lm, "let m = #{}\nlet i = 0\nwhile i < 4000 { m.insert(\"k$$i\", i)\n i += 1 }\ni")?
     assert r2.completed && r4.completed
-    assert r4.steps > r2.steps && r4.steps < r2.steps * 4
+    assert r4.steps > r2.steps * 2 + 50_000 && r4.steps < r2.steps * 4
 }

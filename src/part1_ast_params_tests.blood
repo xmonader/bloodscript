@@ -93,6 +93,19 @@ fn build_n_funcs(n: u64) -> str {
     out
 }
 
+fn best_compile_ns(src: str) -> u64 fails { ScriptError } {
+    let e = Engine.create<TestHost>()
+    let best: u64 = 0
+    for i in 0..3 {
+        let t0 = std.perf.now_ns()
+        let c = e.compile(src)?
+        let dt = std.perf.now_ns() - t0
+        assert c.fns.len() > 0
+        if i == 0 || dt < best { best = dt }
+    }
+    best
+}
+
 test "p1 duplicate param position and non-quadratic fn lookup" {
     let s2 = build_fn_params(200, "same", "1")
     let err = p1a_compile_err(s2)
@@ -103,16 +116,11 @@ test "p1 duplicate param position and non-quadratic fn lookup" {
     assert comp.fns.len() == 10_001
     let h: TestHost = TestHost { hits: 0, acc: 0 }
     assert val_eq(e.run(comp, mut h)?, .Int(1))
-    // Compare code size growth across 2k, 4k and 6k function bodies: exact arithmetic progression (linear work).
-    let n2k = build_n_funcs(2_000)
-    let n4k = build_n_funcs(4_000)
-    let n6k = build_n_funcs(6_000)
-    let e1 = Engine.create<TestHost>()
-    let c2k = e1.compile(n2k)?
-    let c4k = e1.compile(n4k)?
-    let c6k = e1.compile(n6k)?
-    assert c2k.fns.len() == 2_001 && c4k.fns.len() == 4_001 && c6k.fns.len() == 6_001
-    assert c4k.code.len() - c2k.code.len() == c6k.code.len() - c4k.code.len()
+    // 8x the functions costs about 8x when linear and 64x when each lookup scans all of them. The best of
+    // three runs for each size is compared, so a slow or busy machine affects both sides alike.
+    let small = best_compile_ns(build_n_funcs(2_000))?
+    let large = best_compile_ns(build_n_funcs(16_000))?
+    assert large < small * 24
 }
 
 test "p1 if and while non-bool condition points at condition" {
