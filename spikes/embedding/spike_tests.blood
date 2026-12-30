@@ -16,7 +16,7 @@ fn native_hit(mut a: App, mut c: Call) {
 test "A registry with host context" {
     let e = Engine.create<App>()
     e.register("hit", 1, native_hit)
-    e.register("lit", 0, { mut a: App, mut c: Call => c.ret = .Int(7) })
+    e.register("lit", 0, { mut _a: App, mut c: Call => c.ret = .Int(7) })
     let app = App { hits: 0 }
     let v = e.invoke(mut app, "hit", [Val.Int(41)])?
     assert v is .Int(42)
@@ -47,7 +47,7 @@ fn fallible(n: i64) -> Val fails { ScriptErr } {
 
 test "C capturing closure" {
     let base: i64 = 100
-    let v = drive_closure<ScriptErr>({ name, args => fallible(base)? }, 3)?
+    let v = drive_closure<ScriptErr>({ _name, _args => fallible(base)? }, 3)?
     assert v is .Int(100)
 }
 
