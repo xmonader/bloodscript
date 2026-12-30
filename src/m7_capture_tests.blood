@@ -87,7 +87,7 @@ fn rg_gen(mut nodes: Vec<RNodeG>, st: u64, depth: u64, env_names: Vec<str>) -> (
         return (ni.0, nodes.len() - 1)
     }
     if kind == 2 || kind == 3 {
-        let g1 = rg_gen(mut nodes, st1, depth + 1, env_names.clone())
+        let g1 = rg_gen(mut nodes, st1, depth + 1, env_names)
         let g2 = rg_gen(mut nodes, g1.0, depth + 1, env_names)
         let kids: Vec<u64> = [g1.1, g2.1]
         nodes.push(RNodeG { kind: kind, kids: kids, text: "", num: 0 })
@@ -95,7 +95,7 @@ fn rg_gen(mut nodes: Vec<RNodeG>, st: u64, depth: u64, env_names: Vec<str>) -> (
     }
     if kind == 4 || kind == 8 {
         let nr = rg_name(st1)
-        let init_g = rg_gen(mut nodes, nr.0, depth + 1, env_names.clone())
+        let init_g = rg_gen(mut nodes, nr.0, depth + 1, env_names)
         let env2 = env_names.clone()
         env2.push(nr.1.clone())
         let body_g = rg_gen(mut nodes, init_g.0, depth + 1, env2)
@@ -116,8 +116,8 @@ fn rg_gen(mut nodes: Vec<RNodeG>, st: u64, depth: u64, env_names: Vec<str>) -> (
     }
     if kind == 6 {
         let nr = rg_name(st1)
-        let e0 = rg_gen(mut nodes, nr.0, depth + 1, env_names.clone())
-        let e1 = rg_gen(mut nodes, e0.0, depth + 1, env_names.clone())
+        let e0 = rg_gen(mut nodes, nr.0, depth + 1, env_names)
+        let e1 = rg_gen(mut nodes, e0.0, depth + 1, env_names)
         let env2 = env_names.clone()
         env2.push(nr.1.clone())
         let b1 = rg_gen(mut nodes, e1.0, depth + 1, env2)
@@ -126,7 +126,7 @@ fn rg_gen(mut nodes: Vec<RNodeG>, st: u64, depth: u64, env_names: Vec<str>) -> (
         return (b1.0, nodes.len() - 1)
     }
     let nc = rg_name(st1)
-    let thrown_g = rg_gen(mut nodes, nc.0, depth + 1, env_names.clone())
+    let thrown_g = rg_gen(mut nodes, nc.0, depth + 1, env_names)
     let env3 = env_names.clone()
     env3.push(nc.1.clone())
     let body_g3 = rg_gen(mut nodes, thrown_g.0, depth + 1, env3)
