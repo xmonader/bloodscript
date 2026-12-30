@@ -182,3 +182,58 @@ print(try { json_parse("{bad}") } catch (e) { "caught json error" })
 true
 caught json error
 ```
+
+## CLI host natives (only in the `bloodscript` CLI or a host that registers them)
+
+These functions are **not** part of the pure library's built-ins. The `bloodscript` CLI registers them
+on its engine before compiling (`Engine.register_host` / `Engine.register_host_range`), so they are
+available in CLI scripts (`file.bs`, `-e`, `-`, and the REPL). In embedded library scripts compiled with a
+plain `Engine` they are unknown functions (compile error). Host functions are service-backed: a host that
+registers equivalents runs them with `Engine.run_with_host` and supplies a `bloodscript.Host` layer.
+
+General error rules:
+- All argument-count violations are **compile errors** (range message `"wrong arity for 'NAME': expected MIN..MAX, got N"`).
+- Type mismatch on arguments raises a **catchable** script error at the call site with message
+  `"native 'NAME' argument K must be a string"` or `"... must be an integer"` (`K` is 1-based).
+- Filesystem, process and standard-input **I/O failures are catchable** script errors whose position is
+  the native call site (`e.message`, `e.line`, `e.col` in `catch (e)`).
+- VM limits (step, memory, `max_string_len`, value nesting) are never catchable; oversized results from
+  `read_file` or `run` hit string/memory limits rather than truncating.
+
+| Native (arity range) | Returns | Exact result and error behavior |
+|---|---|---|
+| `print(v1, ...)` (`0..64` args) | `()` | Prints `to_string`/display form of every argument separated by one space `" "`, followed by newline, in one stdout write. `print()` prints just `"\n"`. Strings print raw (unquoted) at top level; strings inside arrays/maps print quoted. Raises catchable `"print failed"` on stdout write error. |
+| `eprint(v)` (`1` arg) | `()` | Prints display form plus newline to stderr (via `Stdio.eprintln`). |
+| `input()` / `input(prompt)` (`0..1` args) | string or `()` | If `prompt` given: must be a string (else arg type error); writes prompt to stdout **without** newline before reading (catchable `"input prompt write failed"` on write error). Reads one line from stdin and strips trailing `\n` and one preceding `\r`. Returns the line string (including a final partial line at EOF without newline), or `()` when input is immediately at EOF with no bytes. Catchable `"input failed"` on stdin read error. |
+| `args()` (`0` args) | array of strings | Arguments after the script file name (e.g. `bloodscript s.bs a b` gives `["a", "b"]`; for `-` also after `-`). `[]` when none. Always a fresh array. |
+| `env(name)` (`1` arg) | string or `()` | Value of environment variable `name` (must be a string), or `()` if unset. |
+| `exit(code)` (`1` arg) | never returns | `code` must be an integer (non-integer raises catchable arg type error). Otherwise raises a script error with `exit_code` set that is **never catchable** by script `try/catch`, ending the script immediately. CLI process exits with `code` modulo 256 in `0..255`. |
+| `read_file(path)` (`1` arg) | string | Reads whole UTF-8 file. Catchable errors: `"read_file failed for 'PATH'"` (missing, permission, I/O) or `"read_file file is not UTF-8: 'PATH'"`. Result is checked against VM string/memory limits. |
+| `write_file(path, content)` (`2` args) | `()` | Atomically writes `content` string to `path` (both strings). Catchable `"write_file failed for 'PATH'"` on failure. |
+| `append_file(path, content)` (`2` args) | `()` | Appends to existing UTF-8 file by reading it and writing old+new (creates if missing). Catchable errors: `"append_file stat failed for 'PATH'"`, `"append_file read failed for 'PATH'"`, `"append_file existing file is not UTF-8: 'PATH'"`, `"append_file write failed for 'PATH'"`, or `"append_file result exceeds 128MB host limit"` (catchable script error, not a limit error). |
+| `list_dir(path)` (`1` arg) | array of strings | Entry names in `path` (sorted by name on default filesystem; `.` and `..` excluded). Catchable `"list_dir failed for 'PATH'"` on failure. |
+| `exists(path)` (`1` arg) | bool | `true` if an entry exists at `path`, else `false`. Catchable `"exists failed for 'PATH'"` on stat error. |
+| `make_dir(path)` (`1` arg) | `()` | Creates directory `path` and any missing parents (`mkdir -p`). Catchable `"make_dir failed for 'PATH'"` on failure. |
+| `remove_file(path)` (`1` arg) | `()` | Removes file at `path` via `Fs.remove`. Catchable `"remove_file failed for 'PATH'"` on I/O error. |
+| `run(cmd)` (`1` arg form of `1..2`) | map | `cmd` string passed to system shell (`std.sys.shell_command`). Returns `#{ stdout: str, stderr: str, code: int, ok: bool }`. `code` is child exit code, `-signal` if killed by signal, or `-1` if unknown; `ok` is `true` iff `code == 0`. **Non-zero exit is not an error** — inspect `code`/`ok`. Spawn failure raises catchable `"run failed to spawn process"`. |
+| `run(program, args)` (`2` arg form of `1..2`) | map | Executes `program` directly with `args` array elements as separate argv strings (`std.sys.command` + `std.sys.arg`) — **never invokes a shell** (no quoting, globbing, `$VAR` or `$(...)` expansion). `args` must be array of strings else catchable `"run argument list must be an array of strings"`. Result map and spawn-error behavior identical to `run(cmd)` (spawn error message `"run failed to start program 'PROG'"`). |
+| `now()` (`0` args) | float | Current wall-clock time in seconds since Unix epoch (`1970-01-01T00:00:00Z`) as `f64` (`wall_ns / 1_000_000_000.0`). |
+| `sleep(ms)` (`1` arg) | `()` | Sleeps for integer `ms` milliseconds. Negative `ms` raises catchable `"sleep requires non-negative milliseconds"`; non-integer raises arg type error. |
+| `random(n)` (`1` arg) | int | Uniform integer `r` with `0 <= r < n` via rejection sampling. `n` must be positive integer else catchable `"random expects a positive integer bound"` (or arg type error). |
+| `rand_float()` (`0` args) | float | Uniform `f64` in `[0.0, 1.0)` from random 64-bit word. |
+
+The CLI also runs without a default step limit (`max_steps = u64::MAX`, 256 MiB default `max_memory`) for
+your own scripts; pass `--max-steps N` and `--max-memory N` to restrict untrusted CLI runs.
+
+```bs
+print("values:", 1, 2.5)
+let r = run("echo", ["a", "b"])
+print(r.stdout.trim() == "a b")
+print(try { run("echo", [1]) } catch (e) { e.message })
+```
+
+```out
+values: 1 2.5
+true
+run argument list must be an array of strings
+```
