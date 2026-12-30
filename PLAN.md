@@ -1058,3 +1058,14 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
   VM trace frame); documented in `docs/stdlib.md`.
 - No GitHub Actions CI workflow is added (still no guaranteed hermetic Blood 0.0.25 installer on hosted CI
   runners); `make check` is the self-contained local gate script (`scripts/check.sh`).
+
+## Milestone 6 review fixes (round 7)
+
+- Lexical free-variable analysis rewritten (`compute_free_names_for_unit`, `uf_stmts`, `uf_expr`): proper
+  lexical scopes for every binder (`let`, `const`, `for` variables, `catch (e)` variable, match arm binding
+  in guard+body, closure parameters, block-predeclared nested `fn` names, named fn self-name), multiset
+  `bound` counts for shadowing, declaration order respected (`let`/`const` bind after initializer), and
+  child units contribute their computed `captures` filtered by the enclosing scope's `bound` names at the
+  child creation site. Computed bottom-up over units (child indices exceed parent indices) and replaces
+  unfiltered upward capture propagation. Property test in `src/m7_capture_tests.blood` compares 400 random
+  nested-binder programs against an independent arena-tree reference evaluator (`rg_eval`).

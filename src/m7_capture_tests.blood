@@ -1,0 +1,260 @@
+namespace bloodscript
+
+fn run_cap_int(src: str) -> i64 fails { ScriptError } {
+    let e = Engine.create<u64>()
+    let s = e.compile(src)?
+    let h: u64 = 0
+    let v = e.run(s, mut h)?
+    if v is .Int(n) { return n }
+    fail ScriptError { msg: "expected int result, got ${val_display(v)}", line: 1, col: 1 }
+}
+
+test "m7 lexical capture nested closures bind outer locals" {
+    assert run_cap_int("let f = { =>\n  let n = 1\n  { => n }\n}\nf()()")? == 1
+    assert val_eq(run_plain("let f = { a =>\n  let n = a\n  [1,2].map({ x => x + n })\n}\nf(10)")?, .Arr([Val.Int(11), Val.Int(12)]))
+    assert run_cap_int("let f = { => let g = { => 0 }\n for x in [7] { g = { => x } }\n g() }\nf()")? == 7
+    assert run_cap_int("let f = { => try { throw 9 } catch (e) { { => e } } }\nf()()")? == 9
+    assert run_cap_int("let f = { => const k = 3\n { => k } }\nf()()")? == 3
+    assert run_cap_int("let f = { => match 7 { m => ({ => m })() } }\nf()")? == 7
+    assert run_cap_int("let f = { => fn inner(x) { x }\n { => inner(4) } }\nf()()")? == 4
+    assert run_cap_int("let f = { a => { b => { c => a + b + c } } }\nf(1)(2)(3)")? == 6
+}
+
+test "m7 lexical capture shadowing and declaration order" {
+    assert run_cap_int("let n = 50\nlet f = { n => { let n = 2\n { => n } } }\nf(1)()")? == 2
+    assert run_cap_int("let n = 50\nlet f = { n => { { => n } } }\nf(1)()")? == 1
+    // Closure created before inner `let n` captures outer n, not later local n.
+    assert run_cap_int("let f = { n => let g = { => n }\nlet n = 99\ng() }\nf(5)")? == 5
+    assert run_cap_int("let n = 11\nlet f = { => let a = { => n }\nlet n = 22\na() + { => n }() }\nf()")? == 33
+}
+
+struct RBind {
+    name: str,
+    val: i64,
+}
+
+struct RNodeG {
+    kind: u64,
+    kids: Vec<u64>,
+    text: str,
+    num: i64,
+}
+
+fn rg_step(st: u64, bound: u64) -> (u64, u64) {
+    let s = st.wrapping_add(0x9e3779b97f4a7c15)
+    let z1 = (s ^ (s >> 30)).wrapping_mul(0xbf58476d1ce4e5b9)
+    let z2 = (z1 ^ (z1 >> 27)).wrapping_mul(0x94d049bb133111eb)
+    let z = z2 ^ (z2 >> 31)
+    (s, z % bound)
+}
+
+fn rg_name(st: u64) -> (u64, str) {
+    let r = rg_step(st, 4)
+    let pool = ["a", "b", "c", "n"]
+    (r.0, pool[r.1].clone())
+}
+
+fn rg_gen(mut nodes: Vec<RNodeG>, st: u64, depth: u64, env_names: Vec<str>) -> (u64, u64) {
+    let max_kind: u64 = if depth >= 4 { 4 } else { 10 }
+    if depth >= 4 {
+        let rr = rg_step(st, 4)
+        let use_var = env_names.len() > 0 && rr.1 < 3
+        let r2 = rg_step(rr.0, 50)
+        if use_var {
+            let ni = rg_step(r2.0, env_names.len())
+            let nm = env_names[ni.1].clone()
+            nodes.push(RNodeG { kind: 1, kids: [], text: nm, num: 0 })
+        } else {
+            nodes.push(RNodeG { kind: 0, kids: [], text: "", num: (r2.1 % 15).to_i64() - 5 })
+        }
+        return (r2.0, nodes.len() - 1)
+    }
+    let kr = rg_step(st, max_kind)
+    let kind = kr.1
+    let st1 = kr.0
+    if kind == 0 {
+        let r = rg_step(st1, 30)
+        nodes.push(RNodeG { kind: 0, kids: [], text: "", num: (r.1 % 20).to_i64() - 10 })
+        return (r.0, nodes.len() - 1)
+    }
+    if kind == 1 {
+        if env_names.len() == 0 {
+            nodes.push(RNodeG { kind: 0, kids: [], text: "", num: 3 })
+            return (st1, nodes.len() - 1)
+        }
+        let ni = rg_step(st1, env_names.len())
+        nodes.push(RNodeG { kind: 1, kids: [], text: env_names[ni.1].clone(), num: 0 })
+        return (ni.0, nodes.len() - 1)
+    }
+    if kind == 2 || kind == 3 {
+        let g1 = rg_gen(mut nodes, st1, depth + 1, env_names.clone())
+        let g2 = rg_gen(mut nodes, g1.0, depth + 1, env_names)
+        let kids: Vec<u64> = [g1.1, g2.1]
+        nodes.push(RNodeG { kind: kind, kids: kids, text: "", num: 0 })
+        return (g2.0, nodes.len() - 1)
+    }
+    if kind == 4 || kind == 8 {
+        let nr = rg_name(st1)
+        let init_g = rg_gen(mut nodes, nr.0, depth + 1, env_names.clone())
+        let env2 = env_names.clone()
+        env2.push(nr.1.clone())
+        let body_g = rg_gen(mut nodes, init_g.0, depth + 1, env2)
+        let kids: Vec<u64> = [init_g.1, body_g.1]
+        let nk = if kind == 4 { 4 } else { 8 }
+        nodes.push(RNodeG { kind: nk, kids: kids, text: nr.1, num: 0 })
+        return (body_g.0, nodes.len() - 1)
+    }
+    if kind == 5 {
+        let nr = rg_name(st1)
+        let env2 = env_names.clone()
+        env2.push(nr.1.clone())
+        let body_g = rg_gen(mut nodes, nr.0, depth + 1, env2)
+        let arg_g = rg_gen(mut nodes, body_g.0, depth + 1, [])
+        let kids2: Vec<u64> = [body_g.1, arg_g.1]
+        nodes.push(RNodeG { kind: 5, kids: kids2, text: nr.1, num: 0 })
+        return (arg_g.0, nodes.len() - 1)
+    }
+    if kind == 6 {
+        let nr = rg_name(st1)
+        let e0 = rg_gen(mut nodes, nr.0, depth + 1, env_names.clone())
+        let e1 = rg_gen(mut nodes, e0.0, depth + 1, env_names.clone())
+        let env2 = env_names.clone()
+        env2.push(nr.1.clone())
+        let b1 = rg_gen(mut nodes, e1.0, depth + 1, env2)
+        let kids3: Vec<u64> = [e0.1, e1.1, b1.1]
+        nodes.push(RNodeG { kind: 6, kids: kids3, text: nr.1, num: 0 })
+        return (b1.0, nodes.len() - 1)
+    }
+    let nc = rg_name(st1)
+    let thrown_g = rg_gen(mut nodes, nc.0, depth + 1, env_names.clone())
+    let env3 = env_names.clone()
+    env3.push(nc.1.clone())
+    let body_g3 = rg_gen(mut nodes, thrown_g.0, depth + 1, env3)
+    let kids4: Vec<u64> = [thrown_g.1, body_g3.1]
+    nodes.push(RNodeG { kind: 7, kids: kids4, text: nc.1, num: 0 })
+    (body_g3.0, nodes.len() - 1)
+}
+
+fn rg_emit(nodes: [RNodeG], id: u64) -> str {
+    if id >= nodes.len() { return "0" }
+    let n = nodes[id]
+    if n.kind == 0 { let v = n.num; return "$v" }
+    if n.kind == 1 { return n.text.clone() }
+    if n.kind == 2 || n.kind == 3 {
+        let ls = rg_emit(nodes, n.kids[0])
+        let rs = rg_emit(nodes, n.kids[1])
+        let op = if n.kind == 2 { "+" } else { "-" }
+        return "(${ls} ${op} ${rs})"
+    }
+    if n.kind == 4 || n.kind == 8 {
+        let kw = if n.kind == 4 { "let" } else { "const" }
+        let is_ = rg_emit(nodes, n.kids[0])
+        let bs = rg_emit(nodes, n.kids[1])
+        let nm = n.text
+        return "{\n${kw} ${nm} = ${is_}\n${bs}\n}"
+    }
+    if n.kind == 5 {
+        let bs = rg_emit(nodes, n.kids[0])
+        let as_ = rg_emit(nodes, n.kids[1])
+        let nm = n.text
+        return "({ ${nm} => ${bs} })(${as_})"
+    }
+    if n.kind == 6 {
+        let e0 = rg_emit(nodes, n.kids[0])
+        let e1 = rg_emit(nodes, n.kids[1])
+        let bs = rg_emit(nodes, n.kids[2])
+        let nm = n.text
+        return "{\nlet __acc7 = 0\nfor ${nm} in [${e0}, ${e1}] {\n__acc7 = ({ __p7 => ${bs} })(0)\n}\n__acc7\n}"
+    }
+    let ts = rg_emit(nodes, n.kids[0])
+    let cs = rg_emit(nodes, n.kids[1])
+    let nm2 = n.text
+    "try { throw (${ts}) } catch (${nm2}) { ${cs} }"
+}
+
+fn rg_lookup(env: [RBind], name: str) -> i64 {
+    let i = env.len()
+    while i > 0 {
+        let idx = i - 1
+        if env[idx].name == name { return env[idx].val }
+        i = idx
+    }
+    0
+}
+
+fn rg_eval(nodes: [RNodeG], id: u64, env: Vec<RBind>, depth: u64) -> i64 {
+    if depth > 40 || id >= nodes.len() { return 0 }
+    let n = nodes[id]
+    if n.kind == 0 { return n.num }
+    if n.kind == 1 { return rg_lookup(env, n.text) }
+    if n.kind == 2 { return rg_eval(nodes, n.kids[0], env, depth + 1) + rg_eval(nodes, n.kids[1], env, depth + 1) }
+    if n.kind == 3 { return rg_eval(nodes, n.kids[0], env, depth + 1) - rg_eval(nodes, n.kids[1], env, depth + 1) }
+    if n.kind == 4 || n.kind == 8 {
+        let iv = rg_eval(nodes, n.kids[0], env, depth + 1)
+        let env2 = env.clone()
+        env2.push(RBind { name: n.text.clone(), val: iv })
+        return rg_eval(nodes, n.kids[1], env2, depth + 1)
+    }
+    if n.kind == 5 {
+        let av = rg_eval(nodes, n.kids[1], env, depth + 1)
+        let env2 = env.clone()
+        env2.push(RBind { name: n.text.clone(), val: av })
+        return rg_eval(nodes, n.kids[0], env2, depth + 1)
+    }
+    if n.kind == 6 {
+        let v0 = rg_eval(nodes, n.kids[0], env, depth + 1)
+        let v1 = rg_eval(nodes, n.kids[1], env, depth + 1)
+        let items: Vec<i64> = [v0, v1]
+        let last: i64 = 0
+        for v in items {
+            let env2 = env.clone()
+            env2.push(RBind { name: n.text.clone(), val: v })
+            last = rg_eval(nodes, n.kids[2], env2, depth + 1)
+        }
+        return last
+    }
+    let tv = rg_eval(nodes, n.kids[0], env, depth + 1)
+    let env3 = env.clone()
+    env3.push(RBind { name: n.text.clone(), val: tv })
+    rg_eval(nodes, n.kids[1], env3, depth + 1)
+}
+
+test "m7 lexical capture property random nested binders vs reference evaluation" {
+    let e = Engine.create<u64>()
+    let failures: u64 = 0
+    for seed in 1..401 {
+        let nodes: Vec<RNodeG> = []
+        let g = rg_gen(mut nodes, seed * 7919 + 17, 0, [])
+        let src_body = rg_emit(nodes, g.1)
+        let prog = "fn __gen_main() {\n${src_body}\n}\n__gen_main()"
+        let ref_val = rg_eval(nodes, g.1, [], 0)
+        match try e.compile(prog) {
+            .Err(ce) => {
+                failures += 1
+                if failures <= 1 {
+                    fail ScriptError { msg: "compile failed seed ${seed}: ${ce.msg} prog=${prog}", line: ce.line, col: ce.col }
+                }
+            },
+            .Ok(script) => {
+                let h: u64 = 0
+                match try e.run(script, mut h) {
+                    .Err(re) => {
+                        failures += 1
+                        if failures <= 1 {
+                            fail ScriptError { msg: "run failed seed ${seed}: ${re.msg} want=${ref_val} prog=${prog}", line: re.line, col: re.col }
+                        }
+                    },
+                    .Ok(v) => {
+                        if !(v is .Int(n) && n == ref_val) {
+                            failures += 1
+                            if failures <= 1 {
+                                fail ScriptError { msg: "value mismatch seed ${seed}: got ${val_display(v)} want ${ref_val} prog=${prog}", line: 1, col: 1 }
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+    assert failures == 0
+}

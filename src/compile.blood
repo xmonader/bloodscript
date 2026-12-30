@@ -33,7 +33,6 @@ struct NameSets {
     const_names: std.SecureMap<str, u64>,
     global_fns: std.SecureMap<str, u64>,
     native_names: std.SecureMap<str, u64>,
-    nested_fns: std.SecureMap<str, u64>,
 }
 
 struct FnUnit {
@@ -142,17 +141,45 @@ fn b_sub(mut m: std.SecureMap<str, u64>, name: str) {
     if cur <= 1 { let _ = m.remove(name); } else { m.insert(name.clone(), cur - 1) }
 }
 
-fn compute_free_names(unit_name: str, is_named: bool, params: [Param], body: [u64], ast: Ast, ns: NameSets) -> Vec<str> {
+fn compute_free_names_for_unit(ui: u64, units: [FnUnit], ast: Ast, stmt_units: std.SecureMap<u64, u64>, expr_units: std.SecureMap<u64, u64>, ns: NameSets) -> Vec<str> {
+    let u = units[ui]
     let bound = new_str_u64_map()
-    for i in 0..params.len() { b_add(mut bound, params[i].name) }
-    if is_named { b_add(mut bound, unit_name) }
+    for i in 0..u.params.len() { b_add(mut bound, u.params[i].name) }
+    if !u.is_closure { b_add(mut bound, u.name.clone()) }
     let seen = new_str_u64_map()
     let order: Vec<str> = []
-    free_in_stmts(body, ast, ns, mut bound, mut seen, mut order)
+    uf_stmts(u.body, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
     order
 }
 
-fn free_in_stmts(stmts: [u64], ast: Ast, ns: NameSets, mut bound: std.SecureMap<str, u64>, mut seen: std.SecureMap<str, u64>, mut order: Vec<str>) {
+fn uf_is_nonlocal_global(ns: NameSets, name: str) -> bool {
+    ns.global_fns.contains(name) || ns.native_names.contains(name) || ns.const_names.contains(name) || is_builtin_name_reserved(name)
+}
+
+fn uf_add_name(name: str, ns: NameSets, bound: std.SecureMap<str, u64>, mut seen: std.SecureMap<str, u64>, mut order: Vec<str>) {
+    if bound.contains(name) || uf_is_nonlocal_global(ns, name) { return }
+    if !seen.contains(name) {
+        seen.insert(name.clone(), 1)
+        order.push(name.clone())
+    }
+}
+
+fn uf_child_caps(cu: u64, units: [FnUnit], ns: NameSets, bound: std.SecureMap<str, u64>, mut seen: std.SecureMap<str, u64>, mut order: Vec<str>) {
+    if cu >= units.len() { return }
+    for k in 0..units[cu].captures.len() {
+        let cn = units[cu].captures[k]
+        uf_add_name(cn, ns, bound, mut seen, mut order)
+    }
+}
+
+fn uf_pat_bind(pat: MatchPat) -> Option<str> {
+    match pat {
+        .Bind(nm) => .Some(nm.clone()),
+        _ => .None,
+    }
+}
+
+fn uf_stmts(stmts: [u64], units: [FnUnit], ast: Ast, stmt_units: std.SecureMap<u64, u64>, expr_units: std.SecureMap<u64, u64>, ns: NameSets, mut bound: std.SecureMap<str, u64>, mut seen: std.SecureMap<str, u64>, mut order: Vec<str>) {
     let added: Vec<str> = []
     for i in 0..stmts.len() {
         let sid = stmts[i]
@@ -167,136 +194,114 @@ fn free_in_stmts(stmts: [u64], ast: Ast, ns: NameSets, mut bound: std.SecureMap<
         let sid = stmts[i]
         if sid >= ast.stmts.len() { break }
         match ast.stmts[sid].kind {
-            .Let(nm, init) => {
-                free_in_expr(init, ast, ns, mut bound, mut seen, mut order)
+            .Let(nm, init) | .Const(nm, init) => {
+                uf_expr(init, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
                 b_add(mut bound, nm)
                 added.push(nm.clone())
             },
-            .Const(nm, init) => {
-                free_in_expr(init, ast, ns, mut bound, mut seen, mut order)
-                b_add(mut bound, nm)
-                added.push(nm.clone())
-            },
-            .Expr(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
-            .Return(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
-            .Break(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
-            .BreakLabel(_, e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
-            .Throw(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
-            .Labeled(_, inner) => free_in_stmts([inner], ast, ns, mut bound, mut seen, mut order),
+            .Expr(e) | .Return(e) | .Throw(e) => uf_expr(e, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order),
+            .Break(e) | .BreakLabel(_, e) => uf_expr(e, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order),
             .Continue | .ContinueLabel(_) => (),
-            .ForEach(vn1, vn2, e, body) => {
-                free_in_expr(e, ast, ns, mut bound, mut seen, mut order)
+            .Labeled(_, inner) => uf_stmts([inner], units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order),
+            .Fn(_, _, _, _) => {
+                if stmt_units.get_cloned(sid) is .Some(cu) {
+                    uf_child_caps(cu, units, ns, bound, mut seen, mut order)
+                }
+            },
+            .ForArr(vn, it, body) => {
+                uf_expr(it, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+                b_add(mut bound, vn)
+                uf_stmts(body, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+                b_sub(mut bound, vn)
+            },
+            .ForEach(vn1, vn2, it, body) => {
+                uf_expr(it, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
                 b_add(mut bound, vn1)
                 if vn2.len() > 0 { b_add(mut bound, vn2) }
-                free_in_stmts(body, ast, ns, mut bound, mut seen, mut order)
+                uf_stmts(body, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
                 b_sub(mut bound, vn1)
                 if vn2.len() > 0 { b_sub(mut bound, vn2) }
             },
-            .ForArr(vn, it, body) => {
-                free_in_expr(it, ast, ns, mut bound, mut seen, mut order)
-                b_add(mut bound, vn)
-                free_in_stmts(body, ast, ns, mut bound, mut seen, mut order)
-                b_sub(mut bound, vn)
-            },
             .ForRange(vn, s, e, _, body) => {
-                free_in_expr(s, ast, ns, mut bound, mut seen, mut order)
-                free_in_expr(e, ast, ns, mut bound, mut seen, mut order)
+                uf_expr(s, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+                uf_expr(e, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
                 b_add(mut bound, vn)
-                free_in_stmts(body, ast, ns, mut bound, mut seen, mut order)
+                uf_stmts(body, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
                 b_sub(mut bound, vn)
-            },
-            .Fn(_, _, ps, body) => {
-                let p_added: Vec<str> = []
-                for p in 0..ps.len() { b_add(mut bound, ps[p].name); p_added.push(ps[p].name.clone()) }
-                free_in_stmts(body, ast, ns, mut bound, mut seen, mut order)
-                for p in 0..p_added.len() { b_sub(mut bound, p_added[p]) }
             },
         }
     }
     for i in 0..added.len() { b_sub(mut bound, added[i]) }
 }
 
-fn free_id_list(ids: [u64], ast: Ast, ns: NameSets, mut bound: std.SecureMap<str, u64>, mut seen: std.SecureMap<str, u64>, mut order: Vec<str>) {
-    for i in 0..ids.len() { free_in_expr(ids[i], ast, ns, mut bound, mut seen, mut order) }
+fn uf_id_list(ids: [u64], units: [FnUnit], ast: Ast, stmt_units: std.SecureMap<u64, u64>, expr_units: std.SecureMap<u64, u64>, ns: NameSets, mut bound: std.SecureMap<str, u64>, mut seen: std.SecureMap<str, u64>, mut order: Vec<str>) {
+    for i in 0..ids.len() { uf_expr(ids[i], units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order) }
 }
 
-fn free_in_expr(eid: u64, ast: Ast, ns: NameSets, mut bound: std.SecureMap<str, u64>, mut seen: std.SecureMap<str, u64>, mut order: Vec<str>) {
+fn uf_expr(eid: u64, units: [FnUnit], ast: Ast, stmt_units: std.SecureMap<u64, u64>, expr_units: std.SecureMap<u64, u64>, ns: NameSets, mut bound: std.SecureMap<str, u64>, mut seen: std.SecureMap<str, u64>, mut order: Vec<str>) {
     if eid >= ast.exprs.len() { return }
     match ast.exprs[eid].kind {
-        .Var(name) => {
-            if !bound.contains(name) && !ns.const_names.contains(name) && !ns.global_fns.contains(name) && !ns.nested_fns.contains(name) {
-                if !seen.contains(name) {
-                    seen.insert(name.clone(), 1)
-                    order.push(name.clone())
-                }
-            }
-        },
-        .Unary(_, a) => free_in_expr(a, ast, ns, mut bound, mut seen, mut order),
-        .Binary(_, l, r) => {
-            free_in_expr(l, ast, ns, mut bound, mut seen, mut order)
-            free_in_expr(r, ast, ns, mut bound, mut seen, mut order)
-        },
-        .Assign(t, v, _) => {
-            free_in_expr(t, ast, ns, mut bound, mut seen, mut order)
-            free_in_expr(v, ast, ns, mut bound, mut seen, mut order)
-        },
+        .Var(name) => uf_add_name(name, ns, bound, mut seen, mut order),
         .Call(fname, args) => {
-            if !bound.contains(fname) && !ns.const_names.contains(fname) && !ns.global_fns.contains(fname) && !ns.native_names.contains(fname) && !ns.nested_fns.contains(fname) && !is_builtin_name_reserved(fname) {
-                if !seen.contains(fname) {
-                    seen.insert(fname.clone(), 1)
-                    order.push(fname.clone())
-                }
-            }
-            free_id_list(args, ast, ns, mut bound, mut seen, mut order)
+            uf_add_name(fname, ns, bound, mut seen, mut order)
+            uf_id_list(args, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
         },
-        .CallExpr(c, args) => {
-            free_in_expr(c, ast, ns, mut bound, mut seen, mut order)
-            free_id_list(args, ast, ns, mut bound, mut seen, mut order)
+        .Unary(_, a) | .Field(a, _) | .Labeled(_, a) => uf_expr(a, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order),
+        .Binary(_, l, r) | .Index(l, r) | .Assign(l, r, _) => {
+            uf_expr(l, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+            uf_expr(r, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
         },
-        .Interp(parts) => free_id_list(parts, ast, ns, mut bound, mut seen, mut order),
-        .ArrayLit(elems) => free_id_list(elems, ast, ns, mut bound, mut seen, mut order),
+        .CallExpr(c, args) | .Method(c, _, args) => {
+            uf_expr(c, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+            uf_id_list(args, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+        },
+        .Interp(parts) | .ArrayLit(parts) => uf_id_list(parts, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order),
         .MapLit(entries) => {
-            for i in 0..entries.len() { free_in_expr(entries[i].val, ast, ns, mut bound, mut seen, mut order) }
+            for i in 0..entries.len() { uf_expr(entries[i].val, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order) }
         },
-        .Index(t, ix) => {
-            free_in_expr(t, ast, ns, mut bound, mut seen, mut order)
-            free_in_expr(ix, ast, ns, mut bound, mut seen, mut order)
-        },
-        .Field(t, _) => free_in_expr(t, ast, ns, mut bound, mut seen, mut order),
-        .Labeled(_, inner) => free_in_expr(inner, ast, ns, mut bound, mut seen, mut order),
         .Slice(t, a, b) => {
-            free_in_expr(t, ast, ns, mut bound, mut seen, mut order)
-            if a is .Some(av) { free_in_expr(av, ast, ns, mut bound, mut seen, mut order) }
-            if b is .Some(bv) { free_in_expr(bv, ast, ns, mut bound, mut seen, mut order) }
-        },
-        .Method(r, _, args) => {
-            free_in_expr(r, ast, ns, mut bound, mut seen, mut order)
-            free_id_list(args, ast, ns, mut bound, mut seen, mut order)
+            uf_expr(t, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+            if a is .Some(av) { uf_expr(av, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order) }
+            if b is .Some(bv) { uf_expr(bv, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order) }
         },
         .If(cond, tb, eb) => {
-            free_in_expr(cond, ast, ns, mut bound, mut seen, mut order)
-            free_in_stmts(tb, ast, ns, mut bound, mut seen, mut order)
-            free_in_stmts(eb, ast, ns, mut bound, mut seen, mut order)
+            uf_expr(cond, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+            uf_stmts(tb, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+            uf_stmts(eb, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
         },
         .While(cond, body) => {
-            free_in_expr(cond, ast, ns, mut bound, mut seen, mut order)
-            free_in_stmts(body, ast, ns, mut bound, mut seen, mut order)
+            uf_expr(cond, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+            uf_stmts(body, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
         },
-        .Loop(body) => free_in_stmts(body, ast, ns, mut bound, mut seen, mut order),
-        .Block(b) => free_in_stmts(b, ast, ns, mut bound, mut seen, mut order),
+        .Loop(body) | .Block(body) => uf_stmts(body, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order),
         .TryCatch(tb, cn, cb) => {
-            free_in_stmts(tb, ast, ns, mut bound, mut seen, mut order)
-            if cn.len() > 0 { b_add(mut bound, cn) }
-            free_in_stmts(cb, ast, ns, mut bound, mut seen, mut order)
-            if cn.len() > 0 { b_sub(mut bound, cn) }
+            uf_stmts(tb, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+            if cn.len() > 0 {
+                b_add(mut bound, cn)
+                uf_stmts(cb, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+                b_sub(mut bound, cn)
+            } else {
+                uf_stmts(cb, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+            }
         },
-        .Closure(cps, cbody) => {
-            let p_added: Vec<str> = []
-            for p in 0..cps.len() { b_add(mut bound, cps[p].name); p_added.push(cps[p].name.clone()) }
-            free_in_stmts(cbody, ast, ns, mut bound, mut seen, mut order)
-            for p in 0..p_added.len() { b_sub(mut bound, p_added[p]) }
+        .Match(scr, arms) => {
+            uf_expr(scr, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+            for i in 0..arms.len() {
+                let arm_bind: Option<str> = if arms[i].patterns.len() > 0 { uf_pat_bind(arms[i].patterns[0]) } else { .None }
+                if arm_bind is .Some(ab) { b_add(mut bound, ab) }
+                if arms[i].guard is .Some(g) { uf_expr(g, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order) }
+                uf_stmts(arms[i].body, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+                if arm_bind is .Some(ab2) { b_sub(mut bound, ab2) }
+            }
         },
-        _ => (),
+        .Closure(_, cbody) => {
+            if expr_units.get_cloned(eid) is .Some(cu) {
+                uf_child_caps(cu, units, ns, bound, mut seen, mut order)
+            } else {
+                uf_stmts(cbody, units, ast, stmt_units, expr_units, ns, mut bound, mut seen, mut order)
+            }
+        },
+        .Int(_) | .Float(_) | .Bool(_) | .Unit | .Str(_) => (),
     }
 }
 
@@ -1793,119 +1798,6 @@ fn str_list_has(list: [str], name: str) -> bool {
     false
 }
 
-fn add_propagated_captures(to_idx: u64, names: [str], mut units: Vec<FnUnit>) -> bool {
-    if to_idx >= units.len() { return false }
-    if units[to_idx].is_main || units[to_idx].is_global { return false }
-    let changed = false
-    for i in 0..names.len() {
-        let nm = names[i]
-        let hp = unit_has_param(units[to_idx].params, nm)
-        let has = str_list_has(units[to_idx].captures, nm)
-        if !hp && !has {
-            units[to_idx].captures.push(nm.clone())
-            changed = true
-        }
-    }
-    changed
-}
-
-fn direct_call_names_in_body(stmts: [u64], ast: Ast) -> std.SecureMap<str, u64> {
-    let m = new_str_u64_map()
-    direct_calls_stmts(stmts, ast, mut m)
-    m
-}
-
-fn direct_calls_id_list(ids: [u64], ast: Ast, mut m: std.SecureMap<str, u64>) {
-    for i in 0..ids.len() { direct_calls_expr(ids[i], ast, mut m) }
-}
-
-fn direct_calls_stmts(stmts: [u64], ast: Ast, mut m: std.SecureMap<str, u64>) {
-    for i in 0..stmts.len() {
-        let sid = stmts[i]
-        if sid >= ast.stmts.len() { continue }
-        match ast.stmts[sid].kind {
-            .Let(_, e) => direct_calls_expr(e, ast, mut m),
-            .Const(_, e) => direct_calls_expr(e, ast, mut m),
-            .ForEach(_, _, it, body) => { direct_calls_expr(it, ast, mut m); direct_calls_stmts(body, ast, mut m) },
-            .Expr(e) => direct_calls_expr(e, ast, mut m),
-            .Return(e) => direct_calls_expr(e, ast, mut m),
-            .Break(e) => direct_calls_expr(e, ast, mut m),
-            .BreakLabel(_, e) => direct_calls_expr(e, ast, mut m),
-            .Labeled(_, inner) => direct_calls_stmts([inner], ast, mut m),
-            .Throw(e) => direct_calls_expr(e, ast, mut m),
-            .ForArr(_, it, body) => { direct_calls_expr(it, ast, mut m); direct_calls_stmts(body, ast, mut m) },
-            .ForRange(_, s, e, _, body) => { direct_calls_expr(s, ast, mut m); direct_calls_expr(e, ast, mut m); direct_calls_stmts(body, ast, mut m) },
-            _ => (),
-        }
-    }
-}
-
-fn direct_calls_expr(eid: u64, ast: Ast, mut m: std.SecureMap<str, u64>) {
-    if eid >= ast.exprs.len() { return }
-    match ast.exprs[eid].kind {
-        .Call(fname, args) => {
-            m.insert(fname.clone(), 1)
-            direct_calls_id_list(args, ast, mut m)
-        },
-        .CallExpr(c, args) => { direct_calls_expr(c, ast, mut m); direct_calls_id_list(args, ast, mut m) },
-        .Unary(_, a) => direct_calls_expr(a, ast, mut m),
-        .Binary(_, l, r) => { direct_calls_expr(l, ast, mut m); direct_calls_expr(r, ast, mut m) },
-        .Assign(t, v, _) => { direct_calls_expr(t, ast, mut m); direct_calls_expr(v, ast, mut m) },
-        .Interp(a) | .ArrayLit(a) => direct_calls_id_list(a, ast, mut m),
-        .MapLit(es) => { for i in 0..es.len() { direct_calls_expr(es[i].val, ast, mut m) } },
-        .Index(t, ix) => { direct_calls_expr(t, ast, mut m); direct_calls_expr(ix, ast, mut m) },
-        .Field(t, _) => direct_calls_expr(t, ast, mut m),
-        .Labeled(_, inner) => direct_calls_expr(inner, ast, mut m),
-        .Slice(t, a, b) => {
-            direct_calls_expr(t, ast, mut m)
-            if a is .Some(av) { direct_calls_expr(av, ast, mut m) }
-            if b is .Some(bv) { direct_calls_expr(bv, ast, mut m) }
-        },
-        .Method(r, _, args) => { direct_calls_expr(r, ast, mut m); direct_calls_id_list(args, ast, mut m) },
-        .If(cond, tb, eb) => { direct_calls_expr(cond, ast, mut m); direct_calls_stmts(tb, ast, mut m); direct_calls_stmts(eb, ast, mut m) },
-        .While(cond, body) => { direct_calls_expr(cond, ast, mut m); direct_calls_stmts(body, ast, mut m) },
-        .Loop(body) => direct_calls_stmts(body, ast, mut m),
-        .Block(b) => direct_calls_stmts(b, ast, mut m),
-        .TryCatch(tb, _, cb) => { direct_calls_stmts(tb, ast, mut m); direct_calls_stmts(cb, ast, mut m) },
-        .Match(scr, arms) => {
-            direct_calls_expr(scr, ast, mut m)
-            for i in 0..arms.len() {
-                if arms[i].guard is .Some(g) { direct_calls_expr(g, ast, mut m) }
-                direct_calls_stmts(arms[i].body, ast, mut m)
-            }
-        },
-        _ => (),
-    }
-}
-
-fn propagate_unit_captures(mut units: Vec<FnUnit>, ast: Ast) {
-    let call_sets: Vec<std.SecureMap<str, u64>> = []
-    for ui in 0..units.len() { call_sets.push(direct_call_names_in_body(units[ui].body, ast)) }
-    let running = true
-    while running {
-        running = false
-        for v in 1..units.len() {
-            if units[v].is_global { continue }
-            let p_idx = units[v].parent_unit
-            let vc = units[v].captures.clone()
-            if add_propagated_captures(p_idx, vc, mut units) { running = true }
-        }
-        for u in 0..units.len() {
-            if units[u].is_main || units[u].is_global { continue }
-            for v in 1..units.len() {
-                if units[v].is_closure || units[v].is_global { continue }
-                if units[u].parent_unit != units[v].parent_unit { continue }
-                let vn = units[v].name.clone()
-                let calls_v = u < call_sets.len() && call_sets[u].contains(vn)
-                if calls_v {
-                    let vc2 = units[v].captures.clone()
-                    if add_propagated_captures(u, vc2, mut units) { running = true }
-                }
-            }
-        }
-    }
-}
-
 fn mix_h(h: u64, w: u64) -> u64 {
     (h ^ w).wrapping_mul(1_099_511_628_211)
 }
@@ -2169,10 +2061,6 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
             }
         }
     }
-    let nested_fn_set = new_str_u64_map()
-    for ui in 1..units.len() {
-        if !units[ui].is_closure && !units[ui].is_global { nested_fn_set.insert(units[ui].name.clone(), ui) }
-    }
     let ns_globals = new_str_u64_map()
     for i in 0..app.sigs.len() { ns_globals.insert(app.sigs[i].name.clone(), 1) }
     for k in global_fn_names.keys() { ns_globals.insert(k.clone(), 1) }
@@ -2200,14 +2088,14 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
             }
         }
     }
-    let ns = NameSets { const_names: const_names_set, global_fns: ns_globals, native_names: native_name_set, nested_fns: nested_fn_set }
-    for ui in 1..units.len() {
-        if !units[ui].is_global {
-            let caps = compute_free_names(units[ui].name, !units[ui].is_closure, units[ui].params, units[ui].body, ast, ns)
-            units[ui].captures = caps
-        }
+    let ns = NameSets { const_names: const_names_set, global_fns: ns_globals, native_names: native_name_set }
+    // Compute captures bottom-up (children before parents; child unit indices exceed parent indices).
+    for rev_i in 0..units.len() {
+        let ui = units.len() - 1 - rev_i
+        if ui == 0 || units[ui].is_global { continue }
+        let caps = compute_free_names_for_unit(ui, units, ast, stmt_units, expr_units, ns)
+        units[ui].captures = caps
     }
-    propagate_unit_captures(mut units, ast)
 
     // Validate params and nested fn name collisions for all non-main units.
     for ui in 1..units.len() {
