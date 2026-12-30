@@ -1,0 +1,351 @@
+namespace bloodscript
+
+pub const H_MAP: u64 = 0
+pub const H_FILTER: u64 = 1
+pub const H_REDUCE: u64 = 2
+pub const H_EACH: u64 = 3
+pub const H_ANY: u64 = 4
+pub const H_ALL: u64 = 5
+pub const H_FIND: u64 = 6
+pub const H_SORT: u64 = 7
+pub const H_SORT_BY: u64 = 8
+
+const HP_PUT: u64 = 0
+const HP_CALL: u64 = 1
+const HP_FINISH: u64 = 2
+
+const PH_START: u64 = 0
+const PH_WAIT_ELEM: u64 = 1
+const PH_SORT_INNER: u64 = 2
+const PH_SORT_WAIT: u64 = 3
+
+pub struct HofState {
+    pub kind: u64,
+    pub cb: Val,
+    pub items: Vec<Val>,
+    pub out: Vec<Val>,
+    pub acc: Val,
+    pub pivot: Val,
+    pub idx: u64,
+    pub j: u64,
+    pub phase: u64,
+    pub span: Span,
+}
+
+pub struct HofPlan {
+    pub act: u64,
+    pub args: Vec<Val>,
+    pub result: Val,
+}
+
+pub fn hof_by_name(name: str) -> Option<u64> {
+    if name == "map" { return .Some(H_MAP) }
+    if name == "filter" { return .Some(H_FILTER) }
+    if name == "reduce" { return .Some(H_REDUCE) }
+    if name == "each" { return .Some(H_EACH) }
+    if name == "any" { return .Some(H_ANY) }
+    if name == "all" { return .Some(H_ALL) }
+    if name == "find" { return .Some(H_FIND) }
+    if name == "sort" { return .Some(H_SORT) }
+    if name == "sort_by" { return .Some(H_SORT_BY) }
+    .None
+}
+
+pub fn hof_want_args(kind: u64) -> u64 {
+    if kind == H_REDUCE { return 2 }
+    if kind == H_SORT { return 0 }
+    1
+}
+
+pub fn hof_cb_arity(kind: u64) -> u64 {
+    if kind == H_REDUCE || kind == H_SORT_BY { return 2 }
+    1
+}
+
+fn hof_err(msg: str, sp: Span) -> ScriptError {
+    ScriptError { msg: msg.clone(), line: sp.line, col: sp.col }
+}
+
+fn hof_state_mem(hs: HofState) -> u64 {
+    let total = 64 + val_mem(hs.cb) + val_mem(hs.acc) + val_mem(hs.pivot)
+    for i in 0..hs.items.len() { total += val_mem(hs.items[i]) }
+    for i in 0..hs.out.len() { total += val_mem(hs.out[i]) }
+    total
+}
+
+fn take_arg_owned(mut args: Vec<Val>, i: u64, sp: Span) -> Val fails { ScriptError } {
+    if i < args.len() { return std.mem.replace(mut args[i], Val.Unit) }
+    fail hof_err("higher-order argument missing", sp)
+}
+
+fn take_array_items(move v: Val, sp: Span) -> Vec<Val> fails { ScriptError } {
+    match move v {
+        .Arr(xs) => xs,
+        _ => fail hof_err("higher-order method requires an array receiver", sp),
+    }
+}
+
+fn build_hof_state(kind: u64, move recv: Val, move args: Vec<Val>, script: Script, sp: Span) -> (HofState, u64) fails { ScriptError } {
+    let items = take_array_items(move recv, sp)?
+    let a_vec = args
+    let init_v = if kind == H_REDUCE { take_arg_owned(mut a_vec, 0, sp)? } else { Val.Unit }
+    let cb_v = if kind == H_SORT { Val.Unit } else if kind == H_REDUCE { take_arg_owned(mut a_vec, 1, sp)? } else { take_arg_owned(mut a_vec, 0, sp)? }
+    if kind != H_SORT {
+        let ok_cb = cb_v is .Func
+        if !ok_cb { fail hof_err("higher-order callback must be a function", sp) }
+        let fn_idx = if cb_v is .Func(f) { f.fn_index } else { 0 }
+        if fn_idx >= script.fns.len() { fail hof_err("callback function index out of range", sp) }
+        let arity = script.fns[fn_idx].arity
+        let want = hof_cb_arity(kind)
+        if arity != want {
+            fail hof_err("wrong arity for callback: expected ${want}, got ${arity}", sp)
+        }
+    }
+    let idx_init: u64 = if kind == H_SORT || kind == H_SORT_BY { 1 } else { 0 }
+    let hs = HofState { kind: kind, cb: cb_v, items: items, out: [], acc: init_v, pivot: Val.Unit, idx: idx_init, j: 0, phase: PH_START, span: sp }
+    let m = hof_state_mem(hs)
+    (hs, m)
+}
+
+fn hof_set_val(mut vm: Vm, mut slot_ref: Val, move v: Val, sp: Span) fails { ScriptError } {
+    let nvm = val_mem(v)
+    charge_mem(mut vm, nvm, sp)?
+    let old = std.mem.replace(mut slot_ref, move v)
+    release_mem(mut vm, val_mem(old))
+}
+
+fn hof_push_out(mut vm: Vm, mut vec_ref: Vec<Val>, move v: Val, sp: Span) fails { ScriptError } {
+    let nvm = val_mem(v)
+    charge_mem(mut vm, nvm, sp)?
+    vec_ref.push(move v)
+}
+
+fn clone_budget(mut vm: Vm, v: Val, sp: Span) -> Val fails { ScriptError } {
+    let vm_bytes = val_mem(v)
+    check_mem_fits(vm, vm_bytes, sp)?
+    if vm_bytes > 512 { charge_steps(mut vm, copy_extra_steps(vm_bytes), sp)? }
+    v.clone()
+}
+
+fn sort_val_cmp(a: Val, b: Val, sp: Span) -> i64 fails { ScriptError } {
+    if a is .Int(x) && b is .Float(y) {
+        let c = compare_int_f64(x, y)
+        if c == -1 { return -1 }
+        if c == 1 { return 1 }
+        return 0
+    }
+    if a is .Float(y) && b is .Int(x) {
+        let c = compare_int_f64(x, y)
+        if c == -1 { return 1 }
+        if c == 1 { return -1 }
+        return 0
+    }
+    if a is .Int(x) && b is .Int(y) {
+        if x < y { return -1 }
+        if x > y { return 1 }
+        return 0
+    }
+    if a is .Float(fx) && b is .Float(fy) {
+        if fx.is_nan() && fy.is_nan() { return 0 }
+        if fx.is_nan() { return 1 }
+        if fy.is_nan() { return -1 }
+        if fx < fy { return -1 }
+        if fx > fy { return 1 }
+        return 0
+    }
+    if a is .Text(s1) && b is .Text(s2) {
+        if s1 < s2 { return -1 }
+        if s1 > s2 { return 1 }
+        return 0
+    }
+    if a is .Bool(b1) && b is .Bool(b2) {
+        if b1 == b2 { return 0 }
+        if !b1 { return -1 }
+        return 1
+    }
+    fail hof_err("sort elements must be mutually comparable", sp)
+}
+
+fn apply_sort_insert(mut vm: Vm, mut hs: HofState) -> HofPlan fails { ScriptError } {
+    let sp = hs.span
+    if hs.idx >= hs.items.len() || hs.j > hs.idx {
+        fail hof_err("sort index state error", sp)
+    }
+    let shifts = hs.idx - hs.j
+    charge_steps(mut vm, 2 + shifts * 4, sp)?
+    let removed = hs.items.remove(hs.idx) catch { std.NotFound {} => fail hof_err("sort remove failed", sp) }
+    hs.items.insert(hs.j, removed) catch { std.NotFound {} => fail hof_err("sort insert failed", sp) }
+    hof_set_val(mut vm, mut hs.pivot, Val.Unit, sp)?
+    hs.idx += 1
+    hs.phase = PH_START
+    HofPlan { act: HP_PUT, args: [], result: Val.Unit }
+}
+
+
+fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPlan fails { ScriptError } {
+    let sp = hs.span
+    if ti >= vm.frames.len() { fail hof_err("higher-order frame missing", sp) }
+    let kind = hs.kind
+
+    if hs.phase == PH_WAIT_ELEM {
+        if vm.frames[ti].stack.len() == 0 { fail hof_err("higher-order callback result missing", sp) }
+        let v = pop_val(mut vm, sp)?
+        if kind == H_MAP {
+            hof_push_out(mut vm, mut hs.out, move v, sp)?
+        } else if kind == H_FILTER {
+            if !(v is .Bool) { fail hof_err("filter callback must return a bool", sp) }
+            let keep = if v is .Bool(b) { b } else { false }
+            if keep {
+                if hs.idx >= hs.items.len() { fail hof_err("higher-order index error", sp) }
+                let item_c = clone_budget(mut vm, hs.items[hs.idx], sp)?
+                hof_push_out(mut vm, mut hs.out, move item_c, sp)?
+            }
+        } else if kind == H_REDUCE {
+            hof_set_val(mut vm, mut hs.acc, move v, sp)?
+        } else if kind == H_ANY || kind == H_ALL || kind == H_FIND {
+            if !(v is .Bool) { fail hof_err("higher-order predicate callback must return a bool", sp) }
+            let b = if v is .Bool(x) { x } else { false }
+            if kind == H_ANY && b {
+                return HofPlan { act: HP_FINISH, args: [], result: Val.Bool(true) }
+            }
+            if kind == H_ALL && !b {
+                return HofPlan { act: HP_FINISH, args: [], result: Val.Bool(false) }
+            }
+            if kind == H_FIND && b {
+                if hs.idx >= hs.items.len() { fail hof_err("higher-order index error", sp) }
+                let found = std.mem.replace(mut hs.items[hs.idx], Val.Unit)
+                return HofPlan { act: HP_FINISH, args: [], result: found }
+            }
+        }
+        // H_EACH discards `v` (already removed from stack memory accounting by pop_val).
+        hs.idx += 1
+        hs.phase = PH_START
+        return HofPlan { act: HP_PUT, args: [], result: Val.Unit }
+    }
+
+    if kind == H_SORT || kind == H_SORT_BY {
+        if hs.phase == PH_START {
+            if hs.idx >= hs.items.len() {
+                let sorted_items = std.mem.replace(mut hs.items, [])
+                return HofPlan { result: Val.Arr(sorted_items), act: HP_FINISH, args: [] }
+            }
+            let pc = clone_budget(mut vm, hs.items[hs.idx], sp)?
+            hof_set_val(mut vm, mut hs.pivot, move pc, sp)?
+            hs.j = hs.idx
+            hs.phase = PH_SORT_INNER
+            return HofPlan { act: HP_PUT, args: [], result: Val.Unit }
+        }
+        if hs.phase == PH_SORT_INNER {
+            if hs.idx >= hs.items.len() || hs.j > hs.idx { fail hof_err("sort index state error", sp) }
+            if hs.j == 0 { return apply_sort_insert(mut vm, mut hs)? }
+            let jm = hs.j - 1
+            if hs.kind == H_SORT_BY {
+                if jm >= hs.items.len() { fail hof_err("sort index state error", sp) }
+                let a1 = clone_budget(mut vm, hs.items[jm], sp)?
+                let a2 = clone_budget(mut vm, hs.pivot, sp)?
+                hs.phase = PH_SORT_WAIT
+                return HofPlan { act: HP_CALL, args: [a1, a2], result: Val.Unit }
+            }
+            if jm < hs.items.len() {
+                let cmp_cost = 1 + (val_mem(hs.items[jm]) + val_mem(hs.pivot)) / 64
+                charge_steps(mut vm, cmp_cost, sp)?
+                let c = sort_val_cmp(hs.items[jm], hs.pivot, sp)?
+                if c > 0 {
+                    hs.j -= 1
+                    hs.phase = PH_SORT_INNER
+                    return HofPlan { act: HP_PUT, args: [], result: Val.Unit }
+                }
+            }
+            return apply_sort_insert(mut vm, mut hs)?
+        }
+        if hs.phase == PH_SORT_WAIT {
+            let v = pop_val(mut vm, sp)?
+            if v is .Int(c) {
+                if c > 0 && hs.j > 0 {
+                    hs.j -= 1
+                    hs.phase = PH_SORT_INNER
+                    return HofPlan { act: HP_PUT, args: [], result: Val.Unit }
+                }
+                return apply_sort_insert(mut vm, mut hs)?
+            }
+            fail hof_err("sort_by comparator must return an integer", sp)
+        }
+    }
+
+    // PH_START for element-callback kinds.
+    if hs.phase == PH_START {
+        if hs.idx >= hs.items.len() {
+            let fin: Val = if kind == H_MAP || kind == H_FILTER {
+                Val.Arr(std.mem.replace(mut hs.out, []))
+            } else if kind == H_REDUCE {
+                std.mem.replace(mut hs.acc, Val.Unit)
+            } else if kind == H_ANY {
+                Val.Bool(false)
+            } else if kind == H_ALL {
+                Val.Bool(true)
+            } else {
+                Val.Unit
+            }
+            return HofPlan { act: HP_FINISH, args: [], result: fin }
+        }
+        if hs.idx < hs.items.len() {
+            let item_c = clone_budget(mut vm, hs.items[hs.idx], sp)?
+            let cargs: Vec<Val> = []
+            if kind == H_REDUCE {
+                let ac = clone_budget(mut vm, hs.acc, sp)?
+                cargs.push(ac)
+            }
+            cargs.push(item_c)
+                        hs.phase = PH_WAIT_ELEM
+            return HofPlan { act: HP_CALL, args: cargs, result: Val.Unit }
+        }
+    }
+    fail hof_err("invalid higher-order state", sp)
+}
+
+fn push_hof_cb_frame(mut vm: Vm, script: Script, cb_val: Val, move args: Vec<Val>, sp: Span) fails { ScriptError } {
+    if cb_val is .Func(fv) {
+        let cap_mem: u64 = 0
+        for i in 0..fv.captures.len() { cap_mem += val_mem(fv.captures[i]) }
+        check_mem_fits(vm, cap_mem + 64, sp)?
+        if cap_mem > 512 { charge_steps(mut vm, copy_extra_steps(cap_mem), sp)? }
+        let cap_copies: Vec<Val> = Vec.with_capacity<Val>(fv.captures.len())
+        for i in 0..fv.captures.len() { cap_copies.push(fv.captures[i].clone()) }
+        push_script_frame(mut vm, script, fv.fn_index, move args, move cap_copies, sp)?
+        return
+    }
+    fail hof_err("higher-order callback must be a function", sp)
+}
+
+pub fn step_hof_frame(mut vm: Vm, script: Script, ti: u64) -> Option<Val> fails { ScriptError } {
+    if ti >= vm.frames.len() { return .None }
+    let opt = std.mem.replace(mut vm.frames[ti].hof, .None)
+    let .Some(hs) = opt else { return .None }
+    let pre_mem = hof_state_mem(hs)
+    let plan = plan_hof_step(mut vm, script, ti, mut hs)?
+    let sp = hs.span
+    if plan.act == HP_FINISH {
+        release_mem(mut vm, pre_mem)
+        while vm.frames[ti].stack.len() > 0 {
+            let _ = pop_val(mut vm, sp)?
+        }
+        vm.frames.truncate(vm.frames.len() - 1)
+        if vm.frames.len() == 0 { return .Some(plan.result) }
+        push_val(mut vm, move plan.result, sp)?
+        return .None
+    }
+    if plan.act == HP_CALL {
+        push_hof_cb_frame(mut vm, script, hs.cb, move plan.args, sp)?
+    }
+    if ti < vm.frames.len() {
+        vm.frames[ti].hof = .Some(move hs)
+    }
+    .None
+}
+
+pub fn hof_frame_span(vm: Vm, ti: u64) -> Span {
+    if ti < vm.frames.len() {
+        if vm.frames[ti].hof is .Some(h) { return h.span }
+    }
+    Span { line: 1, col: 1 }
+}

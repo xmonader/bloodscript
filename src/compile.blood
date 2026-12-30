@@ -394,6 +394,7 @@ fn op_stack_delta(op: Op, tables: LookupTables, places: [PlaceSpec]) -> i64 {
         .CallBuiltinValue(_, argc) => 0 - argc.to_i64(),
         .CallValue(argc) => 0 - argc.to_i64(),
         .CallCode(_, argc, _) => 1 - argc.to_i64(),
+        .StartHof(_, argc) => 0 - argc.to_i64(),
     }
 }
 
@@ -769,6 +770,18 @@ fn compile_user_or_native_call(name: str, args: [u64], sp: Span, ast: Ast, mut c
 }
 
 fn compile_free_call(name: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    if hof_by_name(name) is .Some(hid) {
+        let want = hof_want_args(hid)
+        if args.len() != want + 1 {
+            fail cerr(arity_msg(name, want + 1, args.len()), sp)
+        }
+        if args.len() > 0 {
+            compile_expr(args[0], ast, mut code, mut c, tables, mut places)?
+            for i in 1..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
+            emit_c(mut code, Op.StartHof(hid, args.len() - 1), sp, mut c, tables, places)
+            return
+        }
+    }
     if builtin_by_name(name) is .Some(bid) {
         if !builtin_args_ok(bid, args.len()) {
             fail cerr(arity_msg(name, builtin_want_total(bid), args.len()), sp)
@@ -818,6 +831,16 @@ fn emit_make_closure(ui: u64, sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: C
 }
 
 fn compile_method_call(target: u64, mname: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    if hof_by_name(mname) is .Some(hid) {
+        let want = hof_want_args(hid)
+        if args.len() != want {
+            fail cerr(arity_msg(mname, want, args.len()), sp)
+        }
+        compile_expr(target, ast, mut code, mut c, tables, mut places)?
+        for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
+        emit_c(mut code, Op.StartHof(hid, args.len()), sp, mut c, tables, places)
+        return
+    }
     if builtin_by_name(mname) is .Some(bid) {
         if !builtin_args_ok(bid, args.len() + 1) {
             fail cerr(arity_msg(mname, builtin_want_total(bid), args.len() + 1), sp)

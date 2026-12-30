@@ -11,6 +11,7 @@ struct Frame {
     ip: u64,
     slots: Vec<Val>,
     stack: Vec<Val>,
+    hof: Option<HofState>,
 }
 
 pub struct Vm {
@@ -26,6 +27,10 @@ pub struct Vm {
 }
 
 @inline
+fn fail_limit_call(sp: Span) -> ScriptError {
+    limit_script_err("call depth limit exceeded", sp.line, sp.col)
+}
+
 fn vm_err(msg: str, sp: Span) -> ScriptError {
     ScriptError { msg: msg.clone(), line: sp.line, col: sp.col }
 }
@@ -34,7 +39,7 @@ pub fn Vm.create(limits: Limits, script: Script) -> Vm {
     let slots: Vec<Val> = if script.fns.len() > 0 { Vec.filled<Val>(script.fns[0].n_slots, .Unit) } else { [] }
     let start = if script.fns.len() > 0 { script.fns[0].start } else { 0 }
     let init_slots = slots.len()
-    let frames: Vec<Frame> = [Frame { fn_index: 0, ip: start, slots: slots, stack: [] }]
+    let frames: Vec<Frame> = [Frame { fn_index: 0, ip: start, slots: slots, stack: [], hof: .None }]
     Vm { frames: frames, steps: 0, max_steps: limits.max_steps, max_call_depth: limits.max_call_depth, max_memory: limits.max_memory, max_string_len: limits.max_string_len, max_value_depth: limits.max_value_depth, mem_bytes: init_slots * 32, limits: limits }
 }
 
@@ -276,7 +281,7 @@ fn push_script_frame(mut vm: Vm, script: Script, fn_idx: u64, move args: Vec<Val
     charge_mem(mut vm, slot_mem, sp)?
     charge_steps(mut vm, nslots / 4 + 1, sp)?
     let slots: Vec<Val> = Vec.filled<Val>(nslots, .Unit)
-    vm.frames.push(Frame { fn_index: fn_idx, ip: start, slots: slots, stack: [] })
+    vm.frames.push(Frame { fn_index: fn_idx, ip: start, slots: slots, stack: [], hof: .None })
     let nti = vm.frames.len() - 1
     for k in 0..arity {
         if k < a_vec.len() {
@@ -297,6 +302,12 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
     loop {
         if vm.frames.len() == 0 { return .Done(.Unit) }
         let ti = vm.frames.len() - 1
+        if vm.frames[ti].hof is .Some(_) {
+            let hsp = hof_frame_span(vm, ti)
+            charge_steps(mut vm, 1, hsp)?
+            let fin = step_hof_frame(mut vm, script, ti)?
+            if fin is .Some(dv) { return .Done(dv) }
+        } else {
         let ip = vm.frames[ti].ip
         if ip >= script.code.len() {
             fail vm_err("program counter out of range", Span { line: 1, col: 1 })
@@ -605,6 +616,19 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                     _ => fail vm_err("attempted to call a non-function value", sp),
                 }
             },
+            .StartHof(hid, argc) => {
+                if argc > vm.frames[ti].stack.len() || vm.frames[ti].stack.len() - argc < 1 {
+                    fail vm_err("stack underflow in higher-order call", sp)
+                }
+                let hargs = pop_vec_in_order(mut vm, argc, sp)?
+                let recv = pop_val(mut vm, sp)?
+                let (hs, smem) = build_hof_state(hid, move recv, move hargs, script, sp)?
+                if vm.frames.len() >= vm.max_call_depth {
+                    fail fail_limit_call(sp)
+                }
+                charge_mem(mut vm, smem, sp)?
+                vm.frames.push(Frame { fn_index: 0, ip: 0, slots: [], stack: [], hof: .Some(move hs) })
+            },
             .CallScript(fi) => {
                 if fi >= script.fns.len() { fail vm_err("function index out of range", sp) }
                 let arity = script.fns[fi].arity
@@ -843,6 +867,7 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 for s in 0..vm.frames[ti].stack.len() {
                     leftover = leftover + val_mem(vm.frames[ti].stack[s])
                 }
+                if vm.frames[ti].hof is .Some(h) { leftover += val_mem(Val.Unit) }
                 release_mem(mut vm, leftover)
                 vm.frames.truncate(vm.frames.len() - 1)
                 if vm.frames.len() == 0 {
@@ -850,6 +875,7 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 }
                 push_val(mut vm, move ret, sp)?
             },
+        }
         }
     }
 }

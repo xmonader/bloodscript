@@ -336,6 +336,23 @@ every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_dep
      `val_mem` includes captured value memory so captured data counts towards `max_memory`, and capture
      cloning charges steps and memory before allocating.
 
+7. Higher-order methods on VM frames (milestone 3):
+   - `map`, `filter`, `reduce`, `each`, `any`, `all`, `find`, `sort`, `sort_by` are VM built-in frames
+     (`Frame.hof` state machines stepped one transition per `run_inner` turn, each transition charged a VM
+     step plus size-proportional clone/compare/shift charges). Callbacks are script function values invoked
+     by pushing script VM frames (`push_script_frame`); script recursion and nested higher-order calls
+     never recurse on the host stack and count towards `max_call_depth` and `max_memory`.
+   - All higher-order methods are pure with respect to the input array (they iterate/move snapshot values
+     and return new values): `map` returns mapped array; `filter` (predicate returns bool) filtered array;
+     `reduce(init, fn)` calls `fn(acc, x)` returning final accumulator; `each` calls `fn(x)` for side effects
+     and returns unit (use host functions for external side effects since captures are per-call values);
+     `any`/`all` short-circuit returning bool; `find` returns first matching element or unit if none;
+     `sort()` and `sort_by(cmp)` return a new sorted array leaving the input unchanged. `sort` orders mutually
+     comparable ints/floats/strings/bools (`NaN` sorted last, mixed numbers exact); `sort_by` calls `cmp(a, b)`
+     which must return an integer (`< 0`, `0`, `> 0`). Comparator callback uses insertion-sort VM state:
+     outer index increases monotonically to `n` and inner index only decreases to `0`, so even an inconsistent
+     comparator terminates within bounded steps without trapping or hanging.
+
 ## Status
 
 ### Milestone 1 (walking skeleton): done, review defects fixed

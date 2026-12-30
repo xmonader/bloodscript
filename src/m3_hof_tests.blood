@@ -1,0 +1,120 @@
+namespace bloodscript
+
+struct HofHost {
+    hits: u64,
+    sum: i64,
+}
+
+fn hof_note(mut h: HofHost, mut c: Call) {
+    h.hits += 1
+    let .Some(n) = c.int(0) else { return }
+    h.sum += n
+    c.ret = .Bool(n == 2)
+}
+
+fn hof_run(src: str) -> Val fails { ScriptError } {
+    let e = Engine.create<HofHost>()
+    e.register("note", 1, hof_note)
+    let s = e.compile(src)?
+    let h = HofHost { hits: 0, sum: 0 }
+    e.run(s, mut h)?
+}
+
+fn hof_run_int(src: str) -> i64 fails { ScriptError } {
+    let v = hof_run(src)?
+    if v is .Int(n) { return n }
+    fail ScriptError { msg: "expected int from hof run, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+test "map filter reduce with closures and captures" {
+    assert val_eq(hof_run("[1, 2, 3].map({ x => x * 2 })")?, Val.Arr([Val.Int(2), Val.Int(4), Val.Int(6)]))
+    assert val_eq(hof_run("let k = 10\n[1, 2, 3].map({ x => x + k })")?, Val.Arr([Val.Int(11), Val.Int(12), Val.Int(13)]))
+    assert val_eq(hof_run("[1, 2, 3, 4, 5].filter({ x => x % 2 == 1 })")?, Val.Arr([Val.Int(1), Val.Int(3), Val.Int(5)]))
+    assert hof_run_int("[1, 2, 3, 4].reduce(10, { acc, x => acc + x })")? == 20
+    assert hof_run_int("[1, 2, 3].map({ x => x + 1 }).reduce(0, { acc, x => acc + x })")? == 9
+    assert hof_run_int("fn twice(x) { x * 2 }\n[1, 2, 3].map(twice).reduce(0, { a, b => a + b })")? == 12
+}
+
+test "each any all find with host side effects and short circuit" {
+    let e = Engine.create<HofHost>()
+    e.register("note", 1, hof_note)
+    let s1 = e.compile("let r = [5, 6, 7].each({ x => note(x) })
+r")?
+    let h = HofHost { hits: 0, sum: 0 }
+    let v1 = e.run(s1, mut h)?
+    assert v1 is .Unit && h.hits == 3 && h.sum == 18
+
+    let s2 = e.compile("let r = [1, 2, 3].any({ x => note(x) })
+r")?
+    let h2 = HofHost { hits: 0, sum: 0 }
+    let v2 = e.run(s2, mut h2)?
+    assert v2 is .Bool(true)
+    assert h2.hits == 2 // short-circuit after first two elements (1: false note(1), 2: true note(2))
+
+    assert val_eq(hof_run("[1, 2, 3].any({ x => x > 2 })")?, .Bool(true))
+    assert val_eq(hof_run("[1, 2, 3].all({ x => x > 0 })")?, .Bool(true))
+    assert val_eq(hof_run("[1, 2, 3].all({ x => x > 1 })")?, .Bool(false))
+    assert val_eq(hof_run("[10, 20, 30].find({ x => x == 20 })")?, .Int(20))
+    assert val_eq(hof_run("[10, 20].find({ x => x == 99 })")?, .Unit)
+}
+
+test "sort and sort_by including inconsistent comparators" {
+    assert val_eq(hof_run("[9, 1, 5, 2].sort()")?, Val.Arr([Val.Int(1), Val.Int(2), Val.Int(5), Val.Int(9)]))
+    assert val_eq(hof_run("let a = [3, 1, 2]
+let b = a.sort()
+[a[0], b[0], b[2]]")?, Val.Arr([Val.Int(3), Val.Int(1), Val.Int(3)]))
+    assert val_eq(hof_run(r#"["b", "a", "c"].sort()"#)?, Val.Arr([Val.Text("a"), Val.Text("b"), Val.Text("c")]))
+    assert val_eq(hof_run("[5, 1, 4].sort_by({ a, b => b - a })")?, Val.Arr([Val.Int(5), Val.Int(4), Val.Int(1)]))
+    // inconsistent comparator must not hang or trap
+    let r = hof_run("[1, 2, 3, 4].sort_by({ a, b => 1 })")?
+    if r is .Arr(xs) { assert xs.len() == 4 } else { assert false }
+    let bad_cmp = hof_run_err("[3, 1].sort_by({ a, b => \"bad\" })")
+    assert bad_cmp.line >= 1
+}
+
+fn hof_run_err(src: str) -> ScriptError {
+    let e = Engine.create<HofHost>()
+    e.register("note", 1, hof_note)
+    let s = e.compile(src) catch { err => return err }
+    let h = HofHost { hits: 0, sum: 0 }
+    let _ = e.run(s, mut h) catch { err => return err }
+    ScriptError { msg: "expected error", line: 0, col: 0 }
+}
+
+test "nested higher-order calls callbacks calling other functions and VM frames" {
+    assert val_eq(hof_run("[[1, 2], [3]].map({ row => row.map({ y => y * 2 }) })")?, Val.Arr([Val.Arr([Val.Int(2), Val.Int(4)]), Val.Arr([Val.Int(6)])]))
+    assert hof_run_int("fn fact(n) { if n <= 1 { 1 } else { n * fact(n - 1) } }
+[1, 2, 3, 4].map({ x => fact(x) }).reduce(0, { a, b => a + b })")? == 33
+    assert hof_run_int("[1, 2, 3, 4].map({ x => x + 1 }).filter({ x => x > 2 }).reduce(0, { a, b => a + b })")? == 3 + 4 + 5
+}
+
+test "higher-order callback runtime errors and arity errors with positions" {
+    let e1 = hof_run_err("[1].map({ x => x / 0 })")
+    assert e1.msg == "division by zero" && e1.line == 1
+    let e2 = hof_run_err("[1].map({ a, b => a })")
+    assert e2.msg.contains("arity") && e2.line == 1
+    let e3 = hof_run_err("[1].map(5)")
+    assert e3.msg.contains("callback") || e3.msg.contains("function")
+    let e4 = hof_run_err("let a = [1]
+a.frobnicate(2)")
+    let _ = e4
+}
+
+test "higher-order frames leave no memory drift across many iterations" {
+    let e = Engine.create<HofHost>()
+    e.register("note", 1, hof_note)
+    e.limits.max_memory = 30_000
+    e.limits.max_steps = 50_000_000
+    let src = "let a = [1, 2, 3, 4, 5]\nfor i in 0..20000 {\n let b = a.map({ x => x + i }).filter({ y => y > 0 })\n let r = a.reduce(0, { acc, x => acc + x })\n}\n7"
+    assert hof_run_int_with(e, src)? == 7
+    let src2 = "let a = [5, 1, 4]\nfor i in 0..2000 {\n let s = a.sort()\n let s2 = a.sort_by({ x, y => x - y })\n}\n7"
+    assert hof_run_int_with(e, src2)? == 7
+}
+
+fn hof_run_int_with(e: Engine<HofHost>, src: str) -> i64 fails { ScriptError } {
+    let s = e.compile(src)?
+    let h = HofHost { hits: 0, sum: 0 }
+    let v = e.run(s, mut h)?
+    if v is .Int(n) { return n }
+    fail ScriptError { msg: "expected int", line: 0, col: 0 }
+}
