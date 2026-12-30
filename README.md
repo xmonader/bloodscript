@@ -2,7 +2,7 @@
 
 An embeddable, sandboxed scripting language for Blood programs (targeting Blood `0.0.25`, pure Blood,
 `caps: []`, no FFI). `PLAN.md` is the specification, decisions, benchmark results and roadmap; this
-repository delivers milestones 1, 2 and 3 plus the milestone review hardening fixes.
+repository delivers milestones 1, 2, 3 and 4 plus the review hardening fixes.
 
 ## Layout
 
@@ -10,6 +10,8 @@ repository delivers milestones 1, 2 and 3 plus the milestone review hardening fi
 - `workspace.blood` — workspace grouping `.`, `cli`, `bench` and `spikes/embedding`, toolchain `0.0.25`.
 - `cli/` — workspace member `bloodscript_cli` (entry `bloodscript_cli.main`) that runs scripts.
 - `bench/` — workspace member `bloodscript_bench` with `blood bench` benchmarks against pure-Blood `pkg/lua`.
+- `examples/embed/` — workspace member `example_orders`: order-rules embedding example (`blood run example_orders.main`).
+- `docs/embedding.md` — full embedding guide; all 8 of its code blocks are extracted and run as compiled, tested code.
 
 ## Build, test and benchmark
 
@@ -63,13 +65,33 @@ A native is a `fn(mut C, mut Call) -> ()`: arguments arrive in `c.args` (`c.int(
 `c.text(i)` read them and set `c.err` on a type mismatch), the return value goes in `c.ret` and a script
 error goes in `c.err`. `Script` records a fingerprint of the engine's native names and arities at compile
 time: `Engine.run` refuses a script on a different native registry or after new registrations (returns a
-`native registry mismatch` error). Re-registering a name replaces its arity and function in place at its
+`native registry mismatch` error; fingerprint covers names, arities and native kind). Re-registering a name replaces its arity and function in place at its
 existing index. Host return values are checked against string-length and value-nesting limits on entry.
 Errors set in `c.err` (including `c.int`/`c.text` type errors) are catchable by script `try/catch` when the
 script runs under `Engine.run`; sandbox limit errors (steps, memory, call depth, string/value size) are
 never catchable.
 
-## Language (milestones 1–3)
+More embedding APIs (full guide in `docs/embedding.md`):
+
+- Install as a Git dependency: `blood pkg add github:xmonader/bloodscript` (or `Dep { name: "bloodscript", source: .Git { url: "https://github.com/xmonader/bloodscript.git", branch: "main" }, caps: [] }` in `package.blood`, then `blood pkg lock`).
+- Typed helpers on `Call`: `int`, `float`, `text`, `bool`, `array`, `map`, `function`, `handle`, `handle_id`,
+  `check_handle` (handle table liveness/kind check) and generic `arg`/`set` with `FromVal`/`IntoVal` traits
+  (`i64`, `f64`, `bool`, `str`, `Val`, `Vec`, `Option`, `Map<str, T>`). Errors name function and argument.
+- Handles `Val.Handle { kind, id }`: identity equality, `<Kind #id>` display (`<File #3>`), `type_of` `"handle"`,
+  opaque to arithmetic; methods such as `file.read()` dispatch to registered native `read(file)`;
+  `HandleTable` tracks live ids so stale or wrong-kind handles are script errors.
+- `Host` service (`e.register_host(name, arity, doc)` and `e.run_with_host(script, mut ctx)` with
+  `needs { bloodscript.Host }`): mix pure and I/O service natives in one script; `Host` layer errors are
+  catchable by script `try/catch` with call-site line/column, limit errors never catchable. Library stays `caps: []`.
+- Host calls script: `e.call(script, "name", args, mut ctx)?` and `e.call_val(script, fn_val, args, mut ctx)?`
+  (each call on a fresh VM so no memory-accounting accumulation). Persistent `Scope` (`e.create_scope`,
+  `scope.set_global`/`get_global`, `e.compile_in_scope`, `e.run_scope`, `e.eval_scope`) keeps globals and earlier
+  functions across chunks. Host constants (`e.set_const`), optional function docs and `e.registered()` listing.
+- Per-run limits (`e.run_with_limits`), stats (`e.run_with_stats` -> `steps`, `memory_bytes`,
+  `peak_memory_bytes`, and `Vm.steps_used`/`memory_used`) and pausable `Runner` (`e.runner`,
+  `runner.run_for(budget)` returning `.Paused` or `.Done(v)`).
+
+## Language (milestones 1–4)
 
 - Values: unit `()`, `bool`, `i64`, `f64`, strings with escapes (`\n`, `\r`, `\t`, `\\`, `\"`, `\0`),
   arrays `[1, 2]` and string-keyed maps `#{ key: value, "k 2": value }`.
@@ -93,6 +115,8 @@ never catchable.
 - Method calls `x.f(y)` on places by reference (built-ins): `len`, `push`, `pop`, `insert`, `remove`,
   `contains`, `keys`, `values`, `to_string`, `type_of` (plus `to_int`, `to_float`). Non-place receivers
   work by value. `x.f(y)` on script functions or natives with matching arity `f(x, y)` sugar calls by value.
+- Block expressions `{ let a = 2; a * 3 }` when braces are not closure parameters; closures `{ x => ... }`.
+- Block expressions `{ let a = 2; a * 3 }` when braces are not closure parameters; closures `{ x => ... }`.
 - Comments `//` and newline-terminated statements with optional `;`.
 
 ## Limits (`Limits` on `e.limits`)
@@ -111,4 +135,4 @@ never catchable.
 | `max_source_len` | 1,048,576 | Max source bytes (checked before lexing/parsing) |
 
 `max_value_depth` is capped at 512 internally; parser recursion is hard-capped at 512 frames even if
-`max_parse_depth` is raised. `PLAN.md` Status lists remaining milestone 4–6 gaps.
+`max_parse_depth` is raised. `PLAN.md` Status lists remaining milestone 5–6 gaps.

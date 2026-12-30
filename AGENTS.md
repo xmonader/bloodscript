@@ -14,7 +14,7 @@ follow its decisions. If one proves impossible, change `PLAN.md` in the same com
 
 ## Rules
 
-- The library stays `caps: []`, with no FFI and no `Unsafe`. Only `cli/` touches the host.
+- The library stays `caps: []`, with no FFI and no `Unsafe`. `cli/` and `examples/embed/` run host programs; library `run_with_host` only calls the abstract `Host` service (`needs { Host }`) supplied by callers.
 - No script may trap the host. Use checked arithmetic, bounds checks and char-boundary checks, and
   report a script error with line and column.
 - Script calls never recurse on the host stack. Parser recursion has a depth limit.

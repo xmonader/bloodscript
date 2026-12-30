@@ -400,6 +400,67 @@ every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_dep
      pending `HostReply`) and calls `vm.run` again; host errors then flow through the same catchable path as
      VM runtime errors instead of escaping `Engine.run` uncatchably.
 
+10. Embedding API and milestone 4 decisions:
+   - `Host` service is `pub service Host { fn call(name: str, args: [Val]) -> Val fails { ScriptError }; }` in
+     namespace `bloodscript` (used as `bloodscript.Host` outside). Pure natives
+     use `e.register(name, arity, run, doc?)` and service-backed functions use `e.register_host(name, arity, doc?)`.
+     `Script` native registry fingerprint includes `(name, arity, is_service)`; a compiled script called on an
+     engine with a different native table fails `native registry mismatch` (unknown/wrong-arity functions fail
+     at compile time as before). `Native.run` is `Option<fn>` so service entries carry no dummy function pointer;
+     `is_service` distinguishes them at host-call time.
+   - `e.run_with_host(script, mut ctx)?` has `needs { bloodscript.Host }` and drives the same resumable VM core:
+     `is_service` natives call `Host.call(name, args)` on the provided layer and everything else calls the
+     stored `fn(mut C, mut Call)` on `ctx`. `Host.call` errors and `c.err` errors are delivered via
+     `vm.resume_host_err(msg, call_sp)` so they are catchable script errors with the native call-site line/col
+     (and `message` equal to the host message); limit errors never go through `resume_host_err`. Calling a
+     service native under plain `e.run` produces a positioned catchable script error
+     `host function 'NAME' requires run_with_host`. Library stays `caps: []`; root `package.blood` declares
+     `test_caps: [.Stdio]` so tests can wire `std.sys.Stdio.Null` into a Stdio-needing test layer (never used in `caps`).
+   - Handles are `Val.Handle { kind: str, id: u64 }`: equality by `(kind, id)`, display `<kind #id>` (e.g.
+     `<File #3>`), `type_of` `"handle"`, `val_mem` `64 + kind.len()`, rejected by arithmetic/place indexing as
+     script errors. `HandleTable` keeps tombstone entries indexed by `id - 1` (ids start at 1 and are never
+     reused; `free` sets `live = false`) so `alloc`, `is_live` and `free` are O(1). Handle methods use existing
+     native method-name sugar (`x.read()` -> registered native `read` with arity `argc + 1`, receiver handle
+     passed as arg 0 by value). Handle field/method without a matching native fails positioned script error
+     (`LoadPlace` path and `LoadField` path both name the field).
+   - `Call` carries `fn_name` (populated by engine drivers; direct `Call` construction without it falls back
+     to the old unprefixed messages). Helpers `int`, `float`, `text`, `bool`, `array`, `map` (`Vec<MapField>`),
+     `function` (`FnValue`), `handle`, `handle_id`, `check_handle` (`HandleTable` liveness + kind) and generic
+     `arg<T: FromVal>(i, what)` / `set<T: IntoVal>(v)` return `Option` and set `c.err` naming function and
+     argument index. `FromVal`/`IntoVal` implemented for `i64`, `f64`, `bool`, `str`, `Val`, `Vec<T>`,
+     `Option<T>` (`.None` <-> `()`) and `Map<str, T>` (`std.Map<str, T>`). Generic methods are declared as `Call.arg` and `Call.set` (called `c.arg`, `c.set`).
+   - `FromVal`/`IntoVal` symbols: declared in `src/convert.blood` with free wrappers `from_val`/`to_val`.
+     `IntoVal` on `Map` uses `Map.entries()` requiring `T: std.Clone` (bound `T: IntoVal + std.Clone`).
+   - Host constants use `e.set_const(name, v)` (`map` keys sorted) and compile into `Script.consts` via
+     `Op.LoadConst` (embedded values mean editing engine constants never invalidates already-compiled
+     scripts; locals shadow constants). `e.registered()` lists user natives (`kind` `"native"`), service fns
+     (`"host"`) and constants (`"const"`, arity 0, doc `"constant"`). Duplicate `register` replaces in place.
+   - Host-to-script calls `e.call` / `e.call_val` create a fresh empty VM (`Vm.create_empty` + `Vm.start_function` (wrapping `push_script_frame`)), so repeated calls never accumulate memory
+     accounting; errors position at line 1, col 1 for argument/lookup failures or native/call spans inside
+     the callee. Name lookup picks the last `FnInfo` matching the function name in `script.fns`.
+   - Persistent `Scope`: `Scope` accumulates `code`, `places`, `fns` and callable `FnSig`s of previous chunks.
+     Chunk compilation runs `compile_full` with `ScopeAppend` (`fn_offset = prior fns.len()`): code starts at
+     prior `code.len()` so jumps are absolute without relocation, `fn_arities` and `FnSig.fn_index` use the
+     combined `fn_index`, and `MakeClosure`/`CallCode` add `fn_offset` to local `unit` indices. Chunk main
+     `FnInfo` sits at `fns[base_fn]` (`Script.entry_fn`). Persistent global `let` names map to fixed slots
+     `< global_count` seeded into main `CState.by_name` (`c.is_scope_main`); `let name = ...` on an existing
+     name reuses that slot (`StoreLocal`), move-on-last-use is disabled in scope main so slot values survive,
+     and `Op.Return` on main frame copies the global prefix to `Vm.out_globals` which `run_scope` writes back
+     to `Scope.slots`. `e.call` on a scope chunk script can also call its named functions by name.
+   - Per-run limits `e.run_with_limits` and stats `e.run_with_stats` (`RunStats { steps, memory_bytes,
+     peak_memory_bytes }`) do not mutate `e.limits`; `Vm.peak_mem_bytes` is high-water memory, refreshed on
+     memory and step charges. Pausable runs use `Vm.slice_budget` (`u64::MAX` default) checked in `step_one`
+     before each op: reaching the slice budget yields via `StepOut.Yield`/`VmExit.Yield` (`Runner` maps this
+     to `RunProgress.Paused`) without touching `max_steps` or raising any catchable error; genuine `max_steps`
+     overruns still raise `limit_script_err("step limit exceeded")`. `Runner` drives pure natives inline
+     across slices so native calls can interleave with paused computation.
+   - Git dependency layout verified for real: `blood pkg add github:xmonader/bloodscript --branch main`
+     writes `Dep { name: "bloodscript", source: .Git { url: "https://github.com/xmonader/bloodscript.git", branch: "main" } }`
+     and after `blood pkg lock` passes `blood check` and `blood test` in an external package (`caps: []` for the
+     dep). Root `package.blood` has `src: "src"` so workspace membership of `cli`, `examples/embed`, etc. does
+     not pull examples or CLI into consumers. Doc code blocks in `docs/embedding.md` are verified verbatim by
+     extracting all 8 `blood` blocks into standalone package files and running `blood check` and `blood test`.
+
 ## Status
 
 ### Milestone 1 (walking skeleton): done, review defects fixed
@@ -445,18 +506,16 @@ What works now (tested across the workspace including `spikes/embedding` and ben
 
 Known gaps (not in milestone 2, deferred to milestones 3–6):
 
-- Milestone 3 features are delivered (see the Milestone 3 section below). Milestone 4 embedding APIs are
-  still pending.
+- Milestone 3 and milestone 4 features are delivered (see the Milestone 3 and Milestone 4 sections).
 - No labelled `break`/`continue`; `for` iterates arrays and
   integer ranges, not map keys directly (use `m.keys()` with `for`). Maps have string keys only.
 - Built-ins beyond the required list (e.g. higher-order `map`/`filter`/`sort`, numeric library) are not
   added yet (library milestone 6); method calls to user natives or script functions pass receiver by value.
 - Move-on-last-use is deliberately conservative (only non-loop top-level statements, Var name count 1 in
   remaining statements); other copies remain value copies via `LoadLocal` cloning.
-- `Host` service API, handles, host->script calls and persistent scope are milestone 4. Property/fuzz
-  testing (`blood test --fuzz`) and hostile-input fuzzing of lexer/parser/compiler are milestone 5 (depth,
-  memory and string limits themselves are implemented and tested now). REPL and golden example programs
-  are milestone 6.
+- Property/fuzz testing (`blood test --fuzz`) and hostile-input fuzzing of lexer/parser/compiler are
+  milestone 5 (milestone 4 embedding APIs are delivered below). CLI REPL and golden example programs
+  (beyond `examples/embed`) are milestone 6.
 - Method syntax for registered natives and script functions exists by value; only VM built-ins write
   mutations back through a place reference.
 
@@ -494,10 +553,7 @@ Review Part 1 hardening also completed in this round (each with regression tests
   `break value`; strings quoted and escaped inside container display; built-in name collision compile
   error; CLI `--max-steps N` and `max_source_len`.
 
-Known gaps (deferred to milestones 4–6; milestone 4 NOT started):
-
-- No `Host` service API, script `Handle` values, host-to-script function calls or persistent script scope
-  (milestone 4). Top-level `fn` names are visible as function values and calls from script only.
+Known gaps after milestone 3 (embedding gaps now closed by milestone 4 below):
 - Higher-order methods iterate snapshot copies and are pure with respect to the input array (mutations
   inside callbacks via captures do not write back to outer variables because captures are by value).
 - Native/script method sugar `x.f(y)` outside built-ins passes the receiver by value (only VM built-ins on
@@ -506,3 +562,61 @@ Known gaps (deferred to milestones 4–6; milestone 4 NOT started):
   harnesses are milestone 5 hardening work; manual hostile-limit and 15,000-script fuzz checks plus the
   regression suites pass. `to_int` on NaN/inf/out-of-range is a catchable runtime error by design.
 - REPL and golden example programs are milestone 6.
+
+### Milestone 4 (embedding): done, third-review hardening applied
+
+Third-review Part 1 fixes landed first (`71cc4b2`, `c5a0d73`), each with deterministic regression tests
+that failed before the fix (internal `Vm.work_units` container-slot walk counter, not wall clock):
+- Root cause of HOF quadratic time: `step_hof_frame` recomputed `hof_state_mem` (scanning all `items` and
+  `out` elements) on every element transition. Now `hof_state_mem` runs only once at build and once at
+  finish/drop (releasing exact residual HOF memory; moved result fields release their contribution at move
+  time so `vm.mem_bytes` stays exact). Per-element HOF memory is updated incrementally by element value
+  (`hof_push_out`/`hof_set_val`). Root cause of `a[5] = i` O(n) cost: `.StorePlace` scanned the entire root
+  container with `val_mem` twice per store; now `place_store_delta` plans the path read-only and returns
+  exact leaf memory delta plus map-insert shift work (charged in steps before applying), and `place_store`
+  applies without scanning or failing mid-way. Copying/large container walks (`SlotIndexGet`, `LoadIndex`,
+  `LoadField`, `push_val`) pre-charge size-proportional steps and memory headroom; caught builtin/method
+  errors on nested places restore the receiver container and leave it byte-identical in the slot.
+- Before/after wall-clock (`blood build cli -o .work/bloodscript` dev binary, `-e` wall time including
+  process start and script array literal construction, this host):
+  `map` 4,000 ints: 776 ms -> 11 ms; 8,000: 3,839 ms -> 24 ms; 16,000: 5,378 ms (reviewer measurement) -> 84 ms
+  measured now. `filter` 4,000: 1,147 ms -> 18 ms; 8,000: 4,167 ms -> 29 ms. `reduce` 4,000: 846 ms -> 14 ms;
+  8,000: 2,726 ms -> 26 ms. 1,000 `a[5] = i` stores: 4,000-element array 259 ms -> 10 ms; 16,000-element array
+  612 ms -> 28 ms (including literal construction). Hostile `loop { a[5] = 1 }` and `loop { a.map(...) }`
+  over a 10,000-element array stop at the default 1M step limit in ~92–186 ms (well under 1 s). Deterministic
+  `work_units` ratios now pass: map/filter/reduce N=4,000 <= 6x N=1,000; 2,000 stores at N=8,000 <= 2x N=1,000.
+- README states explicitly that `map`, `filter`, `sort` and `sort_by` return a new array and leave the
+  original array unchanged (also `PLAN.md` Decision 7).
+- Non-closure brace literals `{ ... }` parse as block expressions when the tokens after `{` do not form a
+  closure parameter list (`{ => ...` or `ident (, ident)* =>`); `{ => { c += 1` newline `c } }` now works and
+  returns 1. `{ }` evaluates to unit `()`.
+
+What works now (173 workspace tests passing in `blood test`, plus 8 doc-block tests verified separately):
+
+- Pure and `Host` service natives mixed in one script (`run_with_host`, `needs { bloodscript.Host }`); host
+  service errors and `c.err` errors catchable at exact call-site line/column; limit errors never catchable.
+- `Val.Handle { kind, id }` with identity equality, `<Kind #id>` display, `type_of` `"handle"`, `HandleTable`
+  O(1) lifetime/staleness checks (`c.check_handle`), method dispatch to registered natives (`file.read()`).
+- Full `Call` typed helpers and `FromVal`/`IntoVal` conversions; messages name function and argument.
+- Host calls `e.call` and `e.call_val` (fresh VM per call; 500 calls under 80 KB and 1,000 under 100 KB memory
+  caps without leak); compiled scripts reused across contexts.
+- Persistent `Scope` (globals set/read from host, `let` globals and earlier `fn`s and closures kept across
+  chunks, reusable scope chunk scripts; 500 runs under 150 KB memory cap without leak).
+- Host constants, function docs and `e.registered()` listing; per-run limits (`run_with_limits`) and stats
+  (`run_with_stats`, `RunStats`, `Vm.steps_used`/`memory_used`); pausable `Runner.run_for(budget)` resuming to
+  exact results and preserving real step-limit errors.
+- `examples/embed/` order-rules engine uses every milestone 4 feature and is tested and runnable
+  (`blood run example_orders.main`, exit 0). `docs/embedding.md` code blocks verified verbatim.
+- Library usable as Git dependency via `blood pkg add github:xmonader/bloodscript` (tested against GitHub
+  `branch: "main"` and locally against a commit SHA `file://` URL with `blood pkg lock`/`check`/`test`).
+
+Known gaps (milestone 5 and milestone 6 NOT started):
+
+- Formal fuzzing campaign (`blood test --fuzz` hostile lexer/parser/compiler seeds, `Verify` properties) is
+  milestone 5. Hard depth, memory, string, parameter, argument, slot and source limits exist and are tested.
+- CLI REPL (built on `Scope`) and full standard-library polish / golden example programs are milestone 6
+  (built-ins and higher-order methods from milestones 2–3 are present; `examples/embed` is a rules engine,
+  not a golden teaching set). `cli/` runs files and `-e EXPR` only.
+- Non-capturing top-level `fn` declarations (global or in a `Scope`) do not close over top-level `let` global
+  slots; closures stored in globals (`let f = { ... }`) or parameters/constants provide captured state.
+  Handle method sugar requires a registered native with matching `argc + 1` arity at compile time.
