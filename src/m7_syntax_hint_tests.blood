@@ -1,0 +1,21 @@
+namespace bloodscript
+
+test "m7 triple quote and double star give helpful hints" {
+    let e1 = run_plain_err("\"\"\"line one\nline two\"\"\"")
+    assert e1.line == 1 && e1.col == 1
+    assert e1.msg == "use backticks (`...`) for multi-line strings, not triple quotes"
+
+    let e2 = run_plain_err("let s = 1\n\"\"\"multi")
+    assert e2.line == 2 && e2.col == 1 && e2.msg.contains("backticks")
+
+    let e3 = run_plain_err("2 ** 3")
+    assert e3.line == 1 && e3.col == 3
+    assert e3.msg == "operator '**' is not supported; use pow(a, b)"
+
+    let e4 = run_plain_err("let x = 4**2")
+    assert e4.line == 1 && e4.col == 10
+
+    assert run_plain_int("2 * 3 * 4")? == 24
+    assert val_eq(run_plain("pow(2, 3)")?, .Float(8.0))
+    assert val_eq(run_plain("`line a\nline b`.len()")?, .Int(13))
+}

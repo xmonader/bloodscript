@@ -1151,3 +1151,7 @@ numbers were 123,594 ns vs 82,099 ns (`1.51x` full suite) and 108,524 ns vs 80,5
   `a.bs -> b.bs -> a.bs`. Missing-module messages are concise and exact: `module 'path' not found, tried
   path and path.bs` (or `module 'path.bs' not found`), positioned at import string with importer in error
   `file` and no repeated prefixes.
+
+- Lexer guidance errors: `"""` fails at first quote with "use backticks (`...`) for multi-line strings, not
+  triple quotes"; adjacent `**` fails at first star with "operator '**' is not supported; use pow(a, b)".
+  Removed the 6 round-7 `needless_clone` lint advice instances (compiler and capture tests).

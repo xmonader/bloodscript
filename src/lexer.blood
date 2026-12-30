@@ -570,6 +570,9 @@ fn lex_at_depth(src: str, start_line: u64, start_col: u64, str_depth: u64) -> Ve
             tokens.push(Token { kind: .Label(lname), span: span })
             continue
         }
+        if b == '"' && byte_at(src, i + 1) == '"' && byte_at(src, i + 2) == '"' {
+            fail ScriptError { msg: "use backticks (`...`) for multi-line strings, not triple quotes", line: line, col: col }
+        }
         if b == '"' {
             let (kind, next_i, next_line, next_col) = scan_string(src, tok_line, tok_col, i + 1, line, col + 1, str_depth)?
             i = next_i
@@ -579,6 +582,9 @@ fn lex_at_depth(src: str, start_line: u64, start_col: u64, str_depth: u64) -> Ve
             continue
         }
         let b2 = byte_at(src, i + 1)
+        if b == '*' && b2 == '*' {
+            fail ScriptError { msg: "operator '**' is not supported; use pow(a, b)", line: line, col: col }
+        }
         let matched2 = true
         let kind2: TokenKind = if b == '=' && b2 == '>' {
             .FatArrow
