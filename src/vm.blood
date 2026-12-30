@@ -296,6 +296,100 @@ fn place_indices_peek(vm: Vm, n: u64) -> Vec<Val> {
     out
 }
 
+struct ForInSeqVals { a: Val, b: Val, c: Val }
+
+fn op_for_in_seq(mut vm: Vm, ti: u64, aslot: u64, kslot: u64, mslot: u64, sp: Span) fails { ScriptError } {
+    let slen = vm.frames[ti].slots.len()
+    if aslot >= slen || kslot >= slen || mslot >= slen { fail vm_err("local slot out of range", sp) }
+    let rv = pop_val(mut vm, sp)?
+    let ov: ForInSeqVals = if rv is .Arr(_) {
+        match move rv {
+            .Arr(xs) => ForInSeqVals { a: Val.Arr(xs), b: Val.Unit, c: Val.Int(0) },
+            _ => fail vm_err("for-in state error", sp),
+        }
+    } else if rv is .Text(s) {
+        let clen = std.text.char_count(s)
+        let est_mem = sat_add(clen * 96, 128)
+        check_mem_fits(vm, est_mem, sp)?
+        charge_steps(mut vm, sat_add(4, sat_add(clen, clen)), sp)?
+        let chars: Vec<Val> = Vec.with_capacity(clen)
+        let pos: u64 = 0
+        while pos < s.len() {
+            let wl = utf8_len(s.byte(pos))
+            let step = if wl >= 1 && pos + wl <= s.len() && s.is_char_boundary(pos + wl) { wl } else { 1 }
+            let nxt = pos + step
+            chars.push(Val.Text(s[pos..nxt].clone()))
+            pos = nxt
+        }
+        ForInSeqVals { a: Val.Arr(chars), b: Val.Unit, c: Val.Int(2) }
+    } else if rv is .Obj(fs) {
+        let need: u64 = 128
+        for fi in 0..fs.len() {
+            need = sat_add(need, val_mem(fs[fi].val) + fs[fi].key.len() + 160)
+        }
+        check_mem_fits(vm, need, sp)?
+        let fsteps = sat_add(4, sat_add(fs.len() * 3, need / 32))
+        charge_steps(mut vm, fsteps, sp)?
+        let keys: Vec<Val> = Vec.with_capacity(fs.len())
+        let vals: Vec<Val> = Vec.with_capacity(fs.len())
+        for fi in 0..fs.len() {
+            keys.push(Val.Text(fs[fi].key.clone()))
+            vals.push(fs[fi].val.clone())
+        }
+        ForInSeqVals { a: Val.Arr(vals), b: Val.Arr(keys), c: Val.Int(1) }
+    } else {
+        fail vm_err("for-in requires an array, map or string", sp)
+    }
+    let out_arr = ov.a
+    let out_aux = ov.b
+    let out_mode = ov.c
+    let na = val_mem(out_arr)
+    let nb = val_mem(out_aux)
+    let nc = val_mem(out_mode)
+    let tot_new = sat_add(sat_add(na, nb), nc)
+    let tot_old = sat_add(sat_add(vm.frames[ti].slot_bytes[aslot], vm.frames[ti].slot_bytes[kslot]), vm.frames[ti].slot_bytes[mslot])
+    check_mem_fits(vm, sat_add(tot_new, tot_old), sp)?
+    let store_steps = (if na > 256 { na / 64 } else { 0 }) + (if nb > 256 { nb / 64 } else { 0 })
+    charge_steps(mut vm, store_steps, sp)?
+    store_slot_b(mut vm, ti, aslot, out_arr, na, sp)?
+    store_slot_b(mut vm, ti, kslot, out_aux, nb, sp)?
+    store_slot_b(mut vm, ti, mslot, out_mode, nc, sp)?
+}
+
+fn op_for_in_var(mut vm: Vm, ti: u64, aslot: u64, kslot: u64, islot: u64, mslot: u64, selector: u64, dst: u64, sp: Span) fails { ScriptError } {
+    let slen = vm.frames[ti].slots.len()
+    if aslot >= slen || kslot >= slen || islot >= slen || mslot >= slen || dst >= slen {
+        fail vm_err("local slot out of range", sp)
+    }
+    if !(vm.frames[ti].slots[mslot] is .Int(_)) || !(vm.frames[ti].slots[islot] is .Int(iv)) {
+        fail vm_err("for-in loop state invalid", sp)
+    }
+    let mv = match vm.frames[ti].slots[mslot] { .Int(n) => n, _ => 0 }
+    let iv = match vm.frames[ti].slots[islot] { .Int(n) => n, _ => -1 }
+    if iv < 0 { fail vm_err("for-in index out of range", sp) }
+    let ix = iv.to_u64()
+    let use_idx_int = false
+    let src_slot = aslot
+    if selector == 0 || selector == 1 {
+        if mv == 1 {
+            src_slot = kslot
+        } else if selector == 1 {
+            use_idx_int = true
+        }
+    }
+    let item: Val = if use_idx_int {
+        Val.Int(iv)
+    } else {
+        if vm.frames[ti].slots[src_slot] is .Arr(xs) {
+            if ix >= xs.len() { fail vm_err("for-in index out of range", sp) }
+            xs[ix].clone()
+        } else {
+            fail vm_err("for-in sequence slot is not an array", sp)
+        }
+    }
+    store_slot_accounted(mut vm, ti, dst, move item, sp)?
+}
+
 fn bin_pop_arith(mut vm: Vm, bop: BinOp, sp: Span) fails { ScriptError } {
     let b = pop_val(mut vm, sp)?
     let a = pop_val(mut vm, sp)?
@@ -1181,6 +1275,8 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 let bbit: u64 = if hb { 2 } else { 0 }
                 push_val(mut vm, slice_value(tv, sv, ev, abit + bbit, sp)?, sp)?
             },
+            .ForInSeq(aslot, kslot, mslot) => { op_for_in_seq(mut vm, ti, aslot, kslot, mslot, sp)? },
+            .ForInVar(aslot, kslot, islot, mslot, sel, dst) => { op_for_in_var(mut vm, ti, aslot, kslot, islot, mslot, sel, dst, sp)? },
             .LocalBinInt(slot, bop, n) => {
                 if slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
                 if vm.frames[ti].slots[slot] is .Int(a) && (bop == BinOp.Add || bop == BinOp.Sub) {
@@ -1251,7 +1347,9 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                     }
                     if slot < vm.frames[ti].slot_bytes.len() { vm.frames[ti].slot_bytes[slot] = 32 }
                 } else {
-                    let res = bin_arith(bop, vm.frames[ti].slots[slot].clone(), vm.frames[ti].slots[rslot].clone(), sp)?
+                    let sa = vm.frames[ti].slots[slot].clone()
+                    let sb = vm.frames[ti].slots[rslot].clone()
+                    let res = if bop == BinOp.Add { add_values(mut vm, sa, sb, sp)? } else { bin_arith(bop, sa, sb, sp)? }
                     store_slot_accounted(mut vm, ti, slot, move res, sp)?
                 }
             },

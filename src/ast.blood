@@ -106,6 +106,8 @@ pub enum StmtKind {
     Labeled(str, u64),
     BreakLabel(str, u64),
     ContinueLabel(str),
+    Const(str, u64),
+    ForEach(str, str, u64, Vec<u64>),
 }
 
 pub struct Stmt {

@@ -30,6 +30,7 @@ fn empty_scope_append() -> ScopeAppend {
 }
 
 struct NameSets {
+    const_names: std.SecureMap<str, u64>,
     global_fns: std.SecureMap<str, u64>,
     native_names: std.SecureMap<str, u64>,
     nested_fns: std.SecureMap<str, u64>,
@@ -74,6 +75,7 @@ struct CState {
     is_scope_main: bool,
     scope_global_count: u64,
     pending_label: str,
+    const_slots: std.SecureMap<u64, u64>,
 }
 
 struct LookupTables {
@@ -92,6 +94,8 @@ struct LookupTables {
     init_names: Vec<str>,
     init_slots: Vec<u64>,
     global_slot_count: u64,
+    folded_consts: std.SecureMap<u64, u64>,
+    script_const_names: std.SecureMap<str, u64>,
 }
 
 struct PlaceBuild {
@@ -167,6 +171,11 @@ fn free_in_stmts(stmts: [u64], ast: Ast, ns: NameSets, mut bound: std.SecureMap<
                 b_add(mut bound, nm)
                 added.push(nm.clone())
             },
+            .Const(nm, init) => {
+                free_in_expr(init, ast, ns, mut bound, mut seen, mut order)
+                b_add(mut bound, nm)
+                added.push(nm.clone())
+            },
             .Expr(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
             .Return(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
             .Break(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
@@ -174,6 +183,14 @@ fn free_in_stmts(stmts: [u64], ast: Ast, ns: NameSets, mut bound: std.SecureMap<
             .Throw(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
             .Labeled(_, inner) => free_in_stmts([inner], ast, ns, mut bound, mut seen, mut order),
             .Continue | .ContinueLabel(_) => (),
+            .ForEach(vn1, vn2, e, body) => {
+                free_in_expr(e, ast, ns, mut bound, mut seen, mut order)
+                b_add(mut bound, vn1)
+                if vn2.len() > 0 { b_add(mut bound, vn2) }
+                free_in_stmts(body, ast, ns, mut bound, mut seen, mut order)
+                b_sub(mut bound, vn1)
+                if vn2.len() > 0 { b_sub(mut bound, vn2) }
+            },
             .ForArr(vn, it, body) => {
                 free_in_expr(it, ast, ns, mut bound, mut seen, mut order)
                 b_add(mut bound, vn)
@@ -206,7 +223,7 @@ fn free_in_expr(eid: u64, ast: Ast, ns: NameSets, mut bound: std.SecureMap<str, 
     if eid >= ast.exprs.len() { return }
     match ast.exprs[eid].kind {
         .Var(name) => {
-            if !bound.contains(name) && !ns.global_fns.contains(name) && !ns.nested_fns.contains(name) {
+            if !bound.contains(name) && !ns.const_names.contains(name) && !ns.global_fns.contains(name) && !ns.nested_fns.contains(name) {
                 if !seen.contains(name) {
                     seen.insert(name.clone(), 1)
                     order.push(name.clone())
@@ -223,7 +240,7 @@ fn free_in_expr(eid: u64, ast: Ast, ns: NameSets, mut bound: std.SecureMap<str, 
             free_in_expr(v, ast, ns, mut bound, mut seen, mut order)
         },
         .Call(fname, args) => {
-            if !bound.contains(fname) && !ns.global_fns.contains(fname) && !ns.native_names.contains(fname) && !ns.nested_fns.contains(fname) && !is_builtin_name_reserved(fname) {
+            if !bound.contains(fname) && !ns.const_names.contains(fname) && !ns.global_fns.contains(fname) && !ns.native_names.contains(fname) && !ns.nested_fns.contains(fname) && !is_builtin_name_reserved(fname) {
                 if !seen.contains(fname) {
                     seen.insert(fname.clone(), 1)
                     order.push(fname.clone())
@@ -297,6 +314,11 @@ fn walk_units_in_stmts(stmts: [u64], ast: Ast, parent_u: u64, mut units: Vec<FnU
                 walk_units_in_stmts(body, ast, child_u, mut units, mut stmt_units, mut expr_units)
             },
             .Let(_, init) => walk_units_in_expr(init, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+            .Const(_, init) => walk_units_in_expr(init, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+            .ForEach(_, _, e, body) => {
+                walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+                walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+            },
             .Expr(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
             .Return(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
             .Break(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
@@ -441,6 +463,8 @@ fn op_stack_delta(op: Op, tables: LookupTables, places: [PlaceSpec]) -> i64 {
         .BitNot => 0,
         .BitAnd | .BitOr | .BitXor | .Shl | .Shr => -1,
         .Slice(_, _) => -2,
+        .ForInSeq(_, _, _) => -1,
+        .ForInVar(_, _, _, _, _, _) => 0,
         .EnsureBool => 0,
         .Jump(_) => 0,
         .DropTo(_) => 0,
@@ -739,17 +763,21 @@ fn compile_for_range(vname: str, start_e: u64, end_e: u64, inclusive: bool, body
     c.stack_depth = base_stack + 1
 }
 
-fn compile_for_arr(vname: str, arr_e: u64, body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+fn compile_for_arr(vname: str, vname2: str, arr_e: u64, body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    if vname2.len() > 0 && vname == vname2 { fail cerr("duplicate loop variable '${vname}'", sp) }
     let saved_outer = c.locals.len()
     let saved_fn_outer = c.fn_locals.len()
     let base_stack = c.stack_depth
     let arr_slot = alloc_slot(mut c, tables.limits, sp)?
+    let aux_slot = alloc_slot(mut c, tables.limits, sp)?
+    let mode_slot = alloc_slot(mut c, tables.limits, sp)?
     compile_expr(arr_e, ast, mut code, mut c, tables, mut places)?
-    emit_c(mut code, Op.StoreLocal(arr_slot), sp, mut c, tables, places)
+    emit_c(mut code, Op.ForInSeq(arr_slot, aux_slot, mode_slot), sp, mut c, tables, places)
     let idx_slot = alloc_slot(mut c, tables.limits, sp)?
     emit_c(mut code, Op.ConstInt(0), sp, mut c, tables, places)
     emit_c(mut code, Op.StoreLocal(idx_slot), sp, mut c, tables, places)
-    let var_slot = alloc_slot(mut c, tables.limits, sp)?
+    let var1_slot = alloc_slot(mut c, tables.limits, sp)?
+    let var2_slot = alloc_slot(mut c, tables.limits, sp)?
     let res_slot = alloc_slot(mut c, tables.limits, sp)?
     let loop_start = code.len()
     emit_c(mut code, Op.LoadLocal(idx_slot), sp, mut c, tables, places)
@@ -759,9 +787,13 @@ fn compile_for_arr(vname: str, arr_e: u64, body: [u64], sp: Span, ast: Ast, mut 
     emit_c(mut code, Op.JumpIfFalse(0), sp, mut c, tables, places)
     c.loops.push(LoopCtx { label: c.pending_label.clone(), base_stack: base_stack, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
     c.pending_label = ""
-    declare_local(mut c, vname, var_slot, tables.limits, sp)?
-    emit_c(mut code, Op.SlotIndexGet(arr_slot, idx_slot), sp, mut c, tables, places)
-    emit_c(mut code, Op.StoreLocal(var_slot), sp, mut c, tables, places)
+    declare_local(mut c, vname, var1_slot, tables.limits, sp)?
+    let sel1: u64 = if vname2.len() == 0 { 0 } else { 1 }
+    emit_c(mut code, Op.ForInVar(arr_slot, aux_slot, idx_slot, mode_slot, sel1, var1_slot), sp, mut c, tables, places)
+    if vname2.len() > 0 {
+        declare_local(mut c, vname2, var2_slot, tables.limits, sp)?
+        emit_c(mut code, Op.ForInVar(arr_slot, aux_slot, idx_slot, mode_slot, 2, var2_slot), sp, mut c, tables, places)
+    }
     compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     leave_scope(mut c, saved_outer, saved_fn_outer)
     let inc_target = code.len()
@@ -816,7 +848,13 @@ fn compile_jump_stmt_l(is_break: bool, val_eid: u64, label: str, sp: Span, ast: 
 fn compile_assign_inner(target: u64, val: u64, cop: Option<BinOp>, want_val: bool, sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
     if ast.exprs[target].kind is .Var(vname) {
         let .Some(slot) = lookup_local(c, vname) else {
+            if tables.script_const_names.contains(vname) {
+                fail cerr("cannot assign to constant '${vname}'", sp)
+            }
             fail cerr("assignment to undeclared variable '${vname}'", sp)
+        }
+        if c.const_slots.contains(slot) {
+            fail cerr("cannot assign to constant '${vname}'", sp)
         }
         if cop is .Some(cop_op) {
             if val < ast.exprs.len() {
@@ -1380,6 +1418,20 @@ fn compile_stmt(sid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
     if sid >= ast.stmts.len() { fail cerr("internal AST error", Span { line: 1, col: 1 }) }
     let sp = ast.stmts[sid].span
     match ast.stmts[sid].kind {
+        .Const(cname, cinit) => {
+            if tables.folded_consts.contains(sid) { return }
+            let slot = alloc_slot(mut c, tables.limits, sp)?
+            compile_expr(cinit, ast, mut code, mut c, tables, mut places)?
+            emit_c(mut code, Op.StoreLocal(slot), sp, mut c, tables, places)
+            declare_local(mut c, cname, slot, tables.limits, sp)?
+            c.const_slots.insert(slot, 1)
+        },
+        .ForEach(vn1, vn2, it, body) => {
+            let bsd = c.stack_depth
+            compile_for_arr(vn1, vn2, it, body, sp, ast, mut code, mut c, tables, mut places)?
+            emit_c(mut code, Op.Pop, sp, mut c, tables, places)
+            c.stack_depth = bsd
+        },
         .Let(name, init) => {
             compile_expr(init, ast, mut code, mut c, tables, mut places)?
             if c.is_scope_main {
@@ -1423,7 +1475,7 @@ fn compile_stmt(sid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         },
         .ForArr(vname, it, body) => {
             let bsd = c.stack_depth
-            compile_for_arr(vname, it, body, sp, ast, mut code, mut c, tables, mut places)?
+            compile_for_arr(vname, "", it, body, sp, ast, mut code, mut c, tables, mut places)?
             emit_c(mut code, Op.Pop, sp, mut c, tables, places)
             c.stack_depth = bsd
         },
@@ -1525,6 +1577,11 @@ fn count_var_names_in_stmts(stmts: [u64], ast: Ast, mut map: std.SecureMap<str, 
         if sid >= ast.stmts.len() { return }
         match ast.stmts[sid].kind {
             .Let(_, init) => count_var_names_expr(init, ast, mut map, add),
+            .Const(_, init) => count_var_names_expr(init, ast, mut map, add),
+            .ForEach(_, _, e, body) => {
+                count_var_names_expr(e, ast, mut map, add)
+                count_var_names_in_stmts(body, ast, mut map, add)
+            },
             .Expr(e) => count_var_names_expr(e, ast, mut map, add),
             .Return(e) => count_var_names_expr(e, ast, mut map, add),
             .Fn => (),
@@ -1599,6 +1656,8 @@ fn stmt_has_loop(sid: u64, ast: Ast) -> bool {
     match ast.stmts[sid].kind {
         .ForArr(_, _, _) => true,
         .ForRange(_, _, _, _, _) => true,
+        .ForEach(_, _, _, _) => true,
+        .Const(_, e) => expr_has_loop(e, ast),
         .Let(_, e) => expr_has_loop(e, ast),
         .Expr(e) => expr_has_loop(e, ast),
         .Return(e) => expr_has_loop(e, ast),
@@ -1650,7 +1709,7 @@ fn predeclare_block_fns(stmts: [u64], saved_locals: u64, ast: Ast, mut c: CState
 
 fn compile_unit_into(u_idx: u64, ast: Ast, mut code: Vec<Instr>, mut places: Vec<PlaceSpec>, tables: LookupTables) -> FnInfo fails { ScriptError } {
     let start_pc = code.len()
-    let c = CState { locals: [], by_name: new_str_u64_map(), next_slot: 0, stack_depth: 0, loops: [], var_remaining: new_str_u64_map(), move_stmt_ok: false, fn_locals: [], fn_by_name: new_str_u64_map(), try_open: 0, is_scope_main: false, scope_global_count: 0, pending_label: "" }
+    let c = CState { locals: [], by_name: new_str_u64_map(), next_slot: 0, stack_depth: 0, loops: [], var_remaining: new_str_u64_map(), move_stmt_ok: false, fn_locals: [], fn_by_name: new_str_u64_map(), try_open: 0, is_scope_main: false, scope_global_count: 0, pending_label: "", const_slots: new_u64_map() }
     if tables.units[u_idx].is_main && tables.is_scope_main {
         for gi in 0..tables.init_names.len() {
             if gi < tables.init_slots.len() {
@@ -1750,6 +1809,8 @@ fn direct_calls_stmts(stmts: [u64], ast: Ast, mut m: std.SecureMap<str, u64>) {
         if sid >= ast.stmts.len() { continue }
         match ast.stmts[sid].kind {
             .Let(_, e) => direct_calls_expr(e, ast, mut m),
+            .Const(_, e) => direct_calls_expr(e, ast, mut m),
+            .ForEach(_, _, it, body) => { direct_calls_expr(it, ast, mut m); direct_calls_stmts(body, ast, mut m) },
             .Expr(e) => direct_calls_expr(e, ast, mut m),
             .Return(e) => direct_calls_expr(e, ast, mut m),
             .Break(e) => direct_calls_expr(e, ast, mut m),
@@ -1899,6 +1960,8 @@ fn op_h(h: u64, op: Op) -> u64 {
         .BitNot => mix_h(h, 68),
         .BitAnd => mix_h(h, 70), .BitOr => mix_h(h, 71), .BitXor => mix_h(h, 72), .Shl => mix_h(h, 73), .Shr => mix_h(h, 74),
         .Slice(a, b) => mix_h(mix_h(mix_h(h, 69), if a { 1 } else { 0 }), if b { 1 } else { 0 }),
+        .ForInSeq(a, b, c) => { let h1 = mix_h(mix_h(mix_h(h, 75), a), b); mix_h(h1, c) },
+        .ForInVar(a, b, c, d, e, f) => { let h1 = mix_h(mix_h(mix_h(h, 76), a), b); let h2 = mix_h(mix_h(h1, c), d); mix_h(mix_h(h2, e), f) },
         .Add => mix_h(h, 13), .Sub => mix_h(h, 14), .Mul => mix_h(h, 15), .Div => mix_h(h, 16),
         .Rem => mix_h(h, 17), .Neg => mix_h(h, 18), .Not => mix_h(h, 19), .Eq => mix_h(h, 20),
         .Ne => mix_h(h, 21), .Lt => mix_h(h, 22), .Le => mix_h(h, 23), .Gt => mix_h(h, 24),
@@ -1958,6 +2021,77 @@ fn fn_code_hash(code: [Instr], fi: FnInfo) -> u64 {
     acc
 }
 
+fn eval_const_expr(eid: u64, ast: Ast, const_index: std.SecureMap<str, u64>, const_vals: [Val], limits: Limits, depth: u64) -> Val fails { ScriptError } {
+    let sp = if eid < ast.exprs.len() { ast.exprs[eid].span } else { Span { line: 1, col: 1 } }
+    if depth > 512 { fail limit_script_err("constant expression too deep", sp.line, sp.col) }
+    if eid >= ast.exprs.len() { fail cerr("internal AST error", sp) }
+    match ast.exprs[eid].kind {
+        .Int(n) => .Int(n),
+        .Float(f) => .Float(f),
+        .Bool(b) => .Bool(b),
+        .Unit => .Unit,
+        .Str(s) => {
+            if s.len() > limits.max_string_len { fail limit_script_err("string length limit exceeded", sp.line, sp.col) }
+            .Text(s.clone())
+        },
+        .Var(nm) => {
+            let .Some(ci) = const_index.get_cloned(nm) else {
+                fail cerr("constant initializer must be a constant expression", sp)
+            }
+            if ci >= const_vals.len() { fail cerr("constant initializer must be a constant expression", sp) }
+            const_vals[ci].clone()
+        },
+        .Unary(op, a) => {
+            let av = eval_const_expr(a, ast, const_index, const_vals, limits, depth + 1)?
+            if op == UnOp.Neg {
+                if av is .Int(n) { return .Int(n.checked_neg() catch { std.Overflow {} => fail cerr("integer overflow in constant", sp) }) }
+                if av is .Float(f) { return .Float(-f) }
+                fail cerr("unary '-' in constant requires a number", sp)
+            }
+            if op == UnOp.Not {
+                if av is .Bool(b) { return .Bool(!b) }
+                fail cerr("unary '!' in constant requires a boolean", sp)
+            }
+            if av is .Int(n) { return .Int(i64_of_bits(bits_of_i64(n) ^ 18_446_744_073_709_551_615)) }
+            fail cerr("unary '~' in constant requires an integer", sp)
+        },
+        .Binary(op, l, r) => {
+            let lv = eval_const_expr(l, ast, const_index, const_vals, limits, depth + 1)?
+            let rv = eval_const_expr(r, ast, const_index, const_vals, limits, depth + 1)?
+            if op == BinOp.And && lv is .Bool(lb) && rv is .Bool(rb) { return .Bool(lb && rb) }
+            if op == BinOp.Or && lv is .Bool(lb) && rv is .Bool(rb) { return .Bool(lb || rb) }
+            if op == BinOp.Add && lv is .Text(ls) && rv is .Text(rs) {
+                if ls.len() > limits.max_string_len || rs.len() > limits.max_string_len - ls.len() {
+                    fail limit_script_err("string length limit exceeded", sp.line, sp.col)
+                }
+                return .Text(std.text.concat(ls, rs))
+            }
+            bin_arith(op, lv, rv, sp)?
+        },
+        .ArrayLit(elems) => {
+            let out: Vec<Val> = Vec.with_capacity(elems.len())
+            for i in 0..elems.len() {
+                out.push(eval_const_expr(elems[i], ast, const_index, const_vals, limits, depth + 1)?)
+            }
+            .Arr(out)
+        },
+        .MapLit(entries) => {
+            let fs: Vec<MapField> = Vec.with_capacity(entries.len())
+            for i in 0..entries.len() {
+                let k = entries[i].key
+                if k.len() > limits.max_string_len { fail limit_script_err("string length limit exceeded", entries[i].span.line, entries[i].span.col) }
+                let kv = eval_const_expr(entries[i].val, ast, const_index, const_vals, limits, depth + 1)?
+                let (idx, found) = map_search(fs, k)
+                if found { fail cerr("duplicate map key '$k'", entries[i].span) }
+                let _ = idx
+                map_set_in_place(mut fs, k, move kv)
+            }
+            .Obj(fs)
+        },
+        _ => fail cerr("constant initializer must be a constant expression", sp),
+    }
+}
+
 fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64, consts: [MapField], app: ScopeAppend) -> (Script, Vec<FnSig>) fails { ScriptError } {
     let native_by_name = build_native_map(natives)
     let native_arities: Vec<u64> = []
@@ -2006,7 +2140,31 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
     let ns_globals = new_str_u64_map()
     for i in 0..app.sigs.len() { ns_globals.insert(app.sigs[i].name.clone(), 1) }
     for k in global_fn_names.keys() { ns_globals.insert(k.clone(), 1) }
-    let ns = NameSets { global_fns: ns_globals, native_names: native_name_set, nested_fns: nested_fn_set }
+    let const_names_set = new_str_u64_map()
+    for hci in 0..consts.len() { const_names_set.insert(consts[hci].key.clone(), 1) }
+    let script_const_names = new_str_u64_map()
+    for sri in 0..ast.root.len() {
+        let srid = ast.root[sri]
+        if srid < ast.stmts.len() {
+            if ast.stmts[srid].kind is .Const {
+                match ast.stmts[srid].kind {
+                    .Const(cn, _) => {
+                        let csp = ast.stmts[srid].span
+                        if script_const_names.contains(cn) || const_names_set.contains(cn) {
+                            fail cerr("duplicate constant '${cn}'", csp)
+                        }
+                        if native_by_name.contains(cn) { fail cerr("constant name '${cn}' conflicts with a native", csp) }
+                        if global_fn_names.contains(cn) { fail cerr("constant name '${cn}' conflicts with a function", csp) }
+                        if is_builtin_name_reserved(cn) { fail cerr("constant name '${cn}' conflicts with a built-in", csp) }
+                        script_const_names.insert(cn.clone(), 1)
+                        const_names_set.insert(cn.clone(), 1)
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
+    let ns = NameSets { const_names: const_names_set, global_fns: ns_globals, native_names: native_name_set, nested_fns: nested_fn_set }
     for ui in 1..units.len() {
         if !units[ui].is_global {
             let caps = compute_free_names(units[ui].name, !units[ui].is_closure, units[ui].params, units[ui].body, ast, ns)
@@ -2072,9 +2230,35 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
         const_index.insert(consts[i].key.clone(), i)
         const_vals.push(consts[i].val.clone())
     }
+    let folded_consts = new_u64_map()
+    for fri in 0..ast.root.len() {
+        let frsid = ast.root[fri]
+        if frsid < ast.stmts.len() {
+            if ast.stmts[frsid].kind is .Const {
+                match ast.stmts[frsid].kind {
+                    .Const(cn, cinit) => {
+                        if script_const_names.contains(cn) {
+                            let csp = ast.stmts[frsid].span
+                            let cv = eval_const_expr(cinit, ast, const_index, const_vals, limits, 0)?
+                            if !val_within_limits(cv, limits.max_string_len, limits.max_value_depth) {
+                                fail limit_script_err("constant exceeds string or nesting limits", csp.line, csp.col)
+                            }
+                            if val_mem(cv) > limits.max_memory {
+                                fail limit_script_err("memory limit exceeded", csp.line, csp.col)
+                            }
+                            const_index.insert(cn.clone(), const_vals.len())
+                            const_vals.push(cv)
+                            folded_consts.insert(frsid, 1)
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        }
+    }
     let new_sigs: Vec<FnSig> = []
     for i in app.sigs.len()..sigs.len() { new_sigs.push(sigs[i].clone()) }
-    let tables = LookupTables { sigs: sigs, sigs_by_name: sigs_by_name, native_arities: native_arities, native_by_name: native_by_name, limits: limits, units: units, stmt_units: stmt_units, expr_units: expr_units, fn_arities: fn_arities, const_index: const_index, fn_offset: base_fn, is_scope_main: app.active, init_names: app.init_names.clone(), init_slots: app.init_slots.clone(), global_slot_count: app.global_count }
+    let tables = LookupTables { sigs: sigs, sigs_by_name: sigs_by_name, native_arities: native_arities, native_by_name: native_by_name, limits: limits, units: units, stmt_units: stmt_units, expr_units: expr_units, fn_arities: fn_arities, const_index: const_index, fn_offset: base_fn, is_scope_main: app.active, init_names: app.init_names.clone(), init_slots: app.init_slots.clone(), global_slot_count: app.global_count, folded_consts: folded_consts, script_const_names: script_const_names }
     let code: Vec<Instr> = app.code.clone()
     let places: Vec<PlaceSpec> = app.places.clone()
     let fns: Vec<FnInfo> = app.fns.clone()

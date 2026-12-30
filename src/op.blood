@@ -69,6 +69,8 @@ pub enum Op {
     Shl,
     Shr,
     Slice(bool, bool),
+    ForInSeq(u64, u64, u64),
+    ForInVar(u64, u64, u64, u64, u64, u64),
     LocalCmpJump(u64, i64, BinOp, u64),
     CallBuiltinPlace(u64, u64, u64),
     CallBuiltinValue(u64, u64),

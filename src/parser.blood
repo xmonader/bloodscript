@@ -136,6 +136,8 @@ fn stmt_kind_height(p: Parser, kind: StmtKind) -> u64 {
         },
         .BreakLabel(_, e) => expr_height_at(p, e) + 1,
         .ContinueLabel(_) => 1,
+        .Const(_, e) => expr_height_at(p, e) + 1,
+        .ForEach(_, _, e, body) => max2(expr_height_at(p, e), stmts_height(p, body)) + 1,
     }
 }
 
@@ -837,7 +839,27 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
 fn parse_for_stmt(mut p: Parser, t: Token) -> u64 fails { ScriptError } {
     let _ = p_bump(mut p)
     let (vname, _) = p_ident(mut p)?
+    let v2: str = ""
+    let v2_span: Span = t.span
+    if p_is(p, TokenKind.Comma) {
+        let _ = p_bump(mut p)
+        p_skip_nl(mut p)
+        let (nm2, sp2) = p_ident(mut p)?
+        v2 = nm2
+        v2_span = sp2
+        if v2 == vname { fail err_at("duplicate loop variable '${vname}'", v2_span) }
+    }
     let _ = p_expect(mut p, TokenKind.In, "'in' after for variable")?
+    p_skip_nl(mut p)
+    if v2.len() > 0 {
+        let e1m = parse_expr(mut p)?
+        if p_is(p, TokenKind.DotDot) || p_is(p, TokenKind.DotDotEq) {
+            fail err_at("range loops take one loop variable", v2_span)
+        }
+        p_skip_nl(mut p)
+        let (body2, _) = parse_block(mut p)?
+        return add_stmt(mut p, StmtKind.ForEach(vname, v2, e1m, body2), t.span)?
+    }
     let e1 = parse_expr(mut p)?
     if p_is(p, TokenKind.DotDot) || p_is(p, TokenKind.DotDotEq) {
         let inclusive = p_is(p, TokenKind.DotDotEq)
@@ -854,7 +876,7 @@ fn parse_for_stmt(mut p: Parser, t: Token) -> u64 fails { ScriptError } {
 fn stmt_is_loop(p: Parser, sid: u64) -> bool {
     if sid >= p.stmts.len() { return false }
     match p.stmts[sid].kind {
-        .ForArr(_, _, _) | .ForRange(_, _, _, _, _) => true,
+        .ForArr(_, _, _) | .ForRange(_, _, _, _, _) | .ForEach(_, _, _, _) => true,
         .Expr(e) => {
             if e >= p.exprs.len() { return false }
             match p.exprs[e].kind {
@@ -869,6 +891,22 @@ fn stmt_is_loop(p: Parser, sid: u64) -> bool {
 fn parse_stmt(mut p: Parser) -> u64 fails { ScriptError } {
     p_skip_nl(mut p)
     let t = p_peek(p)
+    if t.kind == TokenKind.Const {
+        let _ = p_bump(mut p)
+        let (cname, _) = p_ident(mut p)?
+        let _ = p_expect(mut p, TokenKind.Assign, "'=' after constant name")?
+        p_skip_nl(mut p)
+        let cinit = parse_expr(mut p)?
+        return add_stmt(mut p, StmtKind.Const(cname, cinit), t.span)?
+    }
+    if t.kind == TokenKind.Const {
+        let _ = p_bump(mut p)
+        let (cname, _) = p_ident(mut p)?
+        let _ = p_expect(mut p, TokenKind.Assign, "'=' after constant name")?
+        p_skip_nl(mut p)
+        let cinit = parse_expr(mut p)?
+        return add_stmt(mut p, StmtKind.Const(cname, cinit), t.span)?
+    }
     if t.kind == TokenKind.Let {
         let _ = p_bump(mut p)
         let (name, _) = p_ident(mut p)?

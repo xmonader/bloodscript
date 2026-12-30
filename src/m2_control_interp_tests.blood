@@ -13,7 +13,7 @@ test "for x in array and ranges" {
     let e = compile_err_limits("for x in [1] { }\nx", Limits.default())
     assert e.msg == "undefined variable 'x'"
     let ef = run_plain_err("for x in 5 { }")
-    assert ef.msg == "for-in requires an array" && ef.line == 1 && ef.col == 1
+    assert ef.msg == "for-in requires an array, map or string" && ef.line == 1 && ef.col == 1
 }
 
 test "loop break continue and nested loops" {

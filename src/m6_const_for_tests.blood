@@ -1,0 +1,70 @@
+namespace bloodscript
+
+test "m6 const is visible inside functions and closures and folds expressions" {
+    assert run_plain_int("const SCALE = 10\nconst BONUS = SCALE + 5\nfn f(x) { x * SCALE + BONUS }\nf(3)")? == 45
+    assert run_plain_int("const K = 4\nlet f = { x => x + K }\nf(3)")? == 7
+    assert run_plain_int("const CFG = #{ max: 10 }\nconst NAMES = [1, 2, 3]\nfn g() { CFG.max + NAMES.len() }\ng()")? == 13
+    assert val_eq(run_plain("const S = \"ab\" + \"cd\"\nfn f() { S }\nf()")?, .Text("abcd"))
+    assert run_plain_int("const A = 0b1010_0001\nfn f() { A & 7 }\nf()")? == 1
+    assert val_eq(run_plain("const B = true && !false\nB")?, .Bool(true))
+
+    assert val_eq(run_plain("let a = \"x\"\nlet b = \"y\"\na += b\na")?, .Text("xy"))
+    assert run_plain_int("fn f() { const a = 5\n a * 3 }\nf()")? == 15
+    assert run_plain_int("let s = 0\nfor i in 0..4 { const b = i * 2\n s += b }\ns")? == 12
+    assert run_plain_int("const X = 1\nfn f() { const X = 9\n X }\nf()")? == 9
+    assert run_plain_int("const X = 1\n{ const X = 5 }\nX")? == 1
+
+    let e1 = run_plain_err("const A = 1\nA = 2")
+    assert e1.msg == "cannot assign to constant 'A'" && e1.line == 2 && e1.col == 3
+    let e2 = run_plain_err("const A = 1\nA += 1")
+    assert e2.msg == "cannot assign to constant 'A'" && e2.line == 2 && e2.col == 3
+    let e3 = run_plain_err("fn f() {\n const a = 1\n a = 2\n}\nf()")
+    assert e3.msg == "cannot assign to constant 'a'" && e3.line == 3 && e3.col == 4
+    let e4 = run_plain_err("const A = 1\nconst A = 2")
+    assert e4.msg == "duplicate constant 'A'" && e4.line == 2 && e4.col == 1
+    let e5 = run_plain_err("const X = unknown_fn()")
+    assert e5.msg == "constant initializer must be a constant expression" && e5.line == 1 && e5.col == 11
+    let e6 = run_plain_err("const X = 1 / 0")
+    assert e6.msg == "division by zero" && e6.line == 1 && e6.col == 13
+}
+
+test "m6 two-variable for over map and array and for over string" {
+    assert val_eq(run_plain("let ks = \"\"\nlet sum = 0\nfor k, v in #{ b: 20, a: 10, c: 30 } {\n  ks += k\n  sum += v\n}\nks + to_string(sum)")?, .Text("abc60"))
+    assert run_plain_int("let s = 0\nfor i, x in [4, 5, 6] {\n  s += i * 10 + x\n}\ns")? == 45
+    let chars = run_plain("let cs = []\nfor c in \"é😀a\" { cs.push(c) }\ncs")?
+    assert val_eq(chars, .Arr([Val.Text("é"), Val.Text("😀"), Val.Text("a")]))
+    assert val_eq(run_plain("let out = []\nfor i, c in \"ab\" { out.push([i, c]) }\nout")?, .Arr([Val.Arr([Val.Int(0), Val.Text("a")]), Val.Arr([Val.Int(1), Val.Text("b")])]))
+    assert val_eq(run_plain("let out = []\nfor k in #{ x: 1, y: 2 } { out.push(k) }\nout")?, .Arr([Val.Text("x"), Val.Text("y")]))
+
+    // Nested multi-var loops and labelled break inside them.
+    let nested = run_plain_int("let t = 0\nfor a, x in [10, 20] {\n  for b, y in [1, 2, 3] {\n    if x == 20 { break }\n    t += a + b + x + y\n  }\n}\nt")?
+    assert nested == 39
+    let lb = run_plain_int("let s = 0\n'm: for k, v in #{ a: 1, b: 2, c: 3 } {\n  s += v\n  if k == \"b\" { break 'm }\n}\ns")?
+    assert lb == 3
+
+    // Empty containers iterate zero times.
+    assert run_plain_int("let n = 0\nfor k, v in #{ } { n += 1 }\nfor x in [] { n += 1 }\nfor c in \"\" { n += 1 }\nn")? == 0
+
+    let e1 = run_plain_err("for a, a in [1] { }")
+    assert e1.msg == "duplicate loop variable 'a'" && e1.line == 1 && e1.col == 8
+    let e2 = run_plain_err("for a, b in 0..3 { }")
+    assert e2.msg == "range loops take one loop variable" && e2.line == 1 && e2.col == 8
+    let e3 = run_plain_err("for x in 42 { }")
+    assert e3.msg == "for-in requires an array, map or string" && e3.line == 1 && e3.col == 1
+}
+
+test "m6 const folding and multi-var loops keep exact VM memory accounting" {
+    let e = Engine.create<u64>()
+    let src = "const N = 4\nfn f() { N + 1 }\nlet m = #{ a: [1], b: [1,2,3] }\nlet s = 0\nfor k, v in m { for i, x in v { } }\nlet cs = []\nfor c in \"héllo\" { cs.push(c) }\ns + f()"
+    let script = e.compile(src)?
+    let lim = e.limits
+    let vm = Vm.create(lim, script)
+    let out = vm.run(script)
+    assert out is .Done
+    assert vm.recount_mem() == vm.memory_used() && vm.memory_used() == 0
+
+    // Malformed loop iterable inside a try/catch must leave VM reusable.
+    let s2 = e.compile("let c = 0\nfor i in 0..50 { try { for x in 99 { } } catch (e) { c += 1 } }\nc")?
+    let h: u64 = 0
+    assert val_eq(e.run(s2, mut h)?, .Int(50))
+}
