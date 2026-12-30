@@ -171,7 +171,7 @@ test "native argument type helper failure becomes script error" {
     let e = Engine.create<TestHost>()
     e.register("sum2", 2, native_sum2)
     let err = run_err_on(e, "sum2(1, \"bad\")")
-    assert err.msg == "argument 1 must be an integer" && err.line == 1 && err.col == 1
+    assert err.msg == "sum2: argument 1 must be an integer" && err.line == 1 && err.col == 1
 }
 
 test "step limit stops an infinite loop with position" {

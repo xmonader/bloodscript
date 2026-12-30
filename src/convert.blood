@@ -1,0 +1,150 @@
+namespace bloodscript
+
+pub trait FromVal {
+    fn from_val(v: Val) -> Option<Self>;
+}
+
+pub trait IntoVal {
+    fn into_val(v: Self) -> Val;
+}
+
+pub fn from_val<T: FromVal>(v: Val) -> Option<T> {
+    T.from_val(v)
+}
+
+pub fn to_val<T: IntoVal>(v: T) -> Val {
+    T.into_val(v)
+}
+
+impl FromVal for Val {
+    fn from_val(v: Val) -> Option<Val> {
+        .Some(v.clone())
+    }
+}
+
+impl IntoVal for Val {
+    fn into_val(v: Val) -> Val {
+        v.clone()
+    }
+}
+
+impl FromVal for i64 {
+    fn from_val(v: Val) -> Option<i64> {
+        if v is .Int(n) { return .Some(n) }
+        .None
+    }
+}
+
+impl IntoVal for i64 {
+    fn into_val(v: i64) -> Val {
+        .Int(v)
+    }
+}
+
+impl FromVal for f64 {
+    fn from_val(v: Val) -> Option<f64> {
+        if v is .Float(f) { return .Some(f) }
+        .None
+    }
+}
+
+impl IntoVal for f64 {
+    fn into_val(v: f64) -> Val {
+        .Float(v)
+    }
+}
+
+impl FromVal for bool {
+    fn from_val(v: Val) -> Option<bool> {
+        if v is .Bool(b) { return .Some(b) }
+        .None
+    }
+}
+
+impl IntoVal for bool {
+    fn into_val(v: bool) -> Val {
+        .Bool(v)
+    }
+}
+
+impl FromVal for str {
+    fn from_val(v: Val) -> Option<str> {
+        if v is .Text(s) { return .Some(s.clone()) }
+        .None
+    }
+}
+
+impl IntoVal for str {
+    fn into_val(v: str) -> Val {
+        .Text(v.clone())
+    }
+}
+
+impl<T: FromVal> FromVal for Vec<T> {
+    fn from_val(v: Val) -> Option<Vec<T>> {
+        if v is .Arr(arr) {
+            let out: Vec<T> = []
+            for i in 0..arr.len() {
+                if T.from_val(arr[i]) is .Some(item) {
+                    out.push(item)
+                } else {
+                    return .None
+                }
+            }
+            return .Some(out)
+        }
+        .None
+    }
+}
+
+impl<T: IntoVal> IntoVal for Vec<T> {
+    fn into_val(v: Vec<T>) -> Val {
+        let out: Vec<Val> = []
+        for i in 0..v.len() { out.push(T.into_val(v[i])) }
+        Val.Arr(out)
+    }
+}
+
+impl<T: FromVal> FromVal for Option<T> {
+    fn from_val(v: Val) -> Option<Option<T>> {
+        if v is .Unit { return .Some(.None) }
+        if T.from_val(v) is .Some(x) { return .Some(.Some(x)) }
+        .None
+    }
+}
+
+impl<T: IntoVal> IntoVal for Option<T> {
+    fn into_val(v: Option<T>) -> Val {
+        if v is .Some(x) { return T.into_val(x) }
+        Val.Unit
+    }
+}
+
+impl<T: FromVal> FromVal for Map<str, T> {
+    fn from_val(v: Val) -> Option<Map<str, T>> {
+        if v is .Obj(fields) {
+            let m: Map<str, T> = Map.new<str, T>()
+            for i in 0..fields.len() {
+                if T.from_val(fields[i].val) is .Some(item) {
+                    let k = fields[i].key.clone()
+                    m.insert(move k, move item)
+                } else {
+                    return .None
+                }
+            }
+            return .Some(m)
+        }
+        .None
+    }
+}
+
+impl<T: IntoVal + std.Clone> IntoVal for Map<str, T> {
+    fn into_val(v: Map<str, T>) -> Val {
+        let fields: Vec<MapField> = []
+        for (k, item) in v.entries() {
+            let val = IntoVal.into_val<T>(item)
+            let _ = map_set_in_place(mut fields, k, move val)
+        }
+        Val.Obj(fields)
+    }
+}

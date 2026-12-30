@@ -20,6 +20,7 @@ pub enum Val {
     Arr(Vec<Val>),
     Obj(Vec<MapField>),
     Func(FnValue),
+    Handle { kind: str, id: u64 },
 }
 
 pub fn map_search(fields: [MapField], key: str) -> (u64, bool) {
@@ -99,6 +100,10 @@ fn val_eq_depth(a: Val, b: Val, depth: u64) -> bool {
             }
             false
         },
+        .Handle { kind: k, id: hid } => {
+            if b is .Handle { kind: bk, id: bid } { return k == bk && hid == bid }
+            false
+        },
     }
 }
 
@@ -169,6 +174,13 @@ fn display_into(mut out: str, v: Val, max_len: u64, depth: u64, line: u64, col: 
         .Text(s) => {
             if nested { push_quoted_str(mut out, s, max_len, line, col)? } else { push_limited(mut out, s, max_len, line, col)? }
         },
+        .Handle { kind: hk, id: hid } => {
+            push_limited(mut out, "<", max_len, line, col)?
+            push_limited(mut out, hk, max_len, line, col)?
+            push_limited(mut out, " #", max_len, line, col)?
+            push_limited(mut out, "${hid}", max_len, line, col)?
+            push_limited(mut out, ">", max_len, line, col)?
+        },
         .Func(f) => {
             push_limited(mut out, "<fn ", max_len, line, col)?
             push_limited(mut out, f.name, max_len, line, col)?
@@ -232,6 +244,7 @@ fn val_mem_depth(v: Val, depth: u64) -> u64 {
             for i in 0..f.captures.len() { total = sat_add(total, val_mem_depth(f.captures[i], depth + 1)) }
             total
         },
+        .Handle { kind: hk, .. } => sat_add(64, hk.len()),
         .Arr(xs) => {
             let total: u64 = 64
             for i in 0..xs.len() {
@@ -298,6 +311,7 @@ fn val_within_depth(v: Val, max_string_len: u64, cap: u64, depth: u64) -> bool {
         .Float(f) => true,
         .Bool(b) => true,
         .Text(s) => s.len() <= max_string_len,
+        .Handle { kind: hk, .. } => hk.len() <= max_string_len,
         .Func(f) => {
             if f.name.len() > max_string_len { return false }
             for i in 0..f.captures.len() {
@@ -325,13 +339,28 @@ pub struct Call {
     pub args: Vec<Val>,
     pub ret: Val,
     pub err: Option<str>,
+    pub fn_name: str = "",
+}
+
+fn call_fn_label(c: Call) -> str {
+    if c.fn_name.len() > 0 { return c.fn_name.clone() }
+    "native"
+}
+
+fn call_type_err(mut c: Call, i: u64, what: str) {
+    if c.fn_name.len() > 0 {
+        let fnm = c.fn_name.clone()
+        c.err = .Some("${fnm}: argument ${i} must be ${what}")
+    } else {
+        c.err = .Some("argument $i must be $what")
+    }
 }
 
 pub fn Call.int(mut c: Call, i: u64) -> Option<i64> {
     if i < c.args.len() {
         if c.args[i] is .Int(n) { return .Some(n) }
     }
-    c.err = .Some("argument $i must be an integer")
+    call_type_err(mut c, i, "an integer")
     .None
 }
 
@@ -339,7 +368,7 @@ pub fn Call.float(mut c: Call, i: u64) -> Option<f64> {
     if i < c.args.len() {
         if c.args[i] is .Float(f) { return .Some(f) }
     }
-    c.err = .Some("argument $i must be a float")
+    call_type_err(mut c, i, "a float")
     .None
 }
 
@@ -347,8 +376,75 @@ pub fn Call.text(mut c: Call, i: u64) -> Option<str> {
     if i < c.args.len() {
         if c.args[i] is .Text(s) { return .Some(s.clone()) }
     }
-    c.err = .Some("argument $i must be a string")
+    call_type_err(mut c, i, "a string")
     .None
+}
+
+pub fn Call.bool(mut c: Call, i: u64) -> Option<bool> {
+    if i < c.args.len() {
+        if c.args[i] is .Bool(b) { return .Some(b) }
+    }
+    call_type_err(mut c, i, "a boolean")
+    .None
+}
+
+pub fn Call.array(mut c: Call, i: u64) -> Option<Vec<Val>> {
+    if i < c.args.len() {
+        if c.args[i] is .Arr(xs) { return .Some(xs.clone()) }
+    }
+    call_type_err(mut c, i, "an array")
+    .None
+}
+
+pub fn Call.map(mut c: Call, i: u64) -> Option<Vec<MapField>> {
+    if i < c.args.len() {
+        if c.args[i] is .Obj(fs) { return .Some(fs.clone()) }
+    }
+    call_type_err(mut c, i, "a map")
+    .None
+}
+
+pub fn Call.function(mut c: Call, i: u64) -> Option<FnValue> {
+    if i < c.args.len() {
+        if c.args[i] is .Func(f) { return .Some(f.clone()) }
+    }
+    call_type_err(mut c, i, "a function")
+    .None
+}
+
+pub fn Call.handle(mut c: Call, i: u64) -> Option<Val> {
+    if i < c.args.len() {
+        if c.args[i] is .Handle { .. } { return .Some(c.args[i].clone()) }
+    }
+    call_type_err(mut c, i, "a handle")
+    .None
+}
+
+pub fn Call.handle_id(mut c: Call, i: u64, kind: str) -> Option<u64> {
+    if i < c.args.len() {
+        if c.args[i] is .Handle { .. } {
+            let v = c.args[i]
+            if v is .Handle { kind: hk, id: hid } {
+                if hk == kind { return .Some(hid) }
+                call_type_err(mut c, i, "a handle of kind '$kind'")
+                return .None
+            }
+        }
+    }
+    call_type_err(mut c, i, "a handle of kind '$kind'")
+    .None
+}
+
+pub fn Call.arg<T: FromVal>(mut c: Call, i: u64, what: str) -> Option<T> {
+    if i < c.args.len() {
+        if T.from_val(c.args[i]) is .Some(v) { return .Some(v) }
+    }
+    call_type_err(mut c, i, what)
+    .None
+}
+
+pub fn Call.set<T: IntoVal>(mut c: Call, v: T) {
+    c.ret = to_val(v)
 }
 
 pub struct Native<C> {

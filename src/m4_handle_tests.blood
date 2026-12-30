@@ -1,0 +1,80 @@
+namespace bloodscript
+
+struct FileCtx {
+    table: HandleTable,
+    names: Vec<str>,
+    reads: u64,
+}
+
+fn file_open(mut h: FileCtx, mut c: Call) {
+    let .Some(name) = c.text(0) else { return }
+    h.names.push(name)
+    let hv = h.table.alloc("File")
+    c.ret = hv
+}
+
+fn file_read(mut h: FileCtx, mut c: Call) {
+    let .Some(id) = c.check_handle(h.table, 0, "File") else { return }
+    if id >= 1 && id <= h.names.len() {
+        h.reads += 1
+        c.ret = .Text(h.names[id - 1].clone())
+    } else {
+        c.err = .Some("unknown backing slot")
+    }
+}
+
+fn file_close(mut h: FileCtx, mut c: Call) {
+    let .Some(id) = c.handle_id(0, "File") else { return }
+    if !h.table.free("File", id) {
+        c.err = .Some("already closed")
+        return
+    }
+    c.ret = .Bool(true)
+}
+
+fn socket_open(mut h: FileCtx, mut c: Call) {
+    c.ret = h.table.alloc("Socket")
+}
+
+fn file_run(src: str) -> Val fails { ScriptError } {
+    let e = Engine.create<FileCtx>()
+    e.register("open_file", 1, file_open)
+    e.register("read", 1, file_read)
+    e.register("close_file", 1, file_close)
+    e.register("open_socket", 0, socket_open)
+    let s = e.compile(src)?
+    let h = FileCtx { table: HandleTable.create(), names: [], reads: 0 }
+    e.run(s, mut h)?
+}
+
+fn file_err(src: str) -> ScriptError {
+    let v = file_run(src) catch { e => return e }
+    ScriptError { msg: "expected error, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+test "handle creation display type equality and method dispatch to native" {
+    assert val_eq(file_run("let f = open_file(\"alpha.txt\")\nf.read()")?, .Text("alpha.txt"))
+    assert val_eq(file_run("let f = open_file(\"b\")\n[to_string(f), type_of(f), f]")?, Val.Arr([Val.Text("<File #1>"), Val.Text("handle"), Val.Handle { kind: "File", id: 1 }]))
+    assert val_eq(file_run("let f = open_file(\"x\")\nlet g = open_file(\"y\")\n[f == f, f == g, f != g]")?, Val.Arr([Val.Bool(true), Val.Bool(false), Val.Bool(true)]))
+    assert val_eq(file_run("let f = open_file(\"x\")\nlet a = [f]\nlet m = #{ h: f }\na[0] == m.h")?, .Bool(true))
+}
+
+test "handle wrong kind and stale id are script errors with positions" {
+    let e1 = file_err("let f = open_file(\"a\")\nclose_file(f)\nf.read()")
+    assert e1.line == 3 && e1.col == 3
+    assert e1.msg.contains("stale or unknown handle #1")
+
+    let e2 = file_err("let s = open_socket()\ns.read()")
+    assert e2.line == 2 && e2.col == 3
+    assert e2.msg.contains("handle kind mismatch")
+
+    assert file_run("let f = open_file(\"a\")\nclose_file(f)\ntry { f.read() } catch (e) { e.message }")? is .Text(m) && m.contains("stale or unknown handle #1")
+}
+
+test "handles reject arithmetic and unknown methods without trapping" {
+    let e1 = file_err("let f = open_file(\"a\")\nf + 1")
+    assert e1.msg.contains("operator") || e1.msg.contains("integer")
+    let e2 = file_err("let f = open_file(\"a\")\nf.nope()")
+    assert e2.line == 2 && e2.col == 3
+    assert e2.msg.contains("nope")
+}

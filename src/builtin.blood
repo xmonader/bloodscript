@@ -152,7 +152,7 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
         return (Val.Int(n), recv, 0)
     }
     if id == B_TYPE_OF {
-        let tname = if recv is .Unit { "unit" } else if recv is .Int(_) { "int" } else if recv is .Float(_) { "float" } else if recv is .Bool(_) { "bool" } else if recv is .Text(_) { "string" } else if recv is .Arr(_) { "array" } else if recv is .Obj(_) { "map" } else { "function" }
+        let tname = if recv is .Unit { "unit" } else if recv is .Int(_) { "int" } else if recv is .Float(_) { "float" } else if recv is .Bool(_) { "bool" } else if recv is .Text(_) { "string" } else if recv is .Arr(_) { "array" } else if recv is .Obj(_) { "map" } else if recv is .Func(_) { "function" } else { "handle" }
         return (Val.Text(tname), recv, 0)
     }
     if id == B_TO_STRING {

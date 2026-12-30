@@ -1,0 +1,75 @@
+namespace bloodscript
+
+pub struct HandleSlot {
+    pub id: u64,
+    pub kind: str,
+    pub live: bool,
+}
+
+pub struct HandleTable {
+    slots: Vec<HandleSlot>,
+}
+
+pub fn val_handle(kind: str, id: u64) -> Val {
+    Val.Handle { kind: kind.clone(), id: id }
+}
+
+pub fn HandleTable.create() -> HandleTable {
+    HandleTable { slots: [] }
+}
+
+pub fn HandleTable.alloc(mut t: HandleTable, kind: str) -> Val {
+    let id = t.slots.len() + 1
+    t.slots.push(HandleSlot { id: id, kind: kind.clone(), live: true })
+    val_handle(kind, id)
+}
+
+pub fn HandleTable.alloc_id(mut t: HandleTable, kind: str) -> u64 {
+    let _ = t.alloc(kind)
+    t.slots.len()
+}
+
+pub fn HandleTable.is_live(t: HandleTable, id: u64, kind: str) -> bool {
+    if id == 0 || id > t.slots.len() { return false }
+    let s = t.slots[id - 1]
+    s.live && s.kind == kind
+}
+
+pub fn HandleTable.free(mut t: HandleTable, kind: str, id: u64) -> bool {
+    if !t.is_live(id, kind) { return false }
+    if id - 1 < t.slots.len() {
+        t.slots[id - 1].live = false
+        return true
+    }
+    false
+}
+
+pub fn HandleTable.count_live(t: HandleTable) -> u64 {
+    let n: u64 = 0
+    for i in 0..t.slots.len() { if t.slots[i].live { n += 1 } }
+    n
+}
+
+pub fn Call.check_handle(mut c: Call, t: HandleTable, i: u64, kind: str) -> Option<u64> {
+    if i >= c.args.len() || !(c.args[i] is .Handle) {
+        call_type_err(mut c, i, "a handle of kind '$kind'")
+        return .None
+    }
+    let v = c.args[i]
+    if v is .Handle { kind: hk, id: hid } {
+        let hk = hk.clone()
+        let hid = hid
+        if hk != kind {
+            let fname = call_fn_label(c)
+            c.err = .Some("${fname}: argument ${i} handle kind mismatch: expected '$kind', got '$hk'")
+            return .None
+        }
+        if !t.is_live(hid, kind) {
+            let fname = call_fn_label(c)
+            c.err = .Some("${fname}: argument ${i} stale or unknown handle #${hid}")
+            return .None
+        }
+        return .Some(hid)
+    }
+    .None
+}

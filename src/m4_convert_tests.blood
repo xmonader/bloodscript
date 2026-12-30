@@ -1,0 +1,106 @@
+namespace bloodscript
+
+struct CtxC {
+    hits: u64,
+}
+
+fn use_args(mut h: CtxC, mut c: Call) {
+    h.hits += 1
+    let b = c.bool(0)
+    let arr = c.array(1)
+    let mp = c.map(2)
+    let fnv = c.function(3)
+    let hd = c.handle(4)
+    if b is .None || arr is .None || mp is .None || fnv is .None || hd is .None { return }
+    c.ret = .Int((arr ?? []).len().to_i64())
+}
+
+fn sum_ints(mut h: CtxC, mut c: Call) {
+    if c.arg<i64>(0, "an int") is .Some(n) {
+        c.set(n * 2)
+    }
+}
+
+fn sum_map(mut h: CtxC, mut c: Call) {
+    if c.arg<Map<str, i64>>(0, "a string-to-int map") is .Some(m) {
+        let mut_sum: i64 = 0
+        for (k, v) in m.entries() { mut_sum += v }
+        c.set(mut_sum)
+    }
+}
+
+test "FromVal and IntoVal roundtrip scalars Vec Option and string-keyed Map" {
+    let n42: i64 = 42
+    assert val_eq(to_val(n42), .Int(42))
+    assert from_val<i64>(.Int(42)) is .Some(42)
+    assert from_val<i64>(.Text("x")) is .None
+    let f15: f64 = 1.5
+    assert val_eq(to_val(f15), .Float(1.5))
+    if from_val<f64>(.Float(2.5)) is .Some(fv) { assert fv == 2.5 } else { assert false }
+    assert val_eq(to_val(true), .Bool(true))
+    assert from_val<bool>(.Bool(false)) is .Some(false)
+    assert val_eq(to_val("hi"), .Text("hi"))
+    assert from_val<str>(.Text("ok")) is .Some("ok")
+
+    let xs3: Vec<i64> = [1, 2, 3]
+    assert val_eq(to_val(xs3), Val.Arr([Val.Int(1), Val.Int(2), Val.Int(3)]))
+    if from_val<Vec<i64>>(Val.Arr([Val.Int(7), Val.Int(8)])) is .Some(vs) {
+        assert vs.len() == 2 && vs[0] == 7 && vs[1] == 8
+    } else {
+        assert false
+    }
+    assert from_val<Vec<i64>>(Val.Arr([Val.Int(1), Val.Text("bad")])) is .None
+
+    assert val_eq(to_val(Option<i64>.Some(5)), .Int(5))
+    assert val_eq(to_val(Option<i64>.None), Val.Unit)
+    if from_val<Option<i64>>(Val.Unit) is .Some(opt) {
+        assert opt is .None
+    } else {
+        assert false
+    }
+    if from_val<Option<i64>>(.Int(9)) is .Some(opt2) {
+        assert opt2 is .Some(9)
+    } else {
+        assert false
+    }
+
+    let m: Map<str, i64> = Map.new<str, i64>()
+    m.insert("b", 2)
+    m.insert("a", 1)
+    let mv = to_val(m)
+    assert val_eq(mv, Val.Obj([MapField { key: "a", val: .Int(1) }, MapField { key: "b", val: .Int(2) }]))
+    if from_val<Map<str, i64>>(mv) is .Some(back) {
+        assert back.get_cloned_str("a") is .Some(1)
+        assert back.get_cloned_str("b") is .Some(2)
+    } else {
+        assert false
+    }
+    assert from_val<Map<str, i64>>(Val.Obj([MapField { key: "a", val: .Text("no") }])) is .None
+}
+
+fn conv_err(src: str) -> ScriptError fails { ScriptError } {
+    let e = Engine.create<CtxC>()
+    e.register("check_all", 5, use_args)
+    e.register("double_arg", 1, sum_ints)
+    let s = e.compile(src)?
+    let h = CtxC { hits: 0 }
+    let v = e.run(s, mut h) catch { e => return e }
+    fail ScriptError { msg: "expected error, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+test "Call helpers read typed args and report function and argument on error" {
+    let e = Engine.create<CtxC>()
+    e.register("check_all", 5, use_args)
+    e.register("double_arg", 1, sum_ints)
+    e.register("sum_map", 1, sum_map)
+    let s = e.compile("double_arg(21)")?
+    let h = CtxC { hits: 0 }
+    assert val_eq(e.run(s, mut h)?, .Int(42))
+
+    let s2 = e.compile("sum_map(#{ a: 3, b: 4 })")?
+    assert val_eq(e.run(s2, mut h)?, .Int(7))
+
+    assert conv_err("let f = { x => x }\ncheck_all(true, [1, 2, 3], #{ k: 1 }, f, 123)")?.msg == "check_all: argument 4 must be a handle"
+
+    assert conv_err("double_arg(\"nope\")")?.msg == "double_arg: argument 0 must be an int"
+}

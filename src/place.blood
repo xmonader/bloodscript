@@ -25,6 +25,9 @@ fn read_steps(v: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> Val fai
                 }
                 return read_steps(fs[idx].val, steps, sidx + 1, idx_vals)?
             }
+            if v is .Handle { .. } {
+                fail place_err("no method or field '$key' on handle (register a native method taking the handle)", sp)
+            }
             fail place_err("field access requires a map", sp)
         },
         .At(dpos, _) => {
@@ -192,6 +195,9 @@ pub fn field_get_value(target: Val, key: str, sp: Span) -> Val fails { ScriptErr
     if target is .Obj(fs) {
         if map_get_cloned(fs, key) is .Some(out) { return out }
         fail place_err("missing key '$key'", sp)
+    }
+    if target is .Handle { .. } {
+        fail place_err("no method '$key' registered for handle (register native '$key' taking the handle)", sp)
     }
     fail place_err("field access requires a map", sp)
 }

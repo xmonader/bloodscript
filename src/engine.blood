@@ -71,7 +71,7 @@ pub fn Engine.run<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val fails { Sc
                     fail ScriptError { msg: "native index out of range", line: sp.line, col: sp.col }
                 }
                 let run = e.natives[ni].run
-                let call = Call { args: args, ret: .Unit, err: .None }
+                let call = Call { args: args, ret: .Unit, err: .None, fn_name: e.natives[ni].name.clone() }
                 run(mut ctx, mut call)
                 if call.err is .Some(msg) {
                     vm.resume_host_err(msg, sp)
