@@ -1,0 +1,240 @@
+namespace bloodscript_cli
+
+fn host_err(msg: str) -> bloodscript.ScriptError {
+    bloodscript.ScriptError { msg: msg.clone(), line: 0, col: 0 }
+}
+
+fn host_arg_text(v: bloodscript.Val, idx: u64, fname: str) -> str fails { bloodscript.ScriptError } {
+    if v is .Text(s) { return s.clone() }
+    fail host_err("native '${fname}' argument ${idx + 1} must be a string")
+}
+
+fn host_arg_int(v: bloodscript.Val, idx: u64, fname: str) -> i64 fails { bloodscript.ScriptError } {
+    if v is .Int(n) { return n }
+    fail host_err("native '${fname}' argument ${idx + 1} must be an integer")
+}
+
+fn host_arg_at(args: [bloodscript.Val], i: u64) -> bloodscript.Val {
+    if i < args.len() { return args[i].clone() }
+    .Unit
+}
+
+pub fn cli_read_line() -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let raw: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    loop {
+        let one: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1)
+        let n = std.sys.Stdio.read_in_max(mut one, 1)?
+        if n == 0 { break }
+        let vw = one.view_of()
+        if vw.len() == 0 { break }
+        let b = vw[0]
+        raw.push_byte(b)
+        if b == 10 { break }
+    }
+    let vbytes = std.bytes.Bytes.into_vec(move raw)
+    let len = vbytes.len()
+    if len > 0 && vbytes[len - 1] == 10 {
+        vbytes.truncate(len - 1)
+        if vbytes.len() > 0 && vbytes[vbytes.len() - 1] == 13 { vbytes.truncate(vbytes.len() - 1) }
+    }
+    if len == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(vbytes))
+}
+
+fn exit_code_from_status(st: std.sys.Exit) -> i64 {
+    match st {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => -(number.to_i64()),
+        .Unknown => -1,
+    }
+}
+
+fn run_shell_cmd(script_text: str) -> bloodscript.Val needs { std.sys.Env, std.sys.Process } fails { bloodscript.ScriptError } {
+    let cmd = std.sys.shell_command(script_text)
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.Nonzero { output: no } => no,
+        std.sys.IoError { .. } => fail host_err("run failed to spawn process"),
+    }
+    let code = exit_code_from_status(out.status)
+    let fs: Vec<bloodscript.MapField> = []
+    let _ = bloodscript.map_set_in_place(mut fs, "stdout", .Text(out.stdout.clone()))
+    let _ = bloodscript.map_set_in_place(mut fs, "stderr", .Text(out.stderr.clone()))
+    let _ = bloodscript.map_set_in_place(mut fs, "code", .Int(code))
+    let _ = bloodscript.map_set_in_place(mut fs, "ok", .Bool(code == 0))
+    bloodscript.Val.Obj(fs)
+}
+
+fn draw_u64_word() -> u64 needs { std.sys.Random } fails { bloodscript.ScriptError } {
+    let bytes = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail host_err("random source unavailable") }
+    let vw = bytes.view_of()
+    if vw.len() < 8 { fail host_err("random source returned too few bytes") }
+    std.bytes.load_u64_be(vw, 0)
+}
+
+layer Host.Cli(move script_args: Vec<str>): bloodscript.Host needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    fn call(name: str, args: [bloodscript.Val]) -> bloodscript.Val fails { bloodscript.ScriptError } {
+        if name == "print" {
+            let t = bloodscript.val_display(host_arg_at(args, 0))
+            let ls = "${t}\n"
+            let bs: [u8] = ls
+            std.sys.Stdio.write_out(bs) catch { std.sys.IoError { .. } => fail host_err("print failed") }
+            return .Unit
+        }
+        if name == "eprint" {
+            let t = bloodscript.val_display(host_arg_at(args, 0))
+            std.sys.Stdio.eprintln(t)
+            return .Unit
+        }
+        if name == "input" {
+            let ln = cli_read_line() catch { std.sys.IoError { .. } => fail host_err("input failed") }
+            return match ln { .Some(s) => bloodscript.Val.Text(s), .None => bloodscript.Val.Unit }
+        }
+        if name == "args" {
+            let out: Vec<bloodscript.Val> = []
+            for i in 0..script_args.len() { out.push(bloodscript.Val.Text(script_args[i].clone())) }
+            return bloodscript.Val.Arr(out)
+        }
+        if name == "env" {
+            let k = host_arg_text(host_arg_at(args, 0), 0, "env")?
+            let ev = std.sys.Env.var(k)
+            return match ev { .Some(s) => bloodscript.Val.Text(s), .None => bloodscript.Val.Unit }
+        }
+        if name == "exit" {
+            let code = host_arg_int(host_arg_at(args, 0), 0, "exit")?
+            fail bloodscript.ScriptError { msg: "exit requested", line: 0, col: 0, exit_code: .Some(code) }
+        }
+        if name == "read_file" {
+            let path = host_arg_text(host_arg_at(args, 0), 0, "read_file")?
+            let txt = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => fail host_err("read_file failed for '${path}'"),
+                std.Malformed { .. } => fail host_err("read_file file is not UTF-8: '${path}'"),
+            }
+            return bloodscript.Val.Text(txt)
+        }
+        if name == "write_file" {
+            let path = host_arg_text(host_arg_at(args, 0), 0, "write_file")?
+            let content = host_arg_text(host_arg_at(args, 1), 1, "write_file")?
+            std.sys.write_text(path, content) catch { std.sys.IoError { .. } => fail host_err("write_file failed for '${path}'") }
+            return .Unit
+        }
+        if name == "append_file" {
+            let path = host_arg_text(host_arg_at(args, 0), 0, "append_file")?
+            let content = host_arg_text(host_arg_at(args, 1), 1, "append_file")?
+            let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail host_err("append_file stat failed for '${path}'") }
+            let old_s: str = ""
+            if ex {
+                let prev = std.sys.Fs.read_text(path) catch {
+                    std.sys.IoError { .. } => fail host_err("append_file read failed for '${path}'"),
+                    std.Malformed { .. } => fail host_err("append_file existing file is not UTF-8: '${path}'"),
+                }
+                old_s = prev
+            }
+            let joined = std.text.concat(old_s, content)
+            if joined.len() > 134_217_728 { fail host_err("append_file result exceeds 128MB host limit") }
+            std.sys.write_text(path, joined) catch { std.sys.IoError { .. } => fail host_err("append_file write failed for '${path}'") }
+            return .Unit
+        }
+        if name == "list_dir" {
+            let path = host_arg_text(host_arg_at(args, 0), 0, "list_dir")?
+            let entries = std.sys.Fs.list(path) catch { std.sys.IoError { .. } => fail host_err("list_dir failed for '${path}'") }
+            let out: Vec<bloodscript.Val> = []
+            for i in 0..entries.len() { out.push(bloodscript.Val.Text(entries[i].name.clone())) }
+            return bloodscript.Val.Arr(out)
+        }
+        if name == "exists" {
+            let path = host_arg_text(host_arg_at(args, 0), 0, "exists")?
+            let ex = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail host_err("exists failed for '${path}'") }
+            return bloodscript.Val.Bool(ex)
+        }
+        if name == "make_dir" {
+            let path = host_arg_text(host_arg_at(args, 0), 0, "make_dir")?
+            std.sys.Fs.make_dir_all(path) catch { std.sys.IoError { .. } => fail host_err("make_dir failed for '${path}'") }
+            return .Unit
+        }
+        if name == "remove_file" {
+            let path = host_arg_text(host_arg_at(args, 0), 0, "remove_file")?
+            std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => fail host_err("remove_file failed for '${path}'") }
+            return .Unit
+        }
+        if name == "run" {
+            let c = host_arg_text(host_arg_at(args, 0), 0, "run")?
+            return run_shell_cmd(c)?
+        }
+        if name == "now" {
+            let ns = std.time.wall_ns()
+            return bloodscript.Val.Float(ns.to_f64() / 1_000_000_000.0)
+        }
+        if name == "sleep" {
+            let ms = host_arg_int(host_arg_at(args, 0), 0, "sleep")?
+            if ms < 0 { fail host_err("sleep requires non-negative milliseconds") }
+            std.time.sleep(std.time.millis(ms))
+            return .Unit
+        }
+        if name == "random" {
+            let n = host_arg_int(host_arg_at(args, 0), 0, "random")?
+            if n <= 0 { fail host_err("random expects a positive integer bound") }
+            let nu = n.to_u64()
+            let lim = std.u64.MAX - (std.u64.MAX % nu)
+            let r: u64 = 0
+            loop {
+                let w = draw_u64_word()?
+                if w <= lim {
+                    r = w
+                    break
+                }
+            }
+            return bloodscript.Val.Int((r % nu).to_i64())
+        }
+        if name == "rand_float" {
+            let w = draw_u64_word()?
+            return bloodscript.Val.Float(w.to_f64() / 18_446_744_073_709_551_616.0)
+        }
+        fail host_err("unknown host native '${name}'")
+    }
+}
+
+pub fn register_cli_natives(mut e: bloodscript.Engine<u64>) {
+    e.register_host("print", 1, "print value to stdout with newline")
+    e.register_host("eprint", 1, "print value to stderr with newline")
+    e.register_host("input", 0, "read one line from stdin (unit at EOF)")
+    e.register_host("args", 0, "script command-line arguments as array of strings")
+    e.register_host("env", 1, "read environment variable (unit if unset)")
+    e.register_host("exit", 1, "exit program with given integer code (never caught)")
+    e.register_host("read_file", 1, "read UTF-8 file contents")
+    e.register_host("write_file", 2, "write UTF-8 file contents")
+    e.register_host("append_file", 2, "append to UTF-8 file")
+    e.register_host("list_dir", 1, "list directory entry names")
+    e.register_host("exists", 1, "whether a filesystem entry exists")
+    e.register_host("make_dir", 1, "create directory and parents")
+    e.register_host("remove_file", 1, "remove a file")
+    e.register_host("run", 1, "run a shell command and return #{stdout, stderr, code, ok}")
+    e.register_host("now", 0, "wall-clock epoch seconds as float")
+    e.register_host("sleep", 1, "sleep for given milliseconds")
+    e.register_host("random", 1, "uniform random integer in 0..n")
+    e.register_host("rand_float", 0, "uniform random float in [0, 1)")
+}
+
+fn parent_dir_of(p: str) -> str {
+    let last_slash: i64 = -1
+    for i in 0..p.len() {
+        if p.byte(i) == 47 { last_slash = i.to_i64() }
+    }
+    if last_slash < 0 { return "." }
+    let ls = last_slash.to_u64()
+    if ls == 0 { return "/" }
+    if p.is_char_boundary(ls) { return p[0..ls].clone() }
+    "."
+}
+
+layer CliModuleFiles: bloodscript.ModuleLoader needs { std.sys.Fs } {
+    fn load(path: str, importer: str) -> bloodscript.ModuleFile fails { bloodscript.ScriptError } {
+        let dir = parent_dir_of(importer)
+        let full: str = if path.starts_with("/") { path } else if dir == "/" { "/${path}" } else if dir == "." { path } else { "${dir}/${path}" }
+        let resolved = std.sys.Fs.resolve(full) catch { std.sys.IoError { .. } => full.clone() }
+        let text = std.sys.Fs.read_text(resolved) catch {
+            std.sys.IoError { .. } => fail host_err("cannot read module file '${full}'"),
+            std.Malformed { .. } => fail host_err("module file '${full}' is not valid UTF-8"),
+        }
+        bloodscript.ModuleFile { path: resolved, source: text }
+    }
+}

@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""End-to-end CLI checks against a built bloodscript binary (scratch only under .work/)."""
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+
+BIN = pathlib.Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else pathlib.Path(".work/bs").resolve()
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+WORK = ROOT / ".work" / "cli-it"
+
+
+def run(args, inp=None, env=None, cwd=None, exe=None):
+    cmd = [str(exe or BIN)] + [str(a) for a in args]
+    p = subprocess.run(cmd, input=inp, capture_output=True, text=True, env=env, cwd=str(cwd or ROOT), timeout=30)
+    return p.returncode, p.stdout, p.stderr
+
+
+def check(cond, label, detail=""):
+    if not cond:
+        print(f"CLI integration FAILED: {label}\n{detail}", file=sys.stderr)
+        sys.exit(1)
+
+
+def main():
+    if WORK.exists():
+        shutil.rmtree(WORK)
+    (WORK / "sub").mkdir(parents=True)
+
+    check(run(["--version"])[1] == "bloodscript 0.6.0\n", "--version output", str(run(["--version"])))
+    rc, out, _ = run(["--help"])
+    check(rc == 0 and "--max-steps" in out and "REPL" in out, "--help", out)
+    check(run(["-e", "1+2"]) == (0, "3\n", ""), "-e basic")
+    check(run(["-e", "print(2*3)"]) == (0, "6\n", ""), "-e print native")
+
+    (WORK / "args.bs").write_text('let a = args()\nprint(a)\nprint(a.len())\n')
+    rc, out, err = run([WORK / "args.bs", "x", "y", "--flag"])
+    check(rc == 0 and out == '["x", "y", "--flag"]\n3\n', "script args", f"{out} {err}")
+
+    # Shebang script executed directly via /usr/bin/env bloodscript using PATH dir in .work/bin.
+    bindir = WORK / "bin"
+    bindir.mkdir()
+    link = bindir / "bloodscript"
+    link.symlink_to(BIN)
+    sh = WORK / "hello_shebang.bs"
+    sh.write_text("#!/usr/bin/env bloodscript\nprint(40 + 2)\n")
+    sh.chmod(0o755)
+    env = dict(os.environ)
+    env["PATH"] = str(bindir) + ":" + env.get("PATH", "")
+    r = run([], env=env)
+    check(r[0] == 0, "bare CLI on empty stdin REPL exits 0")
+    r = subprocess.run([str(sh)], capture_output=True, text=True, env=env, timeout=30)
+    check(r.returncode == 0 and r.stdout == "42\n", "shebang executable", f"{r.returncode} {r.stdout} {r.stderr}")
+
+    # Stdin script via '-', with script args after '-'.
+    rc, out, err = run(["-", "z1"], 'print(args()[0])\nprint("ok")\n')
+    check((rc, out) == (0, "z1\nok\n"), "stdin - script with args", f"{out} {err}")
+
+    # --check compile only.
+    (WORK / "good.bs").write_text("print(123)\n")
+    check(run(["--check", WORK / "good.bs"]) == (0, "", ""), "--check good silent")
+    (WORK / "syntaxerr.bs").write_text("let apple = 1\nappel\n")
+    rc, out, err = run(["--check", WORK / "syntaxerr.bs"])
+    check(rc == 1 and "undefined variable" in err and "did you mean" in err and "appel" in err, "--check syntax error", err)
+
+    # Runtime error exit code and caret.
+    (WORK / "rterr.bs").write_text("let a = 1\n1 / 0\n")
+    rc, out, err = run([WORK / "rterr.bs"])
+    check(rc == 1 and "division by zero" in err and "^" in err, "runtime error caret", err)
+
+    # exit() never caught.
+    rc, out, err = run(["-e", 'try { exit(7) } catch (e) { print("caught") }\nprint("after")'])
+    check(rc == 7 and "caught" not in out and "after" not in out, "exit(7) non-catchable", f"{rc} {out} {err}")
+
+    # Modules on real filesystem, relative nested paths.
+    (WORK / "sub" / "util.bs").write_text('fn twice(x) { x * 2 }\nlet greet = "hi"\n')
+    (WORK / "sub" / "mid.bs").write_text('import "./util.bs" as u\nfn calc() { u.twice(10) + u.greet.len() }\n')
+    (WORK / "top.bs").write_text('import "./sub/mid.bs" as m\nprint(m.calc())\n')
+    rc, out, err = run([WORK / "top.bs"])
+    check((rc, out) == (0, "22\n"), "nested relative modules", f"{out} {err}")
+
+    # Module error includes file, line, col.
+    (WORK / "sub" / "boom.bs").write_text('fn go() {\n  1 / 0\n}\n')
+    (WORK / "boomtop.bs").write_text('import "./sub/boom.bs" as b\nb.go()\n')
+    rc, out, err = run([WORK / "boomtop.bs"])
+    check(rc == 1 and "boom.bs:2:5" in err and "division by zero" in err, "module error file:line:col", err)
+
+    rc, out, err = run(["-e", 'import "./missing_xyz.bs" as m\nprint(1)'])
+    check(rc == 1 and "cannot load module" in err and "<main>:1:8" in err, "missing module error", err)
+
+    (WORK / "c1.bs").write_text('import "c2.bs" as b\nprint(1)\n')
+    (WORK / "c2.bs").write_text('import "c1.bs" as a\nprint(2)\n')
+    rc, out, err = run([WORK / "c1.bs"])
+    check(rc == 1 and "module import cycle" in err, "module cycle error", err)
+
+    # Files, processes, env natives on real OS.
+    fsrc = '''
+make_dir(".work/cli-it/fdir")
+write_file(".work/cli-it/fdir/f.txt", "a")
+append_file(".work/cli-it/fdir/f.txt", "b")
+print(read_file(".work/cli-it/fdir/f.txt"))
+print(list_dir(".work/cli-it/fdir").len())
+remove_file(".work/cli-it/fdir/f.txt")
+print(exists(".work/cli-it/fdir/f.txt"))
+let e = try { read_file(".work/cli-it/fdir/nope.txt") } catch (er) { "io-caught" }
+print(e)
+let p = run("printf proc_ok")
+print(p.stdout + ":" + p.code.to_string() + ":" + p.ok.to_string())
+'''
+    (WORK / "fio.bs").write_text(fsrc)
+    rc, out, err = run([WORK / "fio.bs"])
+    check((rc, out) == (0, "ab\n1\nfalse\nio-caught\nproc_ok:0:true\n"), "fs and process natives", f"{rc} {out} {err}")
+
+    # CLI default has no tiny step cap: loop over 2,000,000 iterations completes without --max-steps.
+    rc, out, err = run(["-e", "let t = 0\nfor i in 0..2000000 { t += i }\nt"], )
+    check(rc == 0 and out.strip() == str(1999999000000), "CLI unlimited default steps", f"{rc} {out} {err}")
+
+    # REPL piped: commands, multi-line, persistent variables, survive error, :quit stops early.
+    repl_in = ":help\nlet x = 5\nlet f = { a =>\n    a * 2\n}\nf(x + 1)\n:vars\n1/0\nx + 100\n:quit\nprint(\"NOPE\")\n"
+    rc, out, err = run([], repl_in)
+    check(rc == 0, "REPL exit 0", err)
+    check("12\n" in out and "x = 5\n" in out and "105\n" in out and "NOPE" not in out, "REPL stdout", out)
+    check("division by zero" in err and "^" in err, "REPL survived error on stderr", err)
+
+    # REPL exit code from exit() and blank EOF piped input.
+    check(run([], "exit(9)\n")[0] == 9, "REPL exit(9)")
+
+    shutil.rmtree(WORK)
+    print("CLI integration: ok")
+
+
+if __name__ == "__main__":
+    main()

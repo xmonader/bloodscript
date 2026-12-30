@@ -1,0 +1,103 @@
+namespace bloodscript_cli
+
+test "cli m6 option parsing and needs_more_input" {
+    let o = parse_options(["--check", "script.bs", "a", "--foo", "b"])? // --foo after file goes to script args
+    assert o.check_only
+    if o.mode is .File(p) { assert p == "script.bs" } else { assert false }
+    assert o.script_args.len() == 3 && o.script_args[1] == "--foo"
+    let os = parse_options(["-"])?
+    assert os.mode is .Stdin
+    let orp = parse_options([])?
+    assert orp.mode is .Repl
+    assert !needs_more_input("let x = 1\n1 + x")
+    assert needs_more_input("fn f(x) {\n  x * 2")
+    assert !needs_more_input("fn f(x) {\n  x * 2\n}")
+    assert needs_more_input("\"unclosed")
+    assert !needs_more_input("let s = \"a}b\" // }\n")
+}
+
+test "cli m6 Host.Cli print eprint input args env time random" {
+    let e = bloodscript.Engine.create<u64>()
+    register_cli_natives(mut e)
+    e.limits.max_steps = 1_000_000
+    let s = e.compile("print(1 + 2)\neprint(\"err-line\")\nlet a = input()\nlet b = input()\nprint(a + \"|\" + b)\nprint(args())\nprint(env(\"ANY_VAR_UNSET_XYZ\"))\nprint(now())\nsleep(5)\nlet r = random(10)\nr >= 0 && r < 10")?
+    let sa: Vec<str> = ["x", "y"]
+    let h: u64 = 0
+    let v = provide {
+        std.sys.Stdio.Capture,
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+        Host.Cli(sa),
+    } {
+        std.sys.Stdio.Capture.feed_text("one\ntwo\n")
+        let r = e.run_with_host(s, mut h)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        let errt = std.sys.Stdio.Capture.stderr_text()?
+        assert out == "3\none|two\n[\"x\", \"y\"]\n()\n0.0\n"
+        assert errt == "err-line\n"
+        r
+    }
+    assert bloodscript.val_eq(v, .Bool(true))
+}
+
+test "cli m6 filesystem natives on MemFs and catchable I/O errors" {
+    let e = bloodscript.Engine.create<u64>()
+    register_cli_natives(mut e)
+    let s = e.compile("make_dir(\"/data/sub\")\nwrite_file(\"/data/sub/f.txt\", \"ab\")\nappend_file(\"/data/sub/f.txt\", \"cd\")\nlet content = read_file(\"/data/sub/f.txt\")\nlet ex = exists(\"/data/sub/f.txt\")\nlet ls = list_dir(\"/data\")\nremove_file(\"/data/sub/f.txt\")\nlet ex2 = exists(\"/data/sub/f.txt\")\nlet caught = try { read_file(\"/data/sub/f.txt\") } catch (er) { er.line == 9 }\n[content, ex, ls.len(), ex2, caught]")?
+    let sa: Vec<str> = []
+    let h: u64 = 0
+    let v = provide {
+        std.sys.Stdio.Capture,
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+        Host.Cli(sa),
+    } {
+        e.run_with_host(s, mut h)?
+    }
+    assert bloodscript.val_eq(v, .Arr([.Text("abcd"), .Bool(true), .Int(1), .Bool(false), .Bool(true)]))
+}
+
+test "cli m6 exit native is non-catchable and carries code" {
+    let e = bloodscript.Engine.create<u64>()
+    register_cli_natives(mut e)
+    let s = e.compile("try { exit(5) } catch (er) { print(\"caught\") }\nprint(\"after\")")?
+    let sa: Vec<str> = []
+    let h: u64 = 0
+    let r = try {
+        provide {
+            std.sys.Stdio.Capture,
+            std.sys.MemFs(),
+            std.sys.Env.Empty,
+            std.sys.Clock.Fixed,
+            std.sys.Process.Test,
+            std.sys.Random.Fixed,
+            Host.Cli(sa),
+        } {
+            e.run_with_host(s, mut h)?
+        }
+    }
+    match r {
+        .Ok(_) => assert false,
+        .Err(se) => assert se.exit_code == .Some(5),
+    }
+}
+
+test "cli m6 CliModuleFiles resolves nested relative modules on MemFs" {
+    let e = bloodscript.Engine.create<u64>()
+    let h: u64 = 0
+    let v = provide { std.sys.MemFs() } {
+        std.sys.Fs.make_dir_all("/app/lib")?
+        std.sys.write_text("/app/lib/helper.bs", "fn bump(x) { x + 1 }\n")?
+        std.sys.write_text("/app/lib/mathx.bs", "import \"./helper.bs\" as h\nfn double_plus(x) { h.bump(x) * 2 }\nlet k = 3\n")?
+        let src = "import \"./lib/mathx.bs\" as m\nm.double_plus(5) + m.k"
+        let script = provide { CliModuleFiles } { e.compile_modules(src, "/app/main.bs")? }
+        e.run(script, mut h)?
+    }
+    assert bloodscript.val_eq(v, .Int(15))
+}

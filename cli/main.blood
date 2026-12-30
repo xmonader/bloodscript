@@ -1,19 +1,20 @@
 namespace bloodscript_cli
 
-@derive(Copy)
-struct CliHost {
-    calls: u64,
-}
-
 enum CliMode {
     File(str),
     Expr(str),
+    Stdin,
+    Repl,
 }
 
 struct CliOptions {
     mode: CliMode,
     max_steps: Option<u64>,
     max_memory: Option<u64>,
+    check_only: bool = false,
+    script_args: Vec<str> = [],
+    help: bool = false,
+    version: bool = false,
 }
 
 priv fn usage_error(msg: str) -> bloodscript.ScriptError {
@@ -37,17 +38,22 @@ priv fn parse_mode(args: [str]) -> CliMode fails { bloodscript.ScriptError } {
 }
 
 priv fn parse_options(args: [str]) -> CliOptions fails { bloodscript.ScriptError } {
-    let rest: Vec<str> = []
+    let script_args: Vec<str> = []
     let max_steps: Option<u64> = .None
     let max_memory: Option<u64> = .None
+    let check_only = false
+    let help_flag = false
+    let version_flag = false
+    let mode: CliMode = .Repl
+    let mode_set = false
+    let expr_mode = false
     let i: u64 = 0
     while i < args.len() {
         if args[i] == "--max-memory" {
             if i + 1 >= args.len() {
                 fail usage_error("usage: --max-memory expects a non-negative integer")
             }
-            let rawm = args[i + 1].clone()
-            let mm = std.num.parse_u64(rawm) catch { _ => fail usage_error("usage: --max-memory expects a non-negative integer") }
+            let mm = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => fail usage_error("usage: --max-memory expects a non-negative integer"), std.Overflow { .. } => fail usage_error("usage: --max-memory expects a non-negative integer") }
             max_memory = .Some(mm)
             i += 2
             continue
@@ -56,32 +62,69 @@ priv fn parse_options(args: [str]) -> CliOptions fails { bloodscript.ScriptError
             if i + 1 >= args.len() {
                 fail usage_error("usage: --max-steps expects a non-negative integer")
             }
-            let raw = args[i + 1].clone()
-            let ms = std.num.parse_u64(raw) catch { _ => fail usage_error("usage: --max-steps expects a non-negative integer") }
+            let ms = std.num.parse_u64(args[i + 1]) catch { std.Malformed { .. } => fail usage_error("usage: --max-steps expects a non-negative integer"), std.Overflow { .. } => fail usage_error("usage: --max-steps expects a non-negative integer") }
             max_steps = .Some(ms)
             i += 2
             continue
+        }
+        if args[i] == "--check" {
+            check_only = true
+            i += 1
+            continue
+        }
+        if args[i] == "--help" || args[i] == "-h" {
+            help_flag = true
+            i += 1
+            continue
+        }
+        if args[i] == "--version" || args[i] == "-V" {
+            version_flag = true
+            i += 1
+            continue
+        }
+        if !mode_set && args[i] == "-e" {
+            if i + 1 >= args.len() {
+                fail usage_error("usage: -e expects one EXPR argument")
+            }
+            mode = CliMode.Expr(args[i + 1].clone())
+            mode_set = true
+            expr_mode = true
+            i += 2
+            continue
+        }
+        if !mode_set && !args[i].starts_with("--") {
+            if args[i] == "-" {
+                mode = CliMode.Stdin
+            } else {
+                mode = CliMode.File(args[i].clone())
+            }
+            mode_set = true
+            for j in i + 1..args.len() { script_args.push(args[j].clone()) }
+            break
         }
         if args[i].starts_with("--") {
             let flag = args[i].clone()
             fail usage_error("unknown option: $flag")
         }
-        rest.push(args[i].clone())
+        if expr_mode { script_args.push(args[i].clone()) }
         i += 1
     }
-    CliOptions { mode: parse_mode(rest)?, max_steps: max_steps, max_memory: max_memory }
+    CliOptions { mode: mode, max_steps: max_steps, max_memory: max_memory, check_only: check_only, script_args: script_args, help: help_flag, version: version_flag }
 }
 
 const CLI_DEFAULT_MAX_MEMORY: u64 = 268_435_456
+const CLI_DEFAULT_MAX_STR: u64 = 67_108_864
+const CLI_VERSION_TEXT: str = "bloodscript 0.6.0\n"
+const CLI_HELP_TEXT: str = "bloodscript - embeddable scripting language CLI\n\nUsage:\n  bloodscript script.bs [args...]   run a script file (script arguments in args())\n  bloodscript - [args...]           read and run a script from stdin\n  bloodscript -e EXPR               compile and run an expression/script string\n  bloodscript                       start the interactive REPL (works piped too)\n\nOptions:\n  --check                           compile only (exit 0 if valid, 1 on error)\n  --max-steps N                     cap VM steps (default unlimited in CLI)\n  --max-memory N                    cap VM memory in bytes (default 268435456)\n  --version, -V                     print version\n  --help, -h                        show this help\n\nREPL commands: :help, :vars, :quit (or :q).\nCLI host natives: print, eprint, input, args, env, exit, read_file, write_file, append_file,\nlist_dir, exists, make_dir, remove_file, run, now, sleep, random, rand_float.\nModules: import \"path\" as name (paths relative to importing file).\n"
 
 priv fn execute_opts(src: str, max_steps: Option<u64>, max_memory: Option<u64>) -> bloodscript.Val fails { bloodscript.ScriptError } {
-    let e = bloodscript.Engine.create<CliHost>()
+    let e = bloodscript.Engine.create<u64>()
     e.limits.max_steps = 18_446_744_073_709_551_615
     e.limits.max_memory = CLI_DEFAULT_MAX_MEMORY
     if max_steps is .Some(ms) { e.limits.max_steps = ms }
     if max_memory is .Some(mm) { e.limits.max_memory = mm }
     let script = e.compile(src)?
-    let h = CliHost { calls: 0 }
+    let h: u64 = 0
     e.run(script, mut h)?
 }
 
@@ -93,38 +136,119 @@ priv fn execute(src: str) -> bloodscript.Val fails { bloodscript.ScriptError } {
     execute_opts(src, .None, .None)?
 }
 
-priv fn report_error(err: bloodscript.ScriptError) needs { std.sys.Stdio } {
-    let text = if err.line > 0 { err.display() } else { err.msg.clone() }
-    std.sys.Stdio.eprintln("bloodscript error: $text")
+fn make_cli_engine(max_steps: Option<u64>, max_memory: Option<u64>) -> bloodscript.Engine<u64> {
+    let e = bloodscript.Engine.create<u64>()
+    e.limits.max_steps = 18_446_744_073_709_551_615
+    e.limits.max_memory = CLI_DEFAULT_MAX_MEMORY
+    e.limits.max_string_len = CLI_DEFAULT_MAX_STR
+    if max_steps is .Some(ms) { e.limits.max_steps = ms }
+    if max_memory is .Some(mm) { e.limits.max_memory = mm }
+    register_cli_natives(mut e)
+    e
 }
 
-fn cli_entry() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let args = std.os.args()
-    let opts = parse_options(args) catch { e => {
-        report_error(e)
-        return 2
-    } }
-    let max_steps = opts.max_steps
-    let max_memory = opts.max_memory
-    let src: str = match opts.mode {
-        .Expr(s) => s.clone(),
-        .File(path) => std.sys.Fs.read_text(path) catch { _ => {
-            std.sys.Stdio.eprintln("cannot read script file: $path")
-            return 1
-        } },
+fn cli_check_source(src: str, importer_name: str) needs { std.sys.Fs } fails { bloodscript.ScriptError } {
+    let e = make_cli_engine(.None, .None)
+    let _ = provide { CliModuleFiles } { e.compile_modules(src, importer_name)? }
+}
+
+fn cli_run_source(src: str, importer_name: str, script_args: [str], max_steps: Option<u64>, max_memory: Option<u64>) -> bloodscript.Val needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } fails { bloodscript.ScriptError } {
+    let e = make_cli_engine(max_steps, max_memory)
+    let script = provide { CliModuleFiles } { e.compile_modules(src, importer_name)? }
+    let av: Vec<str> = []
+    for i in 0..script_args.len() { av.push(script_args[i].clone()) }
+    let h: u64 = 0
+    provide { Host.Cli(av) } { e.run_with_host(script, mut h)? }
+}
+
+fn write_stdout_text(s: str) -> u8 needs { std.sys.Stdio } {
+    let bs: [u8] = s
+    std.sys.Stdio.write_out(bs) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+fn report_script_error(err: bloodscript.ScriptError, src: str) needs { std.sys.Stdio } {
+    if err.line == 0 && err.file.len() == 0 {
+        std.sys.Stdio.eprintln(err.msg)
+    } else {
+        std.sys.Stdio.eprintln(bloodscript.format_error_with_source(err, src))
     }
-    let v = execute_opts(src, max_steps, max_memory) catch { e => {
-        report_error(e)
+}
+
+fn exit_code_to_u8(code: i64) -> u8 {
+    let m = code % 256
+    let p = if m < 0 { m + 256 } else { m }
+    p.to_u8()
+}
+
+fn run_with_error_report(src: str, importer_name: str, script_args: [str], max_steps: Option<u64>, max_memory: Option<u64>, print_result: bool) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let r = cli_run_source(src, importer_name, script_args, max_steps, max_memory) catch { e => {
+        if e.exit_code is .Some(ec) { return exit_code_to_u8(ec) }
+        report_script_error(e, src)
         return 1
     } }
-    if !(v is .Unit) {
-        let text = bloodscript.val_display(v)
-        let line = std.text.concat(text, "\n")
-        std.sys.Stdio.write_out(std.bytes.of_str(line)) catch { std.sys.IoError { .. } => return 1 }
+    if print_result && !(r is .Unit) {
+        let t = bloodscript.val_display(r)
+        if write_stdout_text("${t}\n") != 0 { return 1 }
     }
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+fn cli_entry() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
+    let args = std.os.args()
+    if args.len() > 0 {
+        if args[0] == "--version" || args[0] == "-V" {
+            return write_stdout_text(CLI_VERSION_TEXT)
+        }
+        if args[0] == "--help" || args[0] == "-h" {
+            return write_stdout_text(CLI_HELP_TEXT)
+        }
+    }
+    let opts = parse_options(args) catch { e => {
+        std.sys.Stdio.eprintln(e.msg)
+        return 2
+    } }
+    if opts.help { return write_stdout_text(CLI_HELP_TEXT) }
+    if opts.version { return write_stdout_text(CLI_VERSION_TEXT) }
+    if opts.mode is .Repl {
+        return run_repl(opts.max_steps, opts.max_memory)
+    }
+    match opts.mode {
+        .Expr(src) => {
+            if opts.check_only {
+                return match (try cli_check_source(src, "<main>")) {
+                    .Ok(_) => 0,
+                    .Err(e) => { report_script_error(e, src); 1 },
+                }
+            }
+            return run_with_error_report(src, "<main>", opts.script_args, opts.max_steps, opts.max_memory, true)
+        },
+        .File(path) => {
+            let src = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return 1, std.Malformed { .. } => return 1 }
+            let importer = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+            if opts.check_only {
+                return match (try cli_check_source(src, importer)) {
+                    .Ok(_) => 0,
+                    .Err(e) => { report_script_error(e, src); 1 },
+                }
+            }
+            return run_with_error_report(src, importer, opts.script_args, opts.max_steps, opts.max_memory, false)
+        },
+        .Stdin => {
+            let rb = std.sys.Stdio.read_all_bytes(67_108_864) catch { std.sys.IoError { .. } => return 1 }
+            let src = std.text.from_utf8_lossy(rb.view_of())
+            if opts.check_only {
+                return match (try cli_check_source(src, "<stdin>")) {
+                    .Ok(_) => 0,
+                    .Err(e) => { report_script_error(e, src); 1 },
+                }
+            }
+            return run_with_error_report(src, "<stdin>", opts.script_args, opts.max_steps, opts.max_memory, false)
+        },
+        .Repl => return run_repl(opts.max_steps, opts.max_memory),
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
     cli_entry()
 }
