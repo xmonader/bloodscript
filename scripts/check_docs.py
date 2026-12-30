@@ -1,59 +1,104 @@
 #!/usr/bin/env python3
-"""Extract every `blood` code block from docs/embedding.md into standalone workspace member files.
+"""Run every code block in project docs.
 
-Runs `blood check` and `blood test` on those blocks and restores workspace.blood in a finally block.
+- `blood` blocks in docs/embedding.md and README.md are extracted into standalone Blood files and run
+  through `blood check` and `blood test` as a temporary workspace member (restored in `finally`).
+- `bs` blocks (each paired with an immediately following `out` block) in README.md and docs/*.md are
+  written under .work/ and run by the built bloodscript CLI, asserting exit code 0 and exact stdout.
 All scratch output stays under .work/doccheck/ (git-ignored).
 """
-import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
-doc = (root / "docs/embedding.md").read_text()
-blocks = re.findall(r"```blood\n(.*?)```", doc, flags=re.S)
-if not blocks:
-    print("check_docs: no blood blocks found in docs/embedding.md")
-    sys.exit(1)
-
-member = root / ".work/doccheck"
+member = root / ".work" / "doccheck"
 src_dir = member / "src"
 src_dir.mkdir(parents=True, exist_ok=True)
-(member / "package.blood").write_text(
-    'Package {\n'
-    '    name: "doccheck",\n'
-    '    src: "src",\n'
-    '    caps: [],\n'
-    '    test_caps: [.Stdio],\n'
-    '    deps: [Dep { name: "bloodscript", source: .Path { path: "../.." }, caps: [] }],\n'
-    '}\n'
-)
-(member / "workspace.blood").write_text(
-    'Workspace { members: ["."], toolchain: "0.0.25" }\n'
-)
-for old in src_dir.glob("*.blood"):
-    old.unlink()
-for i, b in enumerate(blocks):
-    (src_dir / f"block_{i}.blood").write_text(b)
 
-ws_path = root / "workspace.blood"
-orig_ws = ws_path.read_text()
-try:
-    members = re.search(r'members:\s*\[(.*?)\]', orig_ws, flags=re.S)
-    if not members:
-        raise RuntimeError("workspace.blood has no members list")
-    inner = members.group(1).rstrip()
-    sep = "," if inner.strip() and not inner.rstrip().endswith(",") else ""
-    updated_inner = f'{inner}{sep} ".work/doccheck"'
-    new_ws = orig_ws[:members.start(1)] + updated_inner + orig_ws[members.end(1):]
-    ws_path.write_text(new_ws)
-    for cmd in (["blood", "check", ".work/doccheck"], ["blood", "test", ".work/doccheck"]):
-        proc = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, timeout=300)
-        print("$", " ".join(cmd), "exit", proc.returncode)
-        print(proc.stdout + proc.stderr, end="")
-        if proc.returncode != 0:
-            sys.exit(proc.returncode)
-finally:
-    ws_path.write_text(orig_ws)
-print(f"check_docs: {len(blocks)} code blocks compiled and tested")
+# Build CLI binary first, before touching workspace.blood.
+build_bin = member / "bs-doccheck"
+proc = subprocess.run(["blood", "build", "bloodscript_cli.main", "-o", str(build_bin)], cwd=str(root), capture_output=True, text=True, timeout=300)
+if proc.returncode != 0:
+    print(proc.stdout + proc.stderr, end="")
+    sys.exit(proc.returncode)
+
+blood_sources = []
+for doc_rel in ("docs/embedding.md", "README.md"):
+    txt = (root / doc_rel).read_text()
+    for b in re.findall(r"```blood\n(.*?)```", txt, flags=re.S):
+        blood_sources.append(b)
+
+if blood_sources:
+    (member / "package.blood").write_text(
+        'Package {\n'
+        '    name: "doccheck",\n'
+        '    src: "src",\n'
+        '    caps: [],\n'
+        '    test_caps: [.Stdio],\n'
+        '    deps: [Dep { name: "bloodscript", source: .Path { path: "../.." }, caps: [] }],\n'
+        '}\n'
+    )
+    (member / "workspace.blood").write_text('Workspace { members: ["."], toolchain: "0.0.25" }\n')
+    for old in src_dir.glob("*.blood"):
+        old.unlink()
+    for i, b in enumerate(blood_sources):
+        (src_dir / f"block_{i}.blood").write_text(b)
+
+    ws_path = root / "workspace.blood"
+    orig_ws = ws_path.read_text()
+    try:
+        m = re.search(r'members:\s*\[(.*?)\]', orig_ws, flags=re.S)
+        if not m:
+            raise RuntimeError("workspace.blood has no members list")
+        inner = m.group(1).rstrip()
+        sep = "," if inner.strip() and not inner.rstrip().endswith(",") else ""
+        updated_inner = f'{inner}{sep} ".work/doccheck"'
+        new_ws = orig_ws[:m.start(1)] + updated_inner + orig_ws[m.end(1):]
+        ws_path.write_text(new_ws)
+        for cmd in (["blood", "check", ".work/doccheck"], ["blood", "test", ".work/doccheck"]):
+            p = subprocess.run(cmd, cwd=str(root), capture_output=True, text=True, timeout=300)
+            print("$", " ".join(cmd), "exit", p.returncode)
+            print(p.stdout + p.stderr, end="")
+            if p.returncode != 0:
+                sys.exit(p.returncode)
+    finally:
+        ws_path.write_text(orig_ws)
+    print(f"check_docs: {len(blood_sources)} blood blocks compiled and tested")
+
+# bs blocks + expected out blocks.
+md_files = [root / "README.md"] + sorted((root / "docs").glob("*.md"))
+bs_dir = member / "bs_scripts"
+bs_dir.mkdir(parents=True, exist_ok=True)
+for old in bs_dir.glob("*.bs"):
+    old.unlink()
+
+bs_count = 0
+for md in md_files:
+    text = md.read_text()
+    n_raw = len(re.findall(r"```bs\n", text))
+    pairs = list(re.finditer(r"```bs\n(.*?)```\n+```out\n(.*?)```", text, flags=re.S))
+    if len(pairs) != n_raw:
+        print(f"check_docs: {md.name} has {n_raw} bs blocks but only {len(pairs)} paired with an out block")
+        sys.exit(1)
+    for match in pairs:
+        script_src = match.group(1)
+        expected_out = match.group(2)
+        script_path = bs_dir / f"bs_{bs_count:03d}.bs"
+        script_path.write_text(script_src)
+        r = subprocess.run([str(build_bin), str(script_path)], cwd=str(root), input="", capture_output=True, text=True, timeout=30)
+        if r.returncode != 0 or r.stdout != expected_out:
+            print(f"check_docs: bs block #{bs_count} in {md.name} FAILED (rc={r.returncode})")
+            print("--- script ---")
+            print(script_src)
+            print(f"--- expected ({len(expected_out)} chars) ---")
+            print(repr(expected_out))
+            print(f"--- actual stdout ({len(r.stdout)} chars) ---")
+            print(repr(r.stdout))
+            print("--- stderr ---")
+            print(r.stderr)
+            sys.exit(1)
+        bs_count += 1
+
+print(f"check_docs: {bs_count} bs+out blocks executed with exact stdout match; all doc blocks verified")

@@ -1,0 +1,248 @@
+# Bloodscript tutorial
+
+Bloodscript is a small scripting language embedded in Blood programs or run from its CLI. This tutorial
+walks from running your first script to modules, host I/O and embedding. Every `bs` block below is run by
+`scripts/check_docs.py` (as part of `make check`) and checked for exact stdout and exit code 0.
+
+## 1. Install and run scripts
+
+Install the CLI into `~/.local/bin` (put that directory on `PATH`) with `make install`, or build a local
+binary with `blood build bloodscript_cli.main -o .work/bloodscript`.
+
+Run scripts in any of these ways (inline shell commands shown in prose):
+
+- `bloodscript hello.bs a b c` runs a file; inside the script `args()` returns `["a", "b", "c"]`.
+- `bloodscript -e '1 + 2'` runs an expression/script string and prints non-unit results.
+- `echo 'print(40 + 2)' | bloodscript -` runs a script read from stdin.
+- Add `#!/usr/bin/env bloodscript` on the first line, `chmod +x hello.bs`, then run `./hello.bs`.
+- Bare `bloodscript` starts the REPL (`:help`, `:vars`, `:quit`), which also works with piped stdin.
+
+A script's last expression is its return value when embedded; the script CLI does not auto-print a file's
+last value, so scripts use `print(...)` for output. `-e` prints non-unit last values.
+
+```bs
+print("hello bloodscript")
+let who = "world"
+let year = 2026
+print("hi ${who}, year=${year + 1}")
+```
+
+```out
+hello bloodscript
+hi world, year=2027
+```
+
+## 2. Values, arithmetic and strings
+
+`i64` integers use checked arithmetic: overflow, division by zero and `MIN / -1` are script errors, never
+host crashes. Floats are IEEE 754 (`0.1 + 0.2` etc.). Strings are UTF-8 and `.len()` counts characters.
+Escapes in quoted strings are `\n \r \t \\ \" \0`; raw backtick strings have no escapes; both can span lines.
+
+```bs
+print(7 / 2)
+print(7 % 2)
+print(0x10 + 0b101)
+print(try { 1 / 0 } catch (e) { "caught at " + e.line.to_string() + ":" + e.col.to_string() })
+let text = "Héllo 😀"
+print(text.len())
+print(text[4])
+print(`raw $not_interpolated \n`)
+```
+
+```out
+3
+1
+21
+caught at 4:15
+7
+o
+raw $not_interpolated \n
+```
+
+## 3. Arrays, maps, places and copy semantics
+
+Arrays are `[1, 2]`; maps have string keys `#{ name: "ana", age: 30 }` (or quoted keys `"k 2"`). Maps keep
+sorted keys. Assignment, arguments and storage copy containers: `let b = a` makes an independent copy.
+Nested assignment `m.items[0] = ...` and mutating built-in methods on place receivers (`push`, `pop`,
+`insert`, `remove`) modify in place without copying intermediate containers. Index expressions in a
+compound or nested assignment are evaluated exactly once.
+
+```bs
+let a = [1, 2]
+let b = a
+b.push(3)
+print("a=${a} b=${b}")
+let m = #{ items: [10, 20] }
+m.items.push(30)
+m["extra"] = "inserted by assignment"
+print(m.items)
+print(m.get("missing", 99))
+print("age" in #{ age: 1 })
+```
+
+```out
+a=[1, 2] b=[1, 2, 3]
+[10, 20, 30]
+99
+true
+```
+
+## 4. Functions, `const`, closures and method chains
+
+Top-level `fn` functions are visible inside other functions and support recursion. Top-level `const` is
+folded at compile time and also visible inside all functions — use `const` for constants shared with
+functions rather than top-level `let`. Closures capture variables by value when created.
+
+Methods on script functions or natives (`fn f(x, y)`) pass the receiver first by value (`"abc".repeat_it(2)`
+calls `repeat_it("abc", 2)`), while built-in mutating methods on places pass a reference. Method chains can
+continue on the next line starting with `.`.
+
+```bs
+const SCALE = 3
+fn area(x) { x * SCALE }
+let offsets = [1, 2, 3]
+let add = { base => { v => v + base } }
+let plus10 = add(10)
+print(area(5))
+print(offsets.map({ x => plus10(x) }))
+print([1, 2, 3]
+    .map({ x => x * 4 })
+    .filter({ x => x >= 8 }))
+```
+
+```out
+15
+[11, 12, 13]
+[8, 12]
+```
+
+## 5. Loops, labels and ranges
+
+`for` iterates arrays, strings, maps and integer ranges (`..` exclusive, `..=` inclusive). Use `for k, v in m`
+for key/value pairs, `for i, x in arr` for index/value and `for c in s` for characters. `loop` is an expression
+and labelled loops let `break 'label value` exit from deep nesting.
+
+```bs
+let sum = 0
+for k, v in #{ a: 3, b: 4 } {
+    sum += v
+}
+for i, x in [10, 20] { sum += i * x }
+fn for_in_str_count() {
+    let cs = []
+    for c in "é😀" { cs.push(c) }
+    cs.len()
+}
+let found = 0
+'search: for i in 0..20 {
+    for j in 0..20 {
+        if i + j == 7 { found = i * 10 + j; break 'search }
+    }
+}
+print(sum)
+print(found)
+print(for_in_str_count())
+```
+
+```out
+27
+7
+2
+```
+
+## 6. `match`, higher-order methods and errors
+
+`match` supports literals, `|` alternatives, ranges, binding names, `_` wildcards and `if` guards.
+Higher-order methods run callbacks in VM frames (never host recursion). `map`, `filter`, `sort` and
+`sort_by` return a **new** array and leave the original array unchanged.
+
+`try { ... } catch (e) { ... }` catches runtime and host errors as `#{ message, line, col }` maps and
+thrown values directly. Limit errors (steps, memory, call depth, string/value size) are never catchable.
+
+```bs
+let data = [5, 1, 4, 2]
+let sorted = data.sort()
+let classified = data.map({ x =>
+    match x {
+        1 | 2 => "small"
+        n if n > 4 => "big"
+        _ => "mid"
+    }
+})
+print(sorted)
+print(data)
+print(classified)
+let t = try { throw #{ reason: "custom", code: 9 } } catch (err) { err.code * 2 }
+print(t)
+```
+
+```out
+[1, 2, 4, 5]
+[5, 1, 4, 2]
+["big", "small", "mid", "small"]
+18
+```
+
+Notice `sorted` is `[1, 2, 4, 5]` while `data` stays `[5, 1, 4, 2]` because `sort` returns a new array.
+
+## 7. JSON and formatting
+
+`json_parse` turns JSON objects into maps, arrays into arrays and `null` into unit `()`. `json_stringify`
+produces compact deterministic JSON with sorted keys. `format` formats templates with `{}` placeholders or
+numbers with fixed decimal digits.
+
+```bs
+let obj = json_parse("{\"name\":\"ana\",\"scores\":[10, 20],\"active\":true}")
+let scores = obj["scores"]
+print(scores.sum())
+print(json_stringify(#{ total: scores.sum(), name: obj["name"] }))
+print(format("{} scored {}", obj["name"], scores.sum()))
+```
+
+```out
+30
+{"name":"ana","total":30}
+ana scored 30
+```
+
+## 8. Modules, files and processes on the CLI
+
+On the CLI, `import "path" as name` reads another file relative to the importing script's directory and
+binds its exported top-level `let`/`const`/`fn` names in a map `name`. Modules run once per script run, in
+dependency order. A missing module or an error inside a module reports the file name, line and column.
+
+File layout example (module `tools/mathx.bs` next to `main.bs`):
+
+```text
+// tools/mathx.bs
+fn triple(x) { x * 3 }
+const PI_APPROX = 3.1416
+
+// main.bs
+import "./tools/mathx.bs" as m
+print(m.triple(7) + m.PI_APPROX)   // prints 24.1416
+```
+
+The CLI also provides host functions through `bloodscript.Host`: `print`, `eprint`, `input`, `args`, `env`,
+`exit(code)` (never caught), `read_file`, `write_file`, `append_file`, `list_dir`, `exists`, `make_dir`,
+`remove_file`, `run(cmd)` (runs a shell command and returns `#{stdout, stderr, code, ok}`), `now`, `sleep(ms)`,
+`random(n)` and `rand_float()`. File and process I/O failures are **catchable** script errors.
+
+```bs
+let r = run("printf 'alpha\nbeta\n'")
+print(r.ok)
+print(r.stdout.lines().join("|"))
+let a = args()
+print(a)
+```
+
+```out
+true
+alpha|beta
+[]
+```
+
+To run files and processes inside your own host without the CLI, register your own `Host` layer and call
+`e.run_with_host` (library `run` never touches host effects), or implement `ModuleLoader` for your storage.
+Continue with the [language reference](language.md), [stdlib reference](stdlib.md) and
+[embedding guide](embedding.md).

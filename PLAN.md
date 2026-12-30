@@ -784,7 +784,7 @@ What works now (173 workspace tests passing in `blood test`, plus 8 doc-block te
 - Library usable as Git dependency via `blood pkg add github:xmonader/bloodscript --branch main` (selector required by Blood; tested against GitHub
   `branch: "main"` and locally against a commit SHA `file://` URL with `blood pkg lock`/`check`/`test`).
 
-Known gaps (milestone 5 and milestone 6 NOT started):
+Historical gaps recorded at milestone 4 completion (milestone 5 and 6 later delivered below):
 
 - Formal fuzzing campaign (`blood test --fuzz` hostile lexer/parser/compiler seeds, `Verify` properties) is
   milestone 5. Hard depth, memory, string, parameter, argument, slot and source limits exist and are tested.
@@ -819,7 +819,7 @@ Known gaps (milestone 5 and milestone 6 NOT started):
 - Display of `$` inside nested strings now uses `$$` escaping; re-parsing a displayed array or map
   yields an equal `Val` (top-level string display still raw per Decision 6).
 
-Known gaps (milestone 6 not started):
+Historical gaps recorded at milestone 5 completion (milestone 6 delivered below):
 
 - CLI REPL and milestone-6 library polish and golden example set are not started. `cli/` runs a file or
   `-e EXPR` (with `--max-steps` / `--max-memory`) and has no interactive REPL yet.
@@ -855,3 +855,206 @@ Known gaps (milestone 6 not started):
   local `slots`/`slot_bytes` before `vm.frames.push` so failed setups never leave partial frames.
   Regression test `src/m6_part1_tests.blood` sweeps step budgets 40..3,000 and fails if any limit hit on
   line 1 (`f`'s return) names any frame other than `f` (failed pre-fix with 490 mismatches).
+
+
+## Milestone 6 decisions (language, stdlib, modules, CLI, examples and docs)
+
+### Language additions
+
+- Literals: hex `0x`/`0X`, binary `0b`/`0B`, digit-grouping `_` strictly between digits; raw backtick strings
+  `` `...` `` (no escapes, no interpolation, multi-line allowed); quoted `"..."` strings already allow literal
+  multi-line newlines and escapes `\n \r \t \\ \" \0` with `$$` for literal `$`. Shebang `#!` at byte 0 skipped.
+- Bitwise operators `& | ^ ~ << >>` on `Int` (other types are positioned script errors). Shift amounts must be
+  in `0..63`; `<<` wraps 64-bit two's complement bits, `>>` is arithmetic floor shift. Compound bit assignments
+  `&= |= ^=` supported; `<<=` and `>>=` are not separate tokens (write `x = x << n`).
+- `in` operator is sugar for `contains(container, item)` at comparison precedence 6 (`2 in arr`, `"k" in map`,
+  `"sub" in str`). String `< <= > >=` compare via `std.text.cmp`. String `s[i]` returns a 1-character string
+  and slices `s[a..b]`, `s[..b]`, `a[1..]` are half-open non-negative character (string) or element (array)
+  ranges (`..=` slices rejected with message saying `..` is exclusive).
+- String `.len()` counts **characters** (`std.text.char_count`) and charges `2 + byte_len/16` steps because
+  counting walks UTF-8 bytes; `max_string_len` still budgets **bytes**. `m.get(key[, default])` and `m.has(key)`
+  added. Leading `.` on the next line continues a method chain.
+- `const`: top-level `const` folds constant expressions into `Script.consts` (so visible in all functions
+  and closures via `LoadConst`; `NameSets.const_names` excludes them from closure free-variable capture).
+  Non-constant top-level initializers are compile errors (`"constant initializer must be a constant expression"`);
+  local `const` uses a local slot tracked in `CState.const_slots` (assignment rejected by compiler with
+  `"cannot assign to constant '...'"`). Script `const` names collide-check against other script consts, host
+  constants, natives, global fns and reserved builtins.
+- `for` loops: parser keeps `ForArr` for 1-var non-range loops and adds `ForEach` for 2-var loops, lowered via
+  `Op.ForInSeq` and `Op.ForInVar` slot ops. `ForInSeq` builds a snapshot array for strings (array of 1-char
+  strings) and maps (`arr_slot` values, `aux_slot` keys) with atomic slot commit after all memory and step
+  checks pass, while arrays are moved into `arr_slot` without a snapshot. Selectors bind: 1-var map -> key,
+  1-var array/string -> element/char, 2-var array/string -> index and element/char, 2-var map -> key and value.
+- Labels: `'name: loop` is supported both as statement (`StmtKind.Labeled` on loops/for) and as expression on
+  `loop`/`while` (`ExprKind.Labeled`), so `break 'name value` and `continue 'name` work across nesting.
+  `while` is also accepted as an expression prefix (`let x = while cond { ... }`).
+
+### Standard library and JSON rules
+
+- New non-mutating built-ins are IDs >= `B_STD_MIN` and always compile through `Op.CallBuiltinValue` (so no
+  place preflight is needed and no mutating place leaf is taken). VM `CallBuiltinValue` charges
+  `builtin_step_cost` **before** calling `run_stdlib_builtin`; every step cost amortizes internal walks and
+  pre-charges quadratic (`unique`, `group_by` finish) or `O(n log n)` (`sort_desc`) work. String-producing
+  functions pre-check `max_string_len` and `headroom` before allocating (`repeat`, `replace` exact length via
+  `count`; `pad` exact byte length precomputed). Pure/non-place `len`/`get`/`has` behavior unchanged.
+- Overloads resolved by argument count or receiver type at run time (method names are strings in bytecode):
+  `min`/`max` take either 1 array argument (returns min/max element or `()` on empty) or 2 numeric arguments
+  (exact mixed int/float comparison, preserves winner type); `slice` and `reverse` work on arrays and strings;
+  `find` stays an HOF name in `hof_by_name` and VM `.StartHof` dispatches to string character-index `find`
+  (returns char index or `-1`) when the receiver is `.Text`. `sort`, `sort_by`, `map`, `filter`, `map_values`
+  and `filter` on maps return new collections and leave inputs unchanged.
+- HOF extensions: `map_values` (map -> map, callback arity 1 value), `filter` generalized to accept map
+  receivers (callback arity 1 value -> filtered map), `group_by` (array -> map keyed by string callback
+  result, callback arity 1). Source keys for map HOFs are held in `hs.pivot` (`Val.Arr` of key strings) and
+  output keys in `hs.out_keys: Vec<Val>`; `hof_state_mem` includes `out_keys` and is evaluated only at HOF
+  build, finish, frame release or full recount (never per element), so per-element memory accounting stays
+  incremental and exact. Map `filter` and `map_values` produce sorted-key maps without re-sorting.
+- Array edge conventions: `flatten` flattens nested arrays one level and keeps scalar elements in place;
+  `first`/`last` and 1-arg array `min`/`max` return `()` on empty arrays; `fill(v)` returns a new array of the
+  same length filled with copies of `v` (pure); `unique` preserves first-seen order using `val_eq` with
+  pre-charged `O(n^2)` steps; `group_by` requires string keys and pre-charges `O(g^2)` grouping work.
+- Numbers: `abs` checked on `i64::MIN`; `clamp` checks `lo <= hi` and rejects NaN bounds; `floor`/`ceil`/`round`
+  pass `Int` through as `Int` and return `Float` for `Float` (`round` half away from zero); `sqrt` negative
+  input gives IEEE NaN; `pow` returns `Float` via `std.f64.pow`; `sin`/`cos`/`tan` radians; `log` is natural
+  log (`ln`). `format` is overloaded by first argument type: `.Text` -> `{}` template with `{{`/`}}` brace
+  escapes and exact argument count (strings inserted raw via `val_to_string_limited`); non-Text numeric ->
+  `format(x, decimals)` with `decimals` Int in `0..=18` (Int exact decimal digits + `.` zeros, Float via
+  `std.text.fmt_f64_fixed` round half away from zero, NaN -> `"NaN"`, infinities -> `"inf"`/`"-inf"`).
+- JSON (`src/json.blood`, pure `caps: []`): `json_parse` maps objects to sorted maps (duplicate keys last-wins),
+  arrays to arrays, numbers to `Int` when integer syntax fits `i64` else finite `Float` (non-finite float
+  overflow rejected), strings with full JSON escapes and validated UTF-16 surrogate pairs, and `null` to unit
+  `()`. JSON parse errors have JSON-relative 1-based `line`/`col` and message `"json parse error: ... (at line
+  L, col C)"`. `json_stringify` emits compact JSON with sorted keys, `null` for `()`, escapes control bytes as
+  `\b \f \n \r \t` or `\u00XX` and appends `.0` to integer-looking finite floats so Floats round-trip; rejects
+  NaN/infinite floats, functions and handles with positioned script errors. Nesting cap is
+  `min(max_value_depth, 128)` for both directions.
+
+### Modules design
+
+- Host resolution uses `pub service ModuleLoader { fn load(path: str, importer: str) -> ModuleFile fails { ScriptError } }`
+  returning `ModuleFile { path, source }` (`path` canonical module identity). Library API:
+  `Engine.compile_modules(src, importer_name)` and `Engine.run_modules(src, importer_name, ctx)`
+  (`needs { ModuleLoader }`). Library `caps` stays `[]` (only the service boundary, like `Host`).
+- Implementation links modules at the **AST** level before `compile_full`, so bytecode relocation is not
+  needed. Each non-root module's top-level statements run inside a synthetic global wrapper function
+  `__bs_mod_init_{ti}(dep_0, ...)` returning a `MapLit` of its top-level `let`/`const`/`fn` names. Module
+  `fn`s are nested closure units inside their wrapper, so they naturally capture module top-level locals
+  and imported `alias` bindings by value and see sibling module functions. Root main prelude calls every
+  wrapper once in DFS post-order (dependencies before dependents), caches each export map in local
+  `__bs_mod_exp_{ti}` slots, and binds root `alias` locals before root user statements. Canonical `mf.path`
+  deduplication and DFS state ensure each module runs **once per script run** (separate `Engine.run` calls on
+  the same `Script` execute the prelude again, i.e. once per run).
+- DFS cycle detection tracks visiting state and path stack (dependency depth cap 64, module count cap 256).
+  Loader failures, cycles, duplicate aliases, reserved `__bs_` names, top-level `return` inside imported
+  modules and syntax/compile errors carry `ScriptError.file`, line, column and `source_text`. `FnInfo.file`
+  (`FnUnit.file` propagated to child units) and `TraceFrame.file` let `attach_trace` and `ScriptError.display()`
+  show `file:line:col` headers and per-file trace positions. Parser stores top-level `ImportDecl` records in
+  `Ast.imports` and rejects nested `import` statements with a positioned error.
+
+### CLI, REPL, teaching errors and install
+
+- CLI host natives live in `cli/natives.blood` behind `Host.Cli(script_args)` (`needs` std services; CLI
+  `caps` extended to `[.Fs, .Env, .Stdio, .Clock, .Process, .Random]`), invoked via `Engine.run_with_host`.
+  `exit(n)` fails with `ScriptError.exit_code = .Some(n)`; `drive_vm_host` (shared by `run_with_host` and new
+  `Engine.run_scope_with_host`) and VM error unwind treat `exit_code` and host `limit_error` as non-catchable.
+  `run(cmd)` runs `std.sys.shell_command(cmd)` and returns `#{stdout, stderr, code, ok}` (non-zero exit is a
+  normal map, spawn I/O error is a catchable script error). `input()` uses `Stdio.read_in_max(1)` one byte at
+  a time so it never over-consumes following stdin lines and returns `()` at clean EOF. `random(n)` draws a
+  uniform integer in `0..n` by rejection sampling from `std.sys.Random.bytes(8)`; `rand_float()` gives `[0,1)`.
+  CLI `now()` returns wall-clock epoch seconds as `Float`. I/O errors become positioned catchable script
+  errors via `Host` error handling and `vm.resume_host_err`.
+- `ModuleLoader` for CLI (`CliModuleFiles`) resolves relative to importing file directory and canonicalizes
+  via `std.sys.Fs.resolve`. CLI compiles files/stdin/`-e` through `e.compile_modules` and runs through
+  `run_with_host`. CLI modes: `bloodscript script.bs a b c` (`args()` returns args after file, no auto-print
+  of script result), `bloodscript -e EXPR` (auto-prints non-unit result; `--max-*` flags also parse after
+  `-e`), `bloodscript -` (whole stdin script with script args), `bloodscript` (REPL), `--check` (compile and
+  resolve modules only, exit 0/1), `--version` (`bloodscript 0.6.0`), `--help`. Exit codes: 0 success (or
+  `exit(n)` code modulo 256), 1 script/compile/IO error, 2 bad CLI option usage. Shebang `#!` first line runs
+  both via interpreter and directly as an executable via `/usr/bin/env bloodscript`. `make install` builds
+  `--release` and installs `~/.local/bin/bloodscript`.
+- REPL (`cli/repl.blood`) uses a persistent `Scope` plus `run_scope_with_host`; `needs_more_input` scans
+  strings, raw strings, line comments and bracket balance to read multi-line blocks/strings. It prints
+  non-unit results to stdout, errors with source caret to stderr and continues, supports `:help`, `:vars`
+  (sorted names with values) and `:quit`/`:q`, handles EOF cleanly (evaluating pending buffer once), and
+  prints prompts only when stdin is a tty (`Stdio.is_tty(0)`) so piped stdin is deterministic and tested.
+- Teaching errors (`src/teach.blood`): bounded Damerau-Levenshtein (`max_d` 1 for names <3 bytes else 2,
+  deterministic tie-break by smallest string) sets `ScriptError.hint` for undefined variables, unknown
+  functions, missing map fields and unknown methods on non-map receivers (HOF/builtin method names included).
+  `format_error_with_source` prefers `err.source_text` over passed `src` so module error carets show the
+  right file. `Scope` failed `compile_in_scope` rolls back provisional globals; `Scope.variable_names`
+  and `Engine.run_scope_with_host` added in library.
+
+## Status — Milestone 6 update (milestones 1–6 all delivered)
+
+### Milestone 6 (language completeness, stdlib, modules, CLI, REPL, teaching errors, examples, docs): done
+
+- All language items from milestone 6 are implemented and tested: `const` (visible inside functions, like
+  global `fn`s), `for k, v in map`, `for c in string` (and `for i, x` / `for i, c`), `m.get(key, default)`
+  null-safe map reading, leading-dot method chains on next line, `in` tests, string indexing/slicing and
+  array slicing with exact range error positions, string `<` comparisons, raw backtick strings and multi-line
+  strings, hex/binary/`1_000` literals, bitwise ops and compound bit assignments, and labelled
+  `break`/`continue` (with label values). Nothing from the milestone 6 language list was left out.
+- Full built-in set delivered and step-charged (string, array, map, number, `format`, JSON). `len` on strings
+  counts characters; maps use string keys in sorted `Vec<MapField>`.
+- Modules via `ModuleLoader` (`compile_modules`, `run_modules`) with file/line/column errors, cycle and
+  missing-module errors, nested relative loader resolution and run-once-per-script-run semantics; CLI file
+  loader and `examples/scripts/17_modules_demo.bs` with nested relative module imports tested on real FS.
+- CLI natives all present (`print`, `eprint`, `input`, `args`, `env`, `exit`, `read_file`, `write_file`,
+  `append_file`, `list_dir`, `exists`, `make_dir`, `remove_file`, `run`, `now`, `sleep`, `random` plus
+  `rand_float`). All CLI invocation modes, shebang execution, stdin `-`, exit codes, `--check`, `--version`,
+  `--help` verified by unit tests and `scripts/cli_integration.py` run in parallel in `make check`.
+- REPL with persistent `Scope`, multi-line reading, result printing, error survival, `:help`, `:quit`, `:vars`,
+  tested with piped stdin both in unit tests and subprocess integration tests.
+- Teaching errors: source line with caret (`format_error_with_source`) and did-you-mean hints for variables,
+  functions, methods and map fields, printed by the CLI and unit-tested with exact strings.
+- **30 example programs** under `examples/scripts/` (exceeds the minimum 25) covering text processing, CSV and
+  JSON reports, business rules, civil date math, expression and CSV parsers, Monte Carlo and Game of Life
+  simulations, BFS and Dijkstra graph algorithms, knapsack and edit-distance/LCS dynamic programming, a
+  bytecode interpreter, two text games driven by scripted stdin, modules, files and processes, closures,
+  `match`, bit operations, JSON config merge, RPN calculator, Hanoi recursion and error recovery.
+  **Expected outputs were derived independently in Python** (`scripts/derive_examples.py`: Python `datetime`,
+  `csv`, `json`, `heapq`, `ast`, `subprocess`, `Decimal` and pure Python reference algorithms — never calling
+  bloodscript). `scripts/verify_examples.py` runs all 30 via the built CLI and asserts exact byte-for-byte
+  stdout equality and exit code 0 inside `make check`.
+- Docs delivered: one-screen `README.md` with Apache-2.0 license note, install/embed/run steps; `docs/tutorial.md`,
+  `docs/language.md` (complete reference with EBNF grammar), `docs/stdlib.md`, updated `docs/security.md` and
+  `docs/embedding.md` (including exact Git `Dep` manifest and `blood pkg add` command). `scripts/check_docs.py`
+  compiles and tests all **10** `blood` blocks (`docs/embedding.md` + `README.md`) and executes all **17** `bs`
+  blocks paired with `out` blocks asserting exact stdout and exit code 0, and runs in `make check`.
+- **License: Apache-2.0** — decided and committed in `LICENSE`. No open license question remains.
+- `make install` builds release CLI and installs `~/.local/bin/bloodscript`; tested `bloodscript --version` and
+  direct execution of a `#!/usr/bin/env bloodscript` script through `PATH`.
+
+### Benchmarks after milestone 6
+
+Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `bench/` package, `-O3`):
+
+| Benchmark | bloodscript median ns | pkg/lua median ns | bloodscript / lua |
+|---|---:|---:|---:|
+| `fib12` (recursive calls) | 123,594 | 82,099 | 1.51x |
+| `loop_20k` (counting loop) | 960,688 | 1,523,747 | 0.63x |
+| `array_build_3000` | 525,092 | 951,656 | 0.55x |
+| `array_iter_1500` | 764,928 | 525,670 | 1.46x |
+| `nested_store_10k` | 4,640,313 | 4,570,819 | 1.02x |
+
+- `fib12` history: pre-Part-1 milestone-6 round-6 regression measurement ~211.9–256.5 µs (~2.5–2.7x Lua per
+  reviewer; our recorded `blood bench` 108,524 ns vs Lua 80,593 ns = **1.35x** in the dedicated Part 1 run,
+  recorded in the Part 1 section above); full-suite `blood bench` above measured **123,594 ns vs Lua 82,099 ns
+  (1.51x)** after adding M6 language/stdlib work. Step ceilings in `src/m5_cost_tests.blood` still pass.
+
+### Known gaps and deliberate tradeoffs after milestone 6
+
+- Map insert/remove on sorted `Vec<MapField>` still shift elements in `O(n)` real moves (`O(n/64)` shift steps
+  plus key search charged). This is the documented hash-flood-free map tradeoff (reviewed and accepted in M2/M5).
+- `import` is top-level only (static module graph resolved at compile time); modules run once per script run,
+  not cached across separate `Engine.run` invocations of the same `Script`. Module `fn`s compile as closure
+  units inside their module wrapper (so calls to sibling module functions go through closure values rather
+  than global direct-call slots). Plain script top-level `fn`s still do not read top-level `let` locals by design.
+- `<<=` and `>>=` compound assignment tokens are not included (use `x = x << n`); `&=`, `|=`, `^=` are included.
+  Block comments `/* ... */` are not supported (comments are `//` to end of line).
+- `group_by` requires a callback returning string keys (maps have string keys only). `flatten` is one-level
+  and keeps non-array scalars rather than rejecting them (documented in `docs/stdlib.md`).
+- `json_parse` error line/col fields are relative to the JSON input string (with script call position in the
+  VM trace frame); documented in `docs/stdlib.md`.
+- No GitHub Actions CI workflow is added (still no guaranteed hermetic Blood 0.0.25 installer on hosted CI
+  runners); `make check` is the self-contained local gate script (`scripts/check.sh`).

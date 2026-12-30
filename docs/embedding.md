@@ -400,3 +400,76 @@ test "run for N steps and resume later" {
     assert runner.vm.memory_used() <= runner.vm.peak_mem_bytes
 }
 ```
+
+## 10. Modules, scope variables and richer error fields
+
+- Script modules (`import "path" as name`) resolve through `bloodscript.ModuleLoader`:
+  `e.compile_modules(src, importer_name)` and `e.run_modules(src, importer_name, ctx)` both carry
+  `needs { bloodscript.ModuleLoader }`. `ModuleLoader.load(path, importer)` returns
+  `ModuleFile { path, source }` and may fail with a `ScriptError` (`line == 0` means position at the
+  `import` path string in `importer`). `ModuleFile.path` is the canonical identity used to deduplicate
+  modules: each module body executes once per script run in topological order. The CLI supplies its own
+  `ModuleLoader` layer that resolves relative to the importing file and canonicalizes with `Fs.resolve`.
+- Module syntax and runtime errors report the module's path in `ScriptError.file`, positions relative to
+  that module's source, and `ScriptError.source_text` containing that module's source text. `TraceFrame`
+  also has `file` and stack trace lines use `name (file:line:col)` when `file` is non-empty.
+- `ScriptError` also exposes `hint` (did-you-mean string, `""` when none) and `exit_code` (`Option<i64>`):
+  a `Host` layer can fail with `exit_code: .Some(n)` to request a non-catchable process/script exit, which
+  `Engine.run_with_host` and `Engine.run_scope_with_host` propagate without letting script `try/catch`
+  swallow it. Host errors flagged `limit_error` are likewise non-catchable.
+- `bloodscript.format_error_with_source(err, src)` formats the `file:line:col: msg` (or `line L, col C: msg`)
+  header, source line with a `^` caret, trace and hint. It prefers `err.source_text` when present, so passing
+  `""` for `src` renders the exact module source for module errors.
+- Persistent scopes have `Scope.variable_names(scope) -> Vec<str>`, and `e.run_scope_with_host(mut scope,
+  script, mut ctx)` (`needs { bloodscript.Host }`) runs a scope-compiled chunk with host natives while
+  keeping globals and functions across chunks. Failed `compile_in_scope` calls roll back provisional
+  `let` globals so a failed chunk never leaves half-added variable names in the scope.
+
+```blood
+namespace doc_ex_9
+
+struct HitCtx { hits: u64 }
+
+fn count_hit(mut c: HitCtx, mut call: bloodscript.Call) {
+    let _ = call
+    c.hits += 1
+    call.ret = .Unit
+}
+
+layer DocMemLoader: bloodscript.ModuleLoader {
+    fn load(path: str, importer: str) -> bloodscript.ModuleFile fails { bloodscript.ScriptError } {
+        let _ = importer
+        if path == "shared" {
+            return bloodscript.ModuleFile { path: "shared", source: "count_hit()\nlet value = 40\nfn twice(x) { x * 2 }\n" }
+        }
+        if path == "left" {
+            return bloodscript.ModuleFile { path: "left", source: "import \"shared\" as s\nfn val() { s.value + 1 }\n" }
+        }
+        if path == "right" {
+            return bloodscript.ModuleFile { path: "right", source: "import \"shared\" as s\nfn val() { s.value + 2 }\n" }
+        }
+        fail bloodscript.ScriptError { msg: "not found", line: 0, col: 0 }
+    }
+}
+
+test "modules through a custom in-memory ModuleLoader run once and report module errors" {
+    let e = bloodscript.Engine.create<HitCtx>()
+    e.register("count_hit", 0, count_hit)
+    let script = provide { DocMemLoader } {
+        e.compile_modules("import \"left\" as l\nimport \"right\" as r\nimport \"shared\" as s\nl.val() + r.val() + s.twice(1)", "app/root.bs")?
+    }
+    let c = HitCtx { hits: 0 }
+    let v = e.run(script, mut c)?
+    // shared.value = 40 -> left = 41, right = 42, s.twice(1) = 2 -> sum 85; shared ran once.
+    assert bloodscript.val_eq(v, .Int(85)) && c.hits == 1
+
+    let bad = provide { DocMemLoader } { try e.compile_modules("import \"missing\" as m\n1", "app/root.bs") }
+    match bad {
+        .Ok(_) => assert false,
+        .Err(err) => {
+            assert err.file == "app/root.bs" && err.line == 1 && err.col == 8
+            assert bloodscript.format_error_with_source(err, "").contains("cannot load module")
+        },
+    }
+}
+```

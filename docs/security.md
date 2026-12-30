@@ -153,3 +153,29 @@ campaign on the VM-lane tape fuzz tests, `--seeds` sweeps on compiler/VM/pause/d
 the built-CLI hostile smoke corpus and `docs/embedding.md` code-block compilation, with independent jobs
 in parallel. `make fuzz` runs larger fuzz and seed sweeps. See `PLAN.md` for the trap audit and measured
 campaign counts.
+
+## Milestone 6 additions to the security model
+
+- String `.len()` (and `s[i]` / `s[a..b]` indexing and slicing) counts **characters** (Unicode code points),
+  while `max_string_len` continues to budget string **bytes** checked before allocating. Character walks in
+  indexing and slicing are linear in string byte size and pre-charged with extra steps proportional to that
+  size, so repeated character indexing of a large string cannot bypass the step limit.
+- Standard-library built-ins added in milestone 6 (`split`, `join`, `replace`, `repeat`, `pad_left`,
+  `pad_right`, `chars`, `lines`, `unique`, `concat`, `flatten`, `zip`, `merge`, `sort_desc`, `json_parse`,
+  `json_stringify` and numeric/string helpers) are non-mutating, routed through `CallBuiltinValue`, and
+  have size-proportional step charges computed **before** `run_builtin` runs. Output-producing string/JSON
+  functions check `max_string_len` and memory headroom (or per-append byte budget) before appending so an
+  over-limit allocation is never performed first. `unique` and `group_by` pre-charge their quadratic
+  comparison budgets so hostile inputs stop at the step limit. Sort uses bottom-up merge sort (`O(n log n)`
+  real and charged work).
+- JSON parsing and stringifying cap nesting at `min(max_value_depth, 128)` and guard all byte indexing and
+  slicing bounds. `json_parse` errors report 1-based line/column inside the JSON text inside their message
+  (`at line L, col C`) and in `e.line`/`e.col`.
+- Module imports resolve only through the host's `ModuleLoader` layer. The pure library (`caps: []`) never
+  reads files by itself: the CLI supplies a filesystem layer, and embedders control which modules and paths
+  are readable by their own layer. Module graph traversal caps depth at 64 and total loaded modules at 256,
+  and rejects cycles with a positioned script error. Module `let`/`fn` exports and import bindings follow
+  normal value-copy and closure capture-by-value rules.
+- Limit errors, host errors with `limit_error`, and host errors carrying `exit_code` (such as the CLI's
+  `exit(code)` native) are **never catchable** by script `try/catch`. Script-visible runtime/JSON/I/O errors
+  remain catchable with positions so scripts can recover from data or I/O failures safely.
