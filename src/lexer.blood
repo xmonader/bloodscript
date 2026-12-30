@@ -1,6 +1,6 @@
 namespace bloodscript
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Span {
     pub line: u64,
     pub col: u64,
@@ -45,6 +45,12 @@ pub enum TokenKind {
     RBracket,
     Colon,
     HashBrace,
+    For,
+    In,
+    Loop,
+    Break,
+    Continue,
+    StrInterp(Vec<StrSeg>),
     Let,
     If,
     Else,
@@ -53,6 +59,13 @@ pub enum TokenKind {
     Return,
     Newline,
     Eof,
+}
+
+@derive(Eq)
+pub enum StrSeg {
+    Lit(str, Span),
+    Var(str, Span),
+    Expr(str, Span),
 }
 
 pub struct Token {
@@ -89,6 +102,11 @@ fn keyword_kind(word: str) -> TokenKind {
     if word == "return" { return .Return }
     if word == "true" { return .Bool(true) }
     if word == "false" { return .Bool(false) }
+    if word == "for" { return .For }
+    if word == "in" { return .In }
+    if word == "loop" { return .Loop }
+    if word == "break" { return .Break }
+    if word == "continue" { return .Continue }
     TokenKind.Ident(word.clone())
 }
 
@@ -99,42 +117,178 @@ fn push_src_slice(mut out: str, src: str, a: u64, b: u64) {
     }
 }
 
-fn scan_string(src: str, tok_line: u64, tok_col: u64, i0: u64, line0: u64, col0: u64) -> (str, u64, u64, u64) fails { ScriptError } {
+@derive(Copy)
+struct InterpEnd {
+    close_at: u64,
+    next_i: u64,
+    line: u64,
+    col: u64,
+}
+
+fn find_interp_end(src: str, j0: u64, line0: u64, col0: u64, open_span: Span) -> InterpEnd fails { ScriptError } {
     let n = src.len()
-    let out: str = ""
-    let i = i0
+    let j = j0
     let line = line0
     let col = col0
-    let chunk_from = i0
-    while i < n {
-        let b = byte_at(src, i)
+    let depth: u64 = 1
+    while j < n {
+        let b = byte_at(src, j)
         if b == '"' {
-            push_src_slice(mut out, src, chunk_from, i)
-            return (out, i + 1, line, col + 1)
+            j += 1
+            col += 1
+            while j < n {
+                let sb = byte_at(src, j)
+                if sb == '\\' && j + 1 < n {
+                    j += 2
+                    col += 2
+                    continue
+                }
+                if sb == '"' {
+                    j += 1
+                    col += 1
+                    break
+                }
+                if sb == '\n' {
+                    j += 1
+                    line += 1
+                    col = 1
+                } else {
+                    let st = utf8_len(sb)
+                    j += st
+                    col += 1
+                }
+            }
+            continue
         }
-        if b == '\\' {
-            push_src_slice(mut out, src, chunk_from, i)
-            let esc_line = line
-            let esc_col = col
-            let e = byte_at(src, i + 1)
-            if e == 0 && i + 1 >= n {
-                fail ScriptError { msg: "unterminated escape in string", line: esc_line, col: esc_col }
+        if b == '/' && byte_at(src, j + 1) == '/' {
+            while j < n && byte_at(src, j) != '\n' {
+                j += utf8_len(byte_at(src, j))
+                col += 1
             }
-            if e == 'n' { out.push("\n") } else if e == 'r' { out.push("\r") } else if e == 't' { out.push("\t") } else if e == '\\' { out.push("\\") } else if e == '"' { out.push("\"") } else if e == '0' { out.push("\0") } else {
-                fail ScriptError { msg: "unknown escape sequence in string", line: esc_line, col: esc_col }
+            continue
+        }
+        if b == '{' {
+            depth += 1
+            j += 1
+            col += 1
+            continue
+        }
+        if b == '}' {
+            if depth == 1 {
+                return InterpEnd { close_at: j, next_i: j + 1, line: line, col: col + 1 }
             }
-            i += 2
-            col += 2
-            chunk_from = i
+            depth -= 1
+            j += 1
+            col += 1
             continue
         }
         if b == '\n' {
+            j += 1
+            line += 1
+            col = 1
+            continue
+        }
+        let step = utf8_len(b)
+        j += step
+        col += 1
+    }
+    fail ScriptError { msg: "unterminated interpolation in string", line: open_span.line, col: open_span.col }
+}
+
+fn scan_string(src: str, tok_line: u64, tok_col: u64, i0: u64, line0: u64, col0: u64, str_depth: u64) -> (TokenKind, u64, u64, u64) fails { ScriptError } {
+    if str_depth > 32 {
+        fail ScriptError { msg: "string interpolation nesting limit exceeded", line: tok_line, col: tok_col }
+    }
+    let n = src.len()
+    let cur: str = ""
+    let parts: Vec<StrSeg> = []
+    let has_expr = false
+    let i = i0
+    let line = line0
+    let col = col0
+    let lit_l = line
+    let lit_c = col
+    while i < n {
+        let b = byte_at(src, i)
+        if b == '"' {
+            if has_expr {
+                parts.push(StrSeg.Lit(cur, Span { line: lit_l, col: lit_c }))
+                return (TokenKind.StrInterp(parts), i + 1, line, col + 1)
+            }
+            return (TokenKind.Str(cur), i + 1, line, col + 1)
+        }
+        if b == '\\' {
+            let e = byte_at(src, i + 1)
+            if i + 1 >= n { fail ScriptError { msg: "unterminated escape in string", line: line, col: col } }
+            if e == 'n' { cur.push("\n") } else if e == 'r' { cur.push("\r") } else if e == 't' { cur.push("\t") } else if e == '\\' { cur.push("\\") } else if e == '"' { cur.push("\"") } else if e == '0' { cur.push("\0") } else {
+                fail ScriptError { msg: "unknown escape sequence in string", line: line, col: col }
+            }
+            i += 2
+            col += 2
+            continue
+        }
+        if b == '$' {
+            if byte_at(src, i + 1) == '$' {
+                cur.push("$")
+                i += 2
+                col += 2
+                continue
+            }
+            let nb = byte_at(src, i + 1)
+            if is_ident_start(nb) {
+                if cur.len() > 0 || parts.len() == 0 {
+                    parts.push(StrSeg.Lit(cur, Span { line: lit_l, col: lit_c }))
+                }
+                let id_col = col + 1
+                let id_start = i + 1
+                let j = id_start
+                while j < n && is_ident_char(byte_at(src, j)) { j += 1 }
+                let name: str = src[id_start..j].clone()
+                parts.push(StrSeg.Var(name, Span { line: line, col: id_col }))
+                has_expr = true
+                col += (j - i)
+                i = j
+                cur = ""
+                lit_l = line
+                lit_c = col
+                continue
+            }
+            if nb == '{' {
+                if cur.len() > 0 || parts.len() == 0 {
+                    parts.push(StrSeg.Lit(cur, Span { line: lit_l, col: lit_c }))
+                }
+                let sub_l = line
+                let sub_c = col + 2
+                let ie = find_interp_end(src, i + 2, sub_l, sub_c, Span { line: tok_line, col: tok_col })?
+                let inner: str = if ie.close_at > i + 2 { src[i + 2..ie.close_at].clone() } else { "" }
+                if inner.trim().is_empty() {
+                    fail ScriptError { msg: "empty interpolation expression", line: line, col: col }
+                }
+                parts.push(StrSeg.Expr(inner, Span { line: sub_l, col: sub_c }))
+                has_expr = true
+                i = ie.next_i
+                line = ie.line
+                col = ie.col
+                cur = ""
+                lit_l = line
+                lit_c = col
+                continue
+            }
+            cur.push("$")
+            i += 1
+            col += 1
+            continue
+        }
+        if b == '\n' {
+            push_src_slice(mut cur, src, i, i + 1)
             i += 1
             line += 1
             col = 1
             continue
         }
         let step = utf8_len(b)
+        let end_b = if i + step <= n { i + step } else { n }
+        push_src_slice(mut cur, src, i, end_b)
         i += step
         col += 1
     }
@@ -145,7 +299,11 @@ pub fn lex(src: str) -> Vec<Token> fails { ScriptError } {
     lex_at(src, 1, 1)?
 }
 
-fn lex_at(src: str, start_line: u64, start_col: u64) -> Vec<Token> fails { ScriptError } {
+pub fn lex_at(src: str, start_line: u64, start_col: u64) -> Vec<Token> fails { ScriptError } {
+    lex_at_depth(src, start_line, start_col, 0)?
+}
+
+fn lex_at_depth(src: str, start_line: u64, start_col: u64, str_depth: u64) -> Vec<Token> fails { ScriptError } {
     let tokens: Vec<Token> = []
     let n = src.len()
     let i: u64 = 0
@@ -261,11 +419,11 @@ fn lex_at(src: str, start_line: u64, start_col: u64) -> Vec<Token> fails { Scrip
             continue
         }
         if b == '"' {
-            let (text, next_i, next_line, next_col) = scan_string(src, tok_line, tok_col, i + 1, line, col + 1)?
+            let (kind, next_i, next_line, next_col) = scan_string(src, tok_line, tok_col, i + 1, line, col + 1, str_depth)?
             i = next_i
             line = next_line
             col = next_col
-            tokens.push(Token { kind: .Str(text), span: span })
+            tokens.push(Token { kind: kind, span: span })
             continue
         }
         let b2 = byte_at(src, i + 1)

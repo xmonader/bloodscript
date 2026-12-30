@@ -51,6 +51,7 @@ pub enum ExprKind {
     MapLit(Vec<MapLitEntry>),
     Index(u64, u64),
     Field(u64, str),
+    Interp(Vec<u64>),
 }
 
 pub struct Expr {
@@ -64,6 +65,11 @@ pub enum StmtKind {
     Expr(u64),
     Fn(str, Span, Vec<Param>, Vec<u64>),
     Return(u64),
+    ForArr(str, u64, Vec<u64>),
+    ForRange(str, u64, u64, bool, Vec<u64>),
+    Loop(Vec<u64>),
+    Break,
+    Continue,
 }
 
 pub struct Stmt {

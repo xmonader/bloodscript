@@ -131,6 +131,10 @@ fn display_into(mut out: str, v: Val, max_len: u64, depth: u64, line: u64, col: 
     }
 }
 
+pub fn append_display_limited(mut out: str, v: Val, max_len: u64, line: u64, col: u64) fails { ScriptError } {
+    display_into(mut out, v, max_len, 0, line, col)?
+}
+
 pub fn val_to_string_limited(v: Val, max_len: u64, line: u64, col: u64) -> str fails { ScriptError } {
     let out: str = ""
     display_into(mut out, v, max_len, 0, line, col)?

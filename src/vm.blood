@@ -509,6 +509,35 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                     release_mem(mut vm, before_mem - after_mem)
                 }
             },
+            .Interp(n) => {
+                if vm.frames[ti].stack.len() < n { fail vm_err("stack underflow in interpolation", sp) }
+                let parts = pop_vec_in_order(mut vm, n, sp)?
+                let out: str = ""
+                for i in 0..parts.len() {
+                    append_display_limited(mut out, parts[i], vm.max_string_len, sp.line, sp.col)?
+                }
+                charge_steps(mut vm, n, sp)?
+                push_val(mut vm, Val.Text(out), sp)?
+            },
+            .ArrLen => {
+                let v = pop_val(mut vm, sp)?
+                if v is .Arr(xs) {
+                    push_val(mut vm, .Int(xs.len().to_i64()), sp)?
+                } else {
+                    fail vm_err("for-in requires an array", sp)
+                }
+            },
+            .IndexGet => {
+                let ix = pop_val(mut vm, sp)?
+                let arr = pop_val(mut vm, sp)?
+                push_val(mut vm, move index_get_value(arr, ix, sp)?, sp)?
+            },
+            .DropTo(target) => {
+                if vm.frames[ti].stack.len() < target { fail vm_err("stack underflow on loop control jump", sp) }
+                while vm.frames[ti].stack.len() > target {
+                    let _ = pop_val(mut vm, sp)?
+                }
+            },
             .Return => {
                 let ret = if vm.frames[ti].stack.len() > 0 { pop_val(mut vm, sp)? } else { Val.Unit }
                 let leftover: u64 = 0

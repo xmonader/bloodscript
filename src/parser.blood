@@ -78,6 +78,7 @@ fn expr_kind_height(p: Parser, kind: ExprKind) -> u64 {
         .Binary(_, l, r) => max2(expr_height_at(p, l), expr_height_at(p, r)) + 1,
         .Assign(t, v, _) => max2(expr_height_at(p, t), expr_height_at(p, v)) + 1,
         .Call(_, args) => args_height(p, args) + 1,
+        .Interp(parts) => args_height(p, parts) + 1,
         .ArrayLit(elems) => args_height(p, elems) + 1,
         .MapLit(entries) => {
             let h: u64 = 0
@@ -101,6 +102,11 @@ fn stmt_kind_height(p: Parser, kind: StmtKind) -> u64 {
         .Expr(e) => expr_height_at(p, e) + 1,
         .Return(e) => expr_height_at(p, e) + 1,
         .Fn(_, _, _, body) => stmts_height(p, body) + 1,
+        .ForArr(_, e, body) => max2(expr_height_at(p, e), stmts_height(p, body)) + 1,
+        .ForRange(_, s, e, _, body) => max2(max2(expr_height_at(p, s), expr_height_at(p, e)), stmts_height(p, body)) + 1,
+        .Loop(body) => stmts_height(p, body) + 1,
+        .Break => 1,
+        .Continue => 1,
     }
 }
 
@@ -313,8 +319,8 @@ fn parse_map_lit(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
         p_skip_nl(mut p)
         let kt = p_bump(mut p)
         let key = match kt.kind {
-            .Ident(nm) => { nm.clone() },
-            .Str(s) => { s.clone() },
+            .Ident(nm) => nm.clone(),
+            .Str(s) => s.clone(),
             _ => fail err_at("expected map key (identifier or string)", kt.span),
         }
         let _ = p_expect(mut p, TokenKind.Colon, "':' after map key")?
@@ -331,6 +337,39 @@ fn parse_map_lit(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
     }
     let _ = p_expect(mut p, TokenKind.RBrace, "'}' after map entries")?
     add_expr(mut p, ExprKind.MapLit(entries), sp)?
+}
+
+fn parse_spliced(mut p: Parser, move tokens: Vec<Token>) -> u64 fails { ScriptError } {
+    let saved_tokens = std.mem.replace(mut p.tokens, move tokens)
+    let saved_pos = p.pos
+    p.pos = 0
+    let eid = parse_expr(mut p)?
+    p_skip_nl(mut p)
+    let at_end = p_is(p, TokenKind.Eof)
+    let err_sp = p_peek(p).span
+    p.tokens = saved_tokens
+    p.pos = saved_pos
+    if !at_end {
+        fail err_at("unexpected token in interpolation expression", err_sp)
+    }
+    eid
+}
+
+fn parse_interp(mut p: Parser, segs: [StrSeg], sp: Span) -> u64 fails { ScriptError } {
+    let ids: Vec<u64> = []
+    for i in 0..segs.len() {
+        match segs[i] {
+            .Lit(text, lsp) => {
+                if text.len() > 0 { ids.push(add_expr(mut p, ExprKind.Str(text.clone()), lsp)?) }
+            },
+            .Var(vname, vsp) => ids.push(add_expr(mut p, ExprKind.Var(vname.clone()), vsp)?),
+            .Expr(sub_src, ssp) => {
+                let sub_toks = lex_at(sub_src, ssp.line, ssp.col)?
+                ids.push(parse_spliced(mut p, sub_toks)?)
+            },
+        }
+    }
+    add_expr(mut p, ExprKind.Interp(ids), sp)?
 }
 
 fn parse_block(mut p: Parser) -> (Vec<u64>, Span) fails { ScriptError } {
@@ -423,6 +462,7 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
     if t.kind is .Float(f) { return add_expr(mut p, ExprKind.Float(f), t.span)? }
     if t.kind is .Bool(b) { return add_expr(mut p, ExprKind.Bool(b), t.span)? }
     if t.kind is .Str(s) { return add_expr(mut p, ExprKind.Str(s.clone()), t.span)? }
+    if t.kind is .StrInterp(segs) { return parse_interp(mut p, segs, t.span)? }
     if t.kind is .Ident(name) {
         if p_is(p, TokenKind.LParen) {
             let _ = p_bump(mut p)
@@ -451,6 +491,23 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
         return parse_if_body(mut p, t.span)?
     }
     fail err_at("expected expression", t.span)
+}
+
+fn parse_for_stmt(mut p: Parser, t: Token) -> u64 fails { ScriptError } {
+    let _ = p_bump(mut p)
+    let (vname, _) = p_ident(mut p)?
+    let _ = p_expect(mut p, TokenKind.In, "'in' after for variable")?
+    let e1 = parse_expr(mut p)?
+    if p_is(p, TokenKind.DotDot) || p_is(p, TokenKind.DotDotEq) {
+        let inclusive = p_is(p, TokenKind.DotDotEq)
+        let _ = p_bump(mut p)
+        p_skip_nl(mut p)
+        let e2 = parse_expr(mut p)?
+        let (body, _) = parse_block(mut p)?
+        return add_stmt(mut p, StmtKind.ForRange(vname, e1, e2, inclusive, body), t.span)?
+    }
+    let (body, _) = parse_block(mut p)?
+    add_stmt(mut p, StmtKind.ForArr(vname, e1, body), t.span)?
 }
 
 fn parse_stmt(mut p: Parser) -> u64 fails { ScriptError } {
@@ -493,6 +550,22 @@ fn parse_stmt(mut p: Parser) -> u64 fails { ScriptError } {
         let (body, _) = parse_block(mut p)?
         let w = add_expr(mut p, ExprKind.While(cond, body), t.span)?
         return add_stmt(mut p, StmtKind.Expr(w), t.span)?
+    }
+    if t.kind == TokenKind.For {
+        return parse_for_stmt(mut p, t)?
+    }
+    if t.kind == TokenKind.Loop {
+        let _ = p_bump(mut p)
+        let (body, _) = parse_block(mut p)?
+        return add_stmt(mut p, StmtKind.Loop(body), t.span)?
+    }
+    if t.kind == TokenKind.Break {
+        let _ = p_bump(mut p)
+        return add_stmt(mut p, StmtKind.Break, t.span)?
+    }
+    if t.kind == TokenKind.Continue {
+        let _ = p_bump(mut p)
+        return add_stmt(mut p, StmtKind.Continue, t.span)?
     }
     if t.kind == TokenKind.Return {
         let _ = p_bump(mut p)

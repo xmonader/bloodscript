@@ -48,6 +48,10 @@ pub enum Op {
     LoadPlace(u64),
     LoadPlaceKeep(u64),
     StorePlace(u64),
+    Interp(u64),
+    ArrLen,
+    IndexGet,
+    DropTo(u64),
     Return,
 }
 

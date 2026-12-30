@@ -1,0 +1,95 @@
+namespace bloodscript
+
+test "for x in array and ranges" {
+    assert run_plain_int("let s = 0\nfor x in [1, 2, 3, 4] { s += x }\ns")? == 10
+    assert run_plain_int("let s = 0\nfor i in 0..5 { s += i }\ns")? == 10
+    assert run_plain_int("let s = 0\nfor i in 0..=5 { s += i }\ns")? == 15
+    assert run_plain_int("let s = 0\nfor i in 2..2 { s += i }\ns")? == 0
+    assert run_plain_int("let s = 0\nfor i in 5..1 { s += i }\ns")? == 0
+    assert run_plain_int("let s = 0\nfor i in 2..=4 { s += i * 2 }\ns")? == 18
+    // loop variable copy does not modify array; loop variable scoped to loop
+    assert run_plain_int("let a = [1, 2]\nfor x in a { x = 99 }\na[0]")? == 1
+    assert run_plain_int("let x = 100\nfor x in [1, 2] { }\nx")? == 100
+    let e = compile_err_limits("for x in [1] { }\nx", Limits.default())
+    assert e.msg == "undefined variable 'x'"
+    let ef = run_plain_err("for x in 5 { }")
+    assert ef.msg == "for-in requires an array" && ef.line == 1 && ef.col == 1
+}
+
+test "loop break continue and nested loops" {
+    assert run_plain_int("let i = 0\nloop { i += 1\n if i == 7 { break } }\ni")? == 7
+    assert run_plain_int("let s = 0\nfor i in 0..6 {\n if i == 2 { continue }\n if i == 5 { break }\n s += i\n}\ns")? == 8 // 0+1+3+4 = 8
+    assert run_plain_int("let i = 0\nlet s = 0\nwhile i < 10 {\n i += 1\n if i % 2 == 0 { continue }\n s += i\n}\ns")? == 25
+    assert run_plain_int("let s = 0\nfor i in 0..4 {\n for j in 0..10 {\n  if j == 2 { break }\n  s += j\n }\n}\ns")? == 4 // inner sum 0+1 = 1 per 4 outer
+    assert run_plain_int("let i = 0\nlet s = 0\nloop { i += 1\n if i > 6 { break }\n if i % 2 == 0 { continue }\n s += i }\ns")? == 9 // 1+3+5
+    let eb = compile_err_limits("break", Limits.default())
+    assert eb.msg == "break outside loop" && eb.line == 1 && eb.col == 1
+    let ec = compile_err_limits("while false {}\n  continue", Limits.default())
+    assert ec.msg == "continue outside loop" && ec.line == 2 && ec.col == 3
+}
+
+test "return break continue inside expression blocks keep stack correct" {
+    // break from a branch of an if expression on the RHS of let
+    let s1 = "let i = 0\nlet out = 0\nwhile i < 20 {\n let t = if i == 5 { break } else { i }\n out += t\n i += 1\n}\nout"
+    assert run_plain_int(s1)? == 10
+    // continue from a branch of an if expression, repeated 50_000 times with tight memory limit (no stack leak!)
+    let e = Engine.create<TestHost>()
+    e.limits.max_memory = 20_000
+    e.limits.max_steps = 5_000_000
+    let s2 = "let i = 0\nlet out = 0\nfor j in 0..50000 {\n let t = if j % 2 == 0 { continue } else { j }\n out += t % 3\n}\nout"
+    assert run_plain_int_on(e, s2)? == 25000
+    // return from inside nested expression block
+    assert run_plain_int("fn f(n) {\n while true {\n  let a = if n > 3 { return n * 11 } else { 2 }\n  return 0\n }\n}\nf(4)")? == 44
+    // nested break inside non-tail statement of expression branch
+    assert run_plain_int("let r = 0\nloop {\n let q = if true { if r > 3 { break }\n 10 } else { 1 }\n r += 1\n}\nr")? == 4
+}
+
+test "string interpolation basics and nested" {
+    assert val_eq(run_plain(r#"let x = 7
+"value=$x!""#)?, .Text("value=7!"))
+    let s1 = r#"let a = 3
+let b = 4
+"${a} + ${b} = ${a + b}""#
+    assert val_eq(run_plain(s1)?, .Text("3 + 4 = 7"))
+    let s2 = r#"let arr = [1, 2]
+"arr=${arr} len map=#{ arr: 1 }""#
+    assert val_eq(run_plain(s2)?, .Text("arr=[1, 2] len map=#{ arr: 1 }"))
+    assert val_eq(run_plain(r#"let x = 5
+"cost $$5 and $5 and 5$""#)?, .Text("cost $5 and $5 and 5$"))
+    assert val_eq(run_plain(r#""${ (1 + 2) * 3 }""#)?, .Text("9"))
+    assert val_eq(run_plain(r#"let x = 7
+"outer ${ "inner $x" } end""#)?, .Text("outer inner 7 end"))
+    assert val_eq(run_plain("\"no interpolation\"")?, .Text("no interpolation"))
+    let sb = r#"let b = true
+"b=$b u=${()}""#
+    assert val_eq(run_plain(sb)?, .Text("b=true u=()"))
+}
+
+test "interpolation errors carry positions inside braces" {
+    let e1 = compile_err_limits(r#""a ${unknown_fn(1)} b""#, Limits.default())
+    assert e1.msg == "unknown function 'unknown_fn'" && e1.line == 1 && e1.col == 6
+    let e2 = compile_err_limits(r#""line1
+${ foo(1) }""#, Limits.default())
+    assert e2.msg == "unknown function 'foo'" && e2.line == 2 && e2.col == 4
+    let e3 = run_plain_err(r#"let z = 0
+"val=${10 / z}""#)
+    assert e3.msg == "division by zero" && e3.line == 2 && e3.col == 11
+    let e4 = compile_err_limits(r#""x ${}""#, Limits.default())
+    assert e4.msg == "empty interpolation expression" && e4.line == 1 && e4.col == 4
+    let e5 = compile_err_limits(r#""x ${1 + 2""#, Limits.default())
+    assert e5.msg == "unterminated interpolation in string" && e5.line == 1 && e5.col == 1
+
+    let e = Engine.create<TestHost>()
+    e.limits.max_string_len = 10
+    let err = run_err_on(e, r#"let x = "abcdefghij"
+"start ${x} end""#)
+    assert err.msg == "string length limit exceeded" && err.line == 2
+}
+
+fn run_plain_int_on(e: Engine<TestHost>, src: str) -> i64 fails { ScriptError } {
+    let s = e.compile(src)?
+    let h = TestHost { hits: 0, acc: 0 }
+    let v = e.run(s, mut h)?
+    if v is .Int(n) { return n }
+    fail ScriptError { msg: "expected int", line: 0, col: 0 }
+}
