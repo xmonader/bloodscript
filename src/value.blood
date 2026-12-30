@@ -52,6 +52,8 @@ pub fn map_set_in_place(mut fields: Vec<MapField>, key: str, move val: Val) -> b
 
 fn val_eq_depth(a: Val, b: Val, depth: u64) -> bool {
     if depth > 512 { return false }
+    if a is .Int(ix) && b is .Float(fy) { return compare_int_f64(ix, fy) == 0 }
+    if a is .Float(fx) && b is .Int(iy) { return compare_int_f64(iy, fx) == 0 }
     match a {
         .Unit => b is .Unit,
         .Int(x) => b is .Int(y) && x == y,
@@ -81,6 +83,19 @@ fn val_eq_depth(a: Val, b: Val, depth: u64) -> bool {
             false
         },
     }
+}
+
+pub fn compare_int_f64(n: i64, f: f64) -> i64 {
+    if f.is_nan() { return -2 }
+    if f >= 9223372036854775808.0 { return -1 }
+    if f < -9223372036854775808.0 { return 1 }
+    let fi = f.to_i64()
+    if n < fi { return -1 }
+    if n > fi { return 1 }
+    let ff = fi.to_f64()
+    if ff < f { return -1 }
+    if ff > f { return 1 }
+    0
 }
 
 pub fn val_eq(a: Val, b: Val) -> bool {

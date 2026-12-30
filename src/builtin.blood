@@ -155,7 +155,15 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
         return (Val.Text(s), recv, 0)
     }
     if id == B_TO_INT {
-        let n: i64 = if recv is .Int(n) { n } else if recv is .Float(f) { f.to_i64() } else { fail b_err("to_int requires a number", sp) }
+        let n: i64 = if recv is .Int(n) {
+            n
+        } else if recv is .Float(f) {
+            if f.is_nan() || !f.is_finite() { fail b_err("to_int on NaN or infinity", sp) }
+            if f < -9223372036854775808.0 || f >= 9223372036854775808.0 { fail b_err("to_int out of i64 range", sp) }
+            f.to_i64()
+        } else {
+            fail b_err("to_int requires a number", sp)
+        }
         return (Val.Int(n), recv, 0)
     }
     if id == B_TO_FLOAT {

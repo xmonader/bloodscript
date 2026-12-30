@@ -1,0 +1,45 @@
+namespace bloodscript
+
+test "p3 int float equality consistent and exact above 2^53" {
+    assert run_plain_bool("1 == 1.0")? == true
+    assert run_plain_bool("1 != 1.0")? == false
+    assert run_plain_bool("1.5 == 1.5")?
+    assert run_plain_bool("1.5 != 1")? == true
+    // 2^53 = 9007199254740992, 2^53 + 1 rounds to 2^53 in f64; exact compare must not round i64
+    assert run_plain_bool("9007199254740993 == 9007199254740992.0")? == false
+    assert run_plain_bool("9007199254740992 == 9007199254740992.0")? == true
+    assert run_plain_bool("9007199254740993 > 9007199254740992.0")? == true
+    assert run_plain_bool("9007199254740993 < 9007199254740992.0")? == false
+    assert run_plain_bool("9007199254740993 <= 9007199254740992.0")? == false
+    assert run_plain_bool("9007199254740993 >= 9007199254740992.0")? == true
+    assert run_plain_bool("9007199254740993 < 9007199254740994.0")? == true
+    assert run_plain_bool("-9007199254740993 > -9007199254740992.0")? == false
+    assert run_plain_bool("-9007199254740993 < -9007199254740992.0")? == true
+    // NaN comparisons and equality
+    assert run_plain_bool("(0.0 / 0.0) == (0.0 / 0.0)")? == false
+    assert run_plain_bool("(0.0 / 0.0) != 1.0")? == true
+    assert run_plain_bool("(0.0 / 0.0) == 1")? == false
+    assert run_plain_bool("9223372036854775807 < 9223372036854775808.0")? == true
+    assert run_plain_bool("9223372036854775807 == 9223372036854775808.0")? == false
+    assert run_plain_bool("-9223372036854775808 == -9223372036854775808.0")? == true
+    // containers use element equality too
+    assert run_plain_bool("[1] == [1.0]")? == true
+    assert run_plain_bool("#{ a: 2 } == #{ a: 2.0 }")? == true
+}
+
+test "p3 to_int rejects NaN infinities and out of range floats" {
+    let e1 = run_plain_err("to_int(0.0 / 0.0)")
+    assert e1.msg.contains("to_int") && e1.line == 1
+    let e2 = run_plain_err("to_int(1.0 / 0.0)")
+    assert e2.msg.contains("to_int")
+    let e3 = run_plain_err("to_int(-1.0 / 0.0)")
+    assert e3.msg.contains("to_int")
+    let e4 = run_plain_err("to_int(9223372036854775808.0)")
+    assert e4.msg.contains("to_int")
+    let e5 = run_plain_err("to_int(-1e20)")
+    assert e5.msg.contains("to_int")
+    assert run_plain_int("to_int(-9223372036854775808.0)")? == std.i64.MIN
+    assert run_plain_int("to_int(3.99)")? == 3
+    assert run_plain_int("to_int(-3.99)")? == -3
+    assert run_plain_int("(6.5).to_int()")? == 6
+}

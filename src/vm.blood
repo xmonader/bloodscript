@@ -189,6 +189,20 @@ fn bin_arith(op: BinOp, a: Val, b: Val, sp: Span) -> Val fails { ScriptError } {
         if op == BinOp.Ge { return .Bool(x >= y) }
         fail vm_err("invalid integer operator", sp)
     }
+    if a is .Int(ix) && b is .Float(fy) {
+        let c = compare_int_f64(ix, fy)
+        if op == BinOp.Lt { return .Bool(c == -1) }
+        if op == BinOp.Le { return .Bool(c == -1 || c == 0) }
+        if op == BinOp.Gt { return .Bool(c == 1) }
+        if op == BinOp.Ge { return .Bool(c == 1 || c == 0) }
+    }
+    if a is .Float(fx) && b is .Int(iy) {
+        let c = compare_int_f64(iy, fx)
+        if op == BinOp.Lt { return .Bool(c == 1) }
+        if op == BinOp.Le { return .Bool(c == 1 || c == 0) }
+        if op == BinOp.Gt { return .Bool(c == -1) }
+        if op == BinOp.Ge { return .Bool(c == -1 || c == 0) }
+    }
     let fa = val_as_f64(a)
     let fb = val_as_f64(b)
     if fa is .Some(xf) && fb is .Some(yf) {

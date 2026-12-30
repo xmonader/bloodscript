@@ -151,12 +151,15 @@ Later: script modules, optional optimiser passes, `lsp`.
      any `f64` operand is IEEE-754 floating point: `x / 0.0` gives `±inf`, `0.0 / 0.0` gives `NaN`, and
      float `% 0.0` gives `NaN` without trapping. Float overflow to infinity is IEEE `inf`, not an error.
      Integer overflow and integer `MIN % -1` remain script errors.
-   - NaN and comparisons: `< <= > >=` with a `NaN` operand are all `false` (IEEE). `==` and `!=` use strict
-     value equality: types must match (`1 == 1.0` is `false`, `1 != 1.0` is `true`), `Float` uses IEEE `==`
-     so `NaN == NaN` is `false` and `NaN != NaN` is `true`, and containers compare element-wise.
-   - Float to int conversion (`to_int(x)` free function, and `x.to_int()` method) truncates toward zero,
-     saturates to `i64` range (`±inf` become `i64` bounds) and maps `NaN` to `0` using Blood's `f64.to_i64()`,
-     which never traps. `to_float` converts `i64` to `f64` and passes `f64` through.
+   - NaN and comparisons: `< <= > >=` with a `NaN` operand are all `false` (IEEE). Mixed `i64`/`f64` orderings
+     and `==`/`!=` compare exact mathematical values without rounding the integer at 2^53 (`compare_int_f64`
+     compares against `trunc(f)` and the exact integer part of `f`, guarding `±2^63` bounds). `1 == 1.0` is
+     `true` and `1 != 1.0` is `false`. `Float` equality with a non-number uses IEEE `==` so `NaN` is unequal
+     to everything including itself; containers use this same equality element-wise.
+   - Float to int conversion (`to_int(x)` free function, and `x.to_int()` method) truncates toward zero for
+     finite floats inside `[i64::MIN, 2^63)`. On `NaN`, `±inf` or a float outside i64 range it is a **script
+     error** (`to_int on NaN or infinity` / `to_int out of i64 range`), never `0` or a clamped value, and
+     never traps. `to_float` converts `i64` to `f64` and passes `f64` through.
 4. Maps, places and value depth (milestone 2):
    - Map representation is a **sorted `Vec<MapField>`** kept ordered by key (`map_search` binary search).
      Lookup is `O(log n)` and insert/delete `O(n)`. It uses **no hashing at all**, so hash flooding from
