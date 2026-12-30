@@ -1,0 +1,329 @@
+namespace bloodscript
+
+struct Local {
+    name: str,
+    slot: u64,
+}
+
+struct FnDef {
+    name: str,
+    params: Vec<str>,
+    body: Vec<u64>,
+    span: Span,
+}
+
+struct FnSig {
+    name: str,
+    arity: u64,
+}
+
+struct CState {
+    locals: Vec<Local>,
+    next_slot: u64,
+}
+
+fn cerr(msg: str, sp: Span) -> ScriptError {
+    ScriptError { msg: msg.clone(), line: sp.line, col: sp.col }
+}
+
+fn collect_in_stmts(stmts: [u64], ast: Ast, mut defs: Vec<FnDef>) fails { ScriptError } {
+    for i in 0..stmts.len() {
+        let sid = stmts[i]
+        if sid >= ast.stmts.len() { fail cerr("internal AST error", Span { line: 1, col: 1 }) }
+        let sp = ast.stmts[sid].span
+        match ast.stmts[sid].kind {
+            .Fn(name, params, body) => {
+                defs.push(FnDef { name: name.clone(), params: params.clone(), body: body.clone(), span: sp })
+                collect_in_stmts(body, ast, mut defs)?
+            },
+            .Let(_, init) => collect_in_expr(init, ast, mut defs, sp)?,
+            .Expr(e) => collect_in_expr(e, ast, mut defs, sp)?,
+            .Return(e) => collect_in_expr(e, ast, mut defs, sp)?,
+        }
+    }
+}
+
+fn collect_in_expr(eid: u64, ast: Ast, mut defs: Vec<FnDef>, sp: Span) fails { ScriptError } {
+    if eid >= ast.exprs.len() { fail cerr("internal AST error", sp) }
+    match ast.exprs[eid].kind {
+        .Unary(_, a) => collect_in_expr(a, ast, mut defs, sp)?,
+        .Binary(_, l, r) => {
+            collect_in_expr(l, ast, mut defs, sp)?
+            collect_in_expr(r, ast, mut defs, sp)?
+        },
+        .Assign(_, v) => collect_in_expr(v, ast, mut defs, sp)?,
+        .Call(_, args) => {
+            for i in 0..args.len() { collect_in_expr(args[i], ast, mut defs, sp)? }
+        },
+        .If(cond, tb, eb) => {
+            collect_in_expr(cond, ast, mut defs, sp)?
+            collect_in_stmts(tb, ast, mut defs)?
+            collect_in_stmts(eb, ast, mut defs)?
+        },
+        .While(cond, body) => {
+            collect_in_expr(cond, ast, mut defs, sp)?
+            collect_in_stmts(body, ast, mut defs)?
+        },
+        _ => (),
+    }
+}
+
+fn emit(mut code: Vec<Instr>, move op: Op, sp: Span) {
+    code.push(Instr { op: op, span: sp })
+}
+
+fn patch_target(mut code: Vec<Instr>, idx: u64, target: u64) {
+    if idx < code.len() {
+        match code[idx].op {
+            .JumpIfFalse(_) => code[idx].op = Op.JumpIfFalse(target),
+            .JumpIfTrue(_) => code[idx].op = Op.JumpIfTrue(target),
+            _ => code[idx].op = Op.Jump(target),
+        }
+    }
+}
+
+fn lookup_local(c: CState, name: str) -> Option<u64> {
+    for i in 0..c.locals.len() {
+        let idx = c.locals.len() - 1 - i
+        if c.locals[idx].name == name { return .Some(c.locals[idx].slot) }
+    }
+    .None
+}
+
+fn find_native(natives: [NativeInfo], name: str) -> Option<u64> {
+    for i in 0..natives.len() {
+        if natives[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn find_fn_sigs(sigs: [FnSig], name: str) -> Option<u64> {
+    for i in 0..sigs.len() {
+        if sigs[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn arity_msg(name: str, want: u64, got: u64) -> str {
+    "wrong arity for '${name}': expected ${want}, got ${got}"
+}
+
+fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, sigs: [FnSig], natives: [NativeInfo]) fails { ScriptError } {
+    if eid >= ast.exprs.len() { fail cerr("internal AST error", Span { line: 1, col: 1 }) }
+    let sp = ast.exprs[eid].span
+    match ast.exprs[eid].kind {
+        .Int(n) => { emit(mut code, Op.ConstInt(n), sp) },
+        .Bool(b) => { emit(mut code, Op.ConstBool(b), sp) },
+        .Unit => { emit(mut code, Op.ConstUnit, sp) },
+        .Str(s) => { emit(mut code, Op.ConstStr(s.clone()), sp) },
+        .Var(name) => {
+            let .Some(slot) = lookup_local(c, name) else {
+                fail cerr("undefined variable '${name}'", sp)
+            }
+            emit(mut code, Op.LoadLocal(slot), sp)
+        },
+        .Unary(op, a) => {
+            compile_expr(a, ast, mut code, mut c, sigs, natives)?
+            if op == UnOp.Neg { emit(mut code, Op.Neg, sp) } else { emit(mut code, Op.Not, sp) }
+        },
+        .Binary(op, l, r) => {
+            if op == BinOp.And {
+                compile_expr(l, ast, mut code, mut c, sigs, natives)?
+                let jf = code.len()
+                emit(mut code, Op.JumpIfFalse(0), sp)
+                compile_expr(r, ast, mut code, mut c, sigs, natives)?
+                emit(mut code, Op.EnsureBool, sp)
+                let jend = code.len()
+                emit(mut code, Op.Jump(0), sp)
+                patch_target(mut code, jf, code.len())
+                emit(mut code, Op.ConstBool(false), sp)
+                patch_target(mut code, jend, code.len())
+            } else if op == BinOp.Or {
+                compile_expr(l, ast, mut code, mut c, sigs, natives)?
+                let jt = code.len()
+                emit(mut code, Op.JumpIfTrue(0), sp)
+                compile_expr(r, ast, mut code, mut c, sigs, natives)?
+                emit(mut code, Op.EnsureBool, sp)
+                let jend = code.len()
+                emit(mut code, Op.Jump(0), sp)
+                patch_target(mut code, jt, code.len())
+                emit(mut code, Op.ConstBool(true), sp)
+                patch_target(mut code, jend, code.len())
+            } else {
+                compile_expr(l, ast, mut code, mut c, sigs, natives)?
+                compile_expr(r, ast, mut code, mut c, sigs, natives)?
+                let bop: Op = if op == BinOp.Add {
+                    Op.Add
+                } else if op == BinOp.Sub {
+                    Op.Sub
+                } else if op == BinOp.Mul {
+                    Op.Mul
+                } else if op == BinOp.Div {
+                    Op.Div
+                } else if op == BinOp.Rem {
+                    Op.Rem
+                } else if op == BinOp.Eq {
+                    Op.Eq
+                } else if op == BinOp.Ne {
+                    Op.Ne
+                } else if op == BinOp.Lt {
+                    Op.Lt
+                } else if op == BinOp.Le {
+                    Op.Le
+                } else if op == BinOp.Gt {
+                    Op.Gt
+                } else {
+                    Op.Ge
+                }
+                emit(mut code, move bop, sp)
+            }
+        },
+        .Assign(name, val) => {
+            let .Some(slot) = lookup_local(c, name) else {
+                fail cerr("assignment to undeclared variable '${name}'", sp)
+            }
+            compile_expr(val, ast, mut code, mut c, sigs, natives)?
+            emit(mut code, Op.StoreLocal(slot), sp)
+            emit(mut code, Op.ConstUnit, sp)
+        },
+        .Call(name, args) => {
+            if find_fn_sigs(sigs, name) is .Some(si) {
+                if args.len() != sigs[si].arity {
+                    fail cerr(arity_msg(name, sigs[si].arity, args.len()), sp)
+                }
+                for i in 0..args.len() {
+                    compile_expr(args[i], ast, mut code, mut c, sigs, natives)?
+                }
+                emit(mut code, Op.CallScript(si + 1), sp)
+            } else if find_native(natives, name) is .Some(ni) {
+                if args.len() != natives[ni].arity {
+                    fail cerr(arity_msg(name, natives[ni].arity, args.len()), sp)
+                }
+                for i in 0..args.len() {
+                    compile_expr(args[i], ast, mut code, mut c, sigs, natives)?
+                }
+                emit(mut code, Op.CallNative(ni, args.len()), sp)
+            } else {
+                fail cerr("unknown function '${name}'", sp)
+            }
+        },
+        .If(cond, tb, eb) => {
+            compile_expr(cond, ast, mut code, mut c, sigs, natives)?
+            let jf = code.len()
+            emit(mut code, Op.JumpIfFalse(0), sp)
+            compile_stmt_list(tb, true, ast, mut code, mut c, sigs, natives)?
+            let jend = code.len()
+            emit(mut code, Op.Jump(0), sp)
+            patch_target(mut code, jf, code.len())
+            compile_stmt_list(eb, true, ast, mut code, mut c, sigs, natives)?
+            patch_target(mut code, jend, code.len())
+        },
+        .While(cond, body) => {
+            let start = code.len()
+            compile_expr(cond, ast, mut code, mut c, sigs, natives)?
+            let jf = code.len()
+            emit(mut code, Op.JumpIfFalse(0), sp)
+            compile_stmt_list(body, false, ast, mut code, mut c, sigs, natives)?
+            emit(mut code, Op.Jump(start), sp)
+            patch_target(mut code, jf, code.len())
+            emit(mut code, Op.ConstUnit, sp)
+        },
+    }
+}
+
+fn compile_stmt_list(stmts: [u64], want_value: bool, ast: Ast, mut code: Vec<Instr>, mut c: CState, sigs: [FnSig], natives: [NativeInfo]) fails { ScriptError } {
+    let saved_locals = c.locals.len()
+    if want_value {
+        if stmts.len() == 0 {
+            emit(mut code, Op.ConstUnit, Span { line: 1, col: 1 })
+            return
+        }
+        for i in 0..stmts.len() - 1 {
+            compile_stmt(stmts[i], ast, mut code, mut c, sigs, natives)?
+        }
+        let last = stmts[stmts.len() - 1]
+        if last >= ast.stmts.len() { fail cerr("internal AST error", Span { line: 1, col: 1 }) }
+        if ast.stmts[last].kind is .Expr(e) {
+            compile_expr(e, ast, mut code, mut c, sigs, natives)?
+        } else {
+            compile_stmt(last, ast, mut code, mut c, sigs, natives)?
+            emit(mut code, Op.ConstUnit, ast.stmts[last].span)
+        }
+    } else {
+        for i in 0..stmts.len() {
+            compile_stmt(stmts[i], ast, mut code, mut c, sigs, natives)?
+        }
+    }
+    c.locals.truncate(saved_locals)
+}
+
+fn compile_stmt(sid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, sigs: [FnSig], natives: [NativeInfo]) fails { ScriptError } {
+    if sid >= ast.stmts.len() { fail cerr("internal AST error", Span { line: 1, col: 1 }) }
+    let sp = ast.stmts[sid].span
+    match ast.stmts[sid].kind {
+        .Let(name, init) => {
+            compile_expr(init, ast, mut code, mut c, sigs, natives)?
+            let slot = c.next_slot
+            c.next_slot += 1
+            emit(mut code, Op.StoreLocal(slot), sp)
+            c.locals.push(Local { name: name.clone(), slot: slot })
+        },
+        .Expr(e) => {
+            compile_expr(e, ast, mut code, mut c, sigs, natives)?
+            emit(mut code, Op.Pop, sp)
+        },
+        .Fn => (),
+        .Return(val) => {
+            compile_expr(val, ast, mut code, mut c, sigs, natives)?
+            emit(mut code, Op.Return, sp)
+        },
+    }
+}
+
+fn compile_ast_script(ast: Ast, natives: [NativeInfo]) -> Script fails { ScriptError } {
+    let defs: Vec<FnDef> = []
+    collect_in_stmts(ast.root, ast, mut defs)?
+    for i in 0..defs.len() {
+        for j in 0..i {
+            if defs[j].name == defs[i].name {
+                fail cerr("duplicate function '${defs[i].name}'", defs[i].span)
+            }
+        }
+        if find_native(natives, defs[i].name) is .Some(_) {
+            fail cerr("function name '${defs[i].name}' conflicts with a native", defs[i].span)
+        }
+        for p in 0..defs[i].params.len() {
+            for q in 0..p {
+                if defs[i].params[p] == defs[i].params[q] {
+                    fail cerr("duplicate parameter '${defs[i].params[p]}'", defs[i].span)
+                }
+            }
+        }
+    }
+    let sigs: Vec<FnSig> = []
+    for i in 0..defs.len() {
+        sigs.push(FnSig { name: defs[i].name.clone(), arity: defs[i].params.len() })
+    }
+    let code: Vec<Instr> = []
+    let mc = CState { locals: [], next_slot: 0 }
+    compile_stmt_list(ast.root, true, ast, mut code, mut mc, sigs, natives)?
+    emit(mut code, Op.Return, Span { line: 1, col: 1 })
+    let fns: Vec<FnInfo> = [FnInfo { name: "<main>", arity: 0, n_slots: mc.next_slot, start: 0, end: code.len() }]
+    for i in 0..defs.len() {
+        let fc = CState { locals: [], next_slot: 0 }
+        for p in 0..defs[i].params.len() {
+            fc.locals.push(Local { name: defs[i].params[p].clone(), slot: p })
+            fc.next_slot = p + 1
+        }
+        let start = code.len()
+        compile_stmt_list(defs[i].body, true, ast, mut code, mut fc, sigs, natives)?
+        emit(mut code, Op.Return, defs[i].span)
+        fns.push(FnInfo { name: defs[i].name.clone(), arity: defs[i].params.len(), n_slots: fc.next_slot, start: start, end: code.len() })
+    }
+    Script { code: code, fns: fns }
+}
+
+fn compile_script(src: str, natives: [NativeInfo], limits: Limits) -> Script fails { ScriptError } {
+    let ast = parse_ast(src, limits.max_parse_depth)?
+    compile_ast_script(ast, natives)?
+}

@@ -1,0 +1,49 @@
+namespace bloodscript
+
+pub enum Op {
+    ConstInt(i64),
+    ConstBool(bool),
+    ConstStr(str),
+    ConstUnit,
+    LoadLocal(u64),
+    StoreLocal(u64),
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Neg,
+    Not,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Jump(u64),
+    JumpIfFalse(u64),
+    JumpIfTrue(u64),
+    EnsureBool,
+    Pop,
+    CallScript(u64),
+    CallNative(u64, u64),
+    Return,
+}
+
+pub struct Instr {
+    pub op: Op,
+    pub span: Span,
+}
+
+pub struct FnInfo {
+    pub name: str,
+    pub arity: u64,
+    pub n_slots: u64,
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct Script {
+    pub code: Vec<Instr>,
+    pub fns: Vec<FnInfo>,
+}

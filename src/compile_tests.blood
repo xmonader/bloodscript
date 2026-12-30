@@ -1,0 +1,78 @@
+namespace bloodscript
+
+fn test_natives() -> Vec<NativeInfo> {
+    [NativeInfo { name: "add1", arity: 1 }, NativeInfo { name: "log2", arity: 2 }]
+}
+
+priv fn comp_err(src: str, natives: [NativeInfo]) -> ScriptError {
+    let _ = compile_script(src, natives, Limits.default()) catch { e => return e }
+    ScriptError { msg: "expected compile error", line: 0, col: 0 }
+}
+
+test "compiler resolves slots, script fns and native ids" {
+    let src = "fn twice(n) { n * 2 }\nlet a = add1(3)\nlet b = twice(a)\nb + log2(a, b)"
+    let s = compile_script(src, test_natives(), Limits.default())?
+    assert s.fns.len() == 2
+    assert s.fns[0].name == "<main>" && s.fns[0].arity == 0
+    assert s.fns[0].n_slots == 2
+    assert s.fns[1].name == "twice" && s.fns[1].arity == 1 && s.fns[1].n_slots == 1
+    assert s.fns[1].start < s.fns[1].end && s.fns[1].end <= s.code.len()
+    let saw_native0 = false
+    let saw_native1 = false
+    let saw_script_call = false
+    for i in 0..s.code.len() {
+        match s.code[i].op {
+            .CallNative(ni, argc) => {
+                if ni == 0 { assert argc == 1; saw_native0 = true }
+                if ni == 1 { assert argc == 2; saw_native1 = true }
+            },
+            .CallScript(fi) => {
+                assert fi == 1
+                saw_script_call = true
+            },
+            _ => (),
+        }
+    }
+    assert saw_native0 && saw_native1 && saw_script_call
+}
+
+test "compiler checks unknown functions and arity at compile time" {
+    let e1 = comp_err("foo(1)", test_natives())
+    assert e1.msg == "unknown function 'foo'" && e1.line == 1 && e1.col == 1
+    let e2 = comp_err("let x = add1(1, 2)", test_natives())
+    assert e2.msg == "wrong arity for 'add1': expected 1, got 2" && e2.line == 1 && e2.col == 9
+    let e3 = comp_err("fn f(a) { a }\nf(1, 2)", test_natives())
+    assert e3.msg == "wrong arity for 'f': expected 1, got 2" && e3.line == 2 && e3.col == 1
+}
+
+test "compiler rejects undefined variables and bad declarations" {
+    let e1 = comp_err("let a = b", test_natives())
+    assert e1.msg == "undefined variable 'b'" && e1.line == 1 && e1.col == 9
+    let e2 = comp_err("x = 1", test_natives())
+    assert e2.msg == "assignment to undeclared variable 'x'" && e2.line == 1 && e2.col == 3
+    let e3 = comp_err("fn f(a, a) { a }", test_natives())
+    assert e3.msg == "duplicate parameter 'a'" && e3.line == 1 && e3.col == 1
+    let e4 = comp_err("fn add1(x) { x }", test_natives())
+    assert e4.msg == "function name 'add1' conflicts with a native" && e4.line == 1 && e4.col == 1
+    let e5 = comp_err("fn f() { 1 }\nfn f() { 2 }", test_natives())
+    assert e5.msg == "duplicate function 'f'" && e5.line == 2 && e5.col == 1
+}
+
+test "compiler scope and shadowing resolve to distinct slots" {
+    let src = "let x = 1\nif true {\n let x = 2\n x\n} else { 0 }\nx"
+    let s = compile_script(src, [], Limits.default())?
+    assert s.fns[0].n_slots == 2
+    let e = comp_err("if true { let y = 1 }\ny", test_natives())
+    assert e.msg == "undefined variable 'y'" && e.line == 2 && e.col == 1
+}
+
+priv fn comp_err_limits(src: str, l: Limits) -> ScriptError {
+    let _ = compile_script(src, [], l) catch { e => return e }
+    ScriptError { msg: "expected compile error", line: 0, col: 0 }
+}
+
+test "compiler propagates parser depth errors" {
+    let l = Limits { max_steps: 100, max_call_depth: 10, max_parse_depth: 4 }
+    let e = comp_err_limits("((((((1))))))", l)
+    assert e.msg == "parser nesting limit exceeded"
+}
