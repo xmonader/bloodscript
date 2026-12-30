@@ -1069,3 +1069,9 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
   child creation site. Computed bottom-up over units (child indices exceed parent indices) and replaces
   unfiltered upward capture propagation. Property test in `src/m7_capture_tests.blood` compares 400 random
   nested-binder programs against an independent arena-tree reference evaluator (`rg_eval`).
+
+- Module errors: `ModuleFile.display` (defaults to `path`) separates user-facing display path from canonical
+  dedupe `path`. CLI loader supplies clean cwd-relative display paths and root `importer_name` is user-typed
+  `path` (no absolute canonical path in displayed errors). Unit metadata validation errors tag `units[ui].file`,
+  and `compile_modules` never substitutes main script `src` for a module error's `source_text`. Missing script
+  files on the CLI print a clear stderr message naming the file and exit 1.

@@ -66,6 +66,9 @@ def main():
 
     # Runtime error exit code and caret.
     (WORK / "rterr.bs").write_text("let a = 1\n1 / 0\n")
+    rc, out, err = run(["definitely_missing_script_xyz.bs"])
+    check(rc == 1 and "definitely_missing_script_xyz.bs" in err and len(err) > 10, "missing file message", f"{rc} {out} {err}")
+
     rc, out, err = run([WORK / "rterr.bs"])
     check(rc == 1 and "division by zero" in err and "^" in err, "runtime error caret", err)
 
@@ -83,8 +86,9 @@ def main():
     # Module error includes file, line, col.
     (WORK / "sub" / "boom.bs").write_text('fn go() {\n  1 / 0\n}\n')
     (WORK / "boomtop.bs").write_text('import "./sub/boom.bs" as b\nb.go()\n')
-    rc, out, err = run([WORK / "boomtop.bs"])
-    check(rc == 1 and "boom.bs:2:5" in err and "division by zero" in err, "module error file:line:col", err)
+    rc, out, err = run([".work/cli-it/boomtop.bs"])
+    rel_boom = ".work/cli-it/sub/boom.bs"
+    check(rc == 1 and f"{rel_boom}:2:5" in err and "division by zero" in err and str(ROOT) not in err, "module error relative file:line:col", err)
 
     rc, out, err = run(["-e", 'import "./missing_xyz.bs" as m\nprint(1)'])
     check(rc == 1 and "cannot load module" in err and "<main>:1:8" in err, "missing module error", err)

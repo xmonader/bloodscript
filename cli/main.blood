@@ -224,8 +224,11 @@ fn cli_entry() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clo
             return run_with_error_report(src, "<main>", opts.script_args, opts.max_steps, opts.max_memory, true)
         },
         .File(path) => {
-            let src = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return 1, std.Malformed { .. } => return 1 }
-            let importer = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => path.clone() }
+            let src = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot read script file '${path}' (not found or unreadable)"); return 1 },
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("cannot read script file '${path}': not valid UTF-8"); return 1 },
+            }
+            let importer = path
             if opts.check_only {
                 return match (try cli_check_source(src, importer)) {
                     .Ok(_) => 0,

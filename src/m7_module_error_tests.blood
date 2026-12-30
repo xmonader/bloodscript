@@ -1,0 +1,79 @@
+namespace bloodscript
+
+fn m7e_source(path: str) -> Option<str> {
+    if path == "lib/inner" {
+        return .Some("fn inner_bad(x, x) {\n  x\n}\n")
+    }
+    if path == "lib/mid_dup" {
+        return .Some("import \"lib/inner\" as i\nlet a = 1\n")
+    }
+    if path == "lib/parsebad" {
+        return .Some("let good = 1\nlet broken = \"unclosed\n")
+    }
+    if path == "lib/mid_parse" {
+        return .Some("import \"lib/parsebad\" as p\nlet b = 2\n")
+    }
+    if path == "lib/rt" {
+        return .Some("fn run() {\n  1 / 0\n}\n")
+    }
+    if path == "lib/mid_rt" {
+        return .Some("import \"lib/rt\" as r\nfn wrap() { r.run() }\n")
+    }
+    .None
+}
+
+layer ModErrDisplayLoader: ModuleLoader {
+    fn load(path: str, importer: str) -> ModuleFile fails { ScriptError } {
+        let _ = importer
+        if m7e_source(path) is .Some(s) {
+            return ModuleFile { path: "/canonical/${path}.bs", display: "${path}.bs", source: s }
+        }
+        fail ScriptError { msg: "missing module ${path}", line: 0, col: 0 }
+    }
+}
+
+fn m7e_compile_err(root_src: str) -> ScriptError {
+    let e = Engine.create<u64>()
+    provide { ModErrDisplayLoader } {
+        match try e.compile_modules(root_src, "main_user.bs") {
+            .Ok(_) => ScriptError { msg: "compiled ok", line: 0, col: 0 },
+            .Err(se) => se,
+        }
+    }
+}
+
+test "m7 module compile pre-pass error shows module file and source not main source" {
+    let root_src = "#!/usr/bin/env bloodscript\nimport \"lib/mid_dup\" as m\nm.a\n"
+    let err = m7e_compile_err(root_src)
+    assert err.file == "lib/inner.bs"
+    assert err.msg.contains("duplicate parameter")
+    assert err.line == 1 && err.col == 17
+    assert err.source_text == "fn inner_bad(x, x) {\n  x\n}\n"
+    let txt = format_error_with_source(err, "")
+    assert txt.contains("lib/inner.bs:1:17: duplicate parameter 'x'")
+    assert txt.contains("  1 | fn inner_bad(x, x)")
+    assert !txt.contains("#!/usr/bin/env bloodscript")
+}
+
+test "m7 transitive module parse error shows inner module file line and source" {
+    let root_src = "#!/usr/bin/env bloodscript\nimport \"lib/mid_parse\" as m\n1\n"
+    let err = m7e_compile_err(root_src)
+    assert err.file == "lib/parsebad.bs" && err.line == 2 && err.col == 14
+    let txt = format_error_with_source(err, "")
+    assert txt.contains("lib/parsebad.bs:2:") && txt.contains("  2 | let broken = \"unclosed")
+    assert !txt.contains("#!/usr/bin/env bloodscript")
+}
+
+test "m7 transitive module runtime error shows inner module file and trace files" {
+    let e = Engine.create<u64>()
+    let script = provide { ModErrDisplayLoader } {
+        e.compile_modules("#!/usr/bin/env bloodscript\nimport \"lib/mid_rt\" as m\nm.wrap()\n", "main_user.bs")?
+    }
+    let h: u64 = 0
+    let err = match try e.run(script, mut h) { .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 }, .Err(se) => se }
+    assert err.msg == "division by zero" && err.file == "lib/rt.bs" && err.line == 2 && err.col == 5
+    let txt = format_error_with_source(err, "")
+    assert txt.contains("lib/rt.bs:2:5: division by zero") && txt.contains("  2 |   1 / 0")
+    assert !txt.contains("#!/usr/bin/env")
+    assert err.trace.len() >= 2 && err.trace[0].file == "lib/rt.bs"
+}

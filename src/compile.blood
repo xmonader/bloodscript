@@ -2000,6 +2000,31 @@ fn eval_const_expr(eid: u64, ast: Ast, const_index: std.SecureMap<str, u64>, con
     }
 }
 
+fn validate_unit_decl(ui: u64, units: [FnUnit], limits: Limits, native_by_name: std.SecureMap<str, u64>) fails { ScriptError } {
+    if units[ui].params.len() > limits.max_params {
+        fail cerr("too many parameters (limit ${limits.max_params})", units[ui].name_span)
+    }
+    let seen_params = new_str_u64_map()
+    for p in 0..units[ui].params.len() {
+        let pname = units[ui].params[p].name
+        if seen_params.contains(pname) {
+            fail cerr("duplicate parameter '$pname'", units[ui].params[p].span)
+        }
+        seen_params.insert(pname.clone(), p)
+    }
+    if !units[ui].is_closure {
+        let uname = units[ui].name
+        if !units[ui].is_global {
+            if is_builtin_name_reserved(uname) {
+                fail cerr("function name '${uname}' conflicts with a built-in", units[ui].name_span)
+            }
+            if native_by_name.contains(uname) {
+                fail cerr("function name '${uname}' conflicts with a native", units[ui].name_span)
+            }
+        }
+    }
+}
+
 fn fn_file_lookup(nm: str, keys: [str], vals: [str]) -> str {
     for i in 0..keys.len() { if keys[i] == nm && i < vals.len() { return vals[i].clone() } }
     ""
@@ -2099,28 +2124,11 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
 
     // Validate params and nested fn name collisions for all non-main units.
     for ui in 1..units.len() {
-        if units[ui].params.len() > limits.max_params {
-            fail cerr("too many parameters (limit ${limits.max_params})", units[ui].name_span)
-        }
-        let seen_params = new_str_u64_map()
-        for p in 0..units[ui].params.len() {
-            let pname = units[ui].params[p].name
-            if seen_params.contains(pname) {
-                fail cerr("duplicate parameter '$pname'", units[ui].params[p].span)
-            }
-            seen_params.insert(pname.clone(), p)
-        }
-        if !units[ui].is_closure {
-            let uname = units[ui].name
-            if !units[ui].is_global {
-                if is_builtin_name_reserved(uname) {
-                    fail cerr("function name '${uname}' conflicts with a built-in", units[ui].name_span)
-                }
-                if native_by_name.contains(uname) {
-                    fail cerr("function name '${uname}' conflicts with a native", units[ui].name_span)
-                }
-            }
-        }
+        validate_unit_decl(ui, units, limits, native_by_name) catch { ve => {
+            let ve2 = ve.clone()
+            if ve2.file.len() == 0 { ve2.file = units[ui].file.clone() }
+            fail ve2
+        } }
     }
 
     let sigs: Vec<FnSig> = []

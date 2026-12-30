@@ -226,15 +226,37 @@ fn parent_dir_of(p: str) -> str {
     "."
 }
 
+fn cli_clean_path(p: str) -> str {
+    let parts = p.split("/")
+    let out: Vec<str> = []
+    for i in 0..parts.len() {
+        let s = parts[i]
+        if s == "" || s == "." { continue }
+        if s == ".." {
+            if out.len() > 0 && out[out.len() - 1] != ".." {
+                out.truncate(out.len() - 1)
+            } else if !p.starts_with("/") {
+                out.push("..")
+            }
+        } else {
+            out.push(s.clone())
+        }
+    }
+    if out.len() == 0 { return if p.starts_with("/") { "/" } else { "." } }
+    let joined = std.text.join(out, "/")
+    if p.starts_with("/") { "/${joined}" } else { joined }
+}
+
 layer CliModuleFiles: bloodscript.ModuleLoader needs { std.sys.Fs } {
     fn load(path: str, importer: str) -> bloodscript.ModuleFile fails { bloodscript.ScriptError } {
         let dir = parent_dir_of(importer)
         let full: str = if path.starts_with("/") { path } else if dir == "/" { "/${path}" } else if dir == "." { path } else { "${dir}/${path}" }
-        let resolved = std.sys.Fs.resolve(full) catch { std.sys.IoError { .. } => full.clone() }
+        let clean_full = cli_clean_path(full)
+        let resolved = std.sys.Fs.resolve(clean_full) catch { std.sys.IoError { .. } => clean_full.clone() }
         let text = std.sys.Fs.read_text(resolved) catch {
-            std.sys.IoError { .. } => fail host_err("cannot read module file '${full}'"),
-            std.Malformed { .. } => fail host_err("module file '${full}' is not valid UTF-8"),
+            std.sys.IoError { .. } => fail host_err("cannot read module file '${clean_full}'"),
+            std.Malformed { .. } => fail host_err("module file '${clean_full}' is not valid UTF-8"),
         }
-        bloodscript.ModuleFile { path: resolved, source: text }
+        bloodscript.ModuleFile { path: resolved, source: text, display: clean_full }
     }
 }
