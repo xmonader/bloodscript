@@ -826,3 +826,32 @@ Known gaps (milestone 6 not started):
 - Non-capturing top-level `fn` functions still cannot read top-level `let` slots (by design); closures in
   globals capture. Handle methods use registered native sugar by value. Sorted-map inserts shift in O(n)
   real moves (`O(n/64)` charged shift steps), a documented tradeoff of hash-flood-free maps.
+
+### Part 1 round-6 regression fixes (fib12 calls and stack trace attribution)
+
+- **Recursive call speed (`fib12`)**: profiling (`blood profile --bin .work/bs-sym --sample`) showed hot
+  samples concentrated in `step_one` (65.9% inclusive), `pop_val_b` (12.2% self) and
+  `push_direct_call_frame`/`push_val` (~5% each). Disassembly showed `fib` body compiled to 16 ops:
+  `n < 2` took 4 ops (`LoadLocal`, `ConstInt`, `Lt`, `JumpIfFalse`) and each `n - 1` took 3 ops
+  (`LoadLocal`, `ConstInt`, `Sub`). Added two general superinstructions:
+  `PushLocalBinInt(slot, BinOp, IntLit)` (fuses `local op int_literal` expression into one stack push
+  with inline checked Int Add/Sub/Mul and `bin_arith`/`add_values` fallback preserving exact type and
+  overflow/div-zero errors) and `LocalCmpJump(slot, IntLit, BinOp, target)` (jump-if-false on local
+  comparison `Lt/Le/Gt/Ge/Eq/Ne` with non-Int `bin_arith` fallback and no operand stack traffic), emitted
+  for `.Binary` local-int ops and `.If`/`while` comparison conditions. `LocalCmpJump` is patched by
+  `patch_target` and hashed by `op_h`. Also added `@inline` on `pop_val`/`pop_val_b`. Frame setup memory
+  pre-charges and atomic frame pushes from the stack-trace fix keep every safety check (max_steps,
+  max_memory, call depth, bounds, overflow, `recount_mem`) intact.
+  Measured (`blood bench --samples 11 --warmup-ms 80 --min-ms 150`):
+  `fib12` **211,856–256,536 ns before** (`~2.6x` Lua, reviewer measured `~2.5–2.7x`) -> **108,524 ns
+  after** vs Lua **80,593 ns** = **1.35x** (target <= 1.5x). Full run also measured `loop_20k` 852,834 ns
+  vs Lua 816,023 ns (1.05x), `array_build_3000` 464,632 vs 881,877 (0.53x), `nested_store_10k` 3,644,458
+  vs 4,796,623 (0.76x). Every deterministic step-ceiling test in `src/m5_cost_tests.blood` still passes.
+- **Stack trace attribution on callee return**: `.Return` popped the callee frame before `push_val(ret)`
+  could charge `copy_extra_steps` for a large return value, so a step-limit failure there unwound with
+  the caller (`<main>`) as innermost frame while carrying the callee `Return` line/col. Fixed by popping
+  `ret` with `pop_val_b` and charging result-push steps **before** popping the frame, then completing
+  frame release and an infallible post-release push. `push_script_frame` likewise builds and charges
+  local `slots`/`slot_bytes` before `vm.frames.push` so failed setups never leave partial frames.
+  Regression test `src/m6_part1_tests.blood` sweeps step budgets 40..3,000 and fails if any limit hit on
+  line 1 (`f`'s return) names any frame other than `f` (failed pre-fix with 490 mismatches).

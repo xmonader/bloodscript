@@ -428,6 +428,8 @@ fn op_stack_delta(op: Op, tables: LookupTables, places: [PlaceSpec]) -> i64 {
         .ForRangeStep(_, _, _, _) => 0,
         .LocalCompound(_, _, _) => 0,
         .LocalBinInt(_, _, _) => 0,
+        .PushLocalBinInt(_, _, _) => 1,
+        .LocalCmpJump(_, _, _, _) => 0,
         .ToInt => 0,
         .ToFloat => 0,
         .LoadField(_) => 0,
@@ -479,6 +481,7 @@ fn patch_target(mut code: Vec<Instr>, idx: u64, target: u64) {
         match code[idx].op {
             .JumpIfFalse(_) => code[idx].op = Op.JumpIfFalse(target),
             .JumpIfTrue(_) => code[idx].op = Op.JumpIfTrue(target),
+            .LocalCmpJump(a, l, b, _) => code[idx].op = Op.LocalCmpJump(a, l, b, target),
             _ => code[idx].op = Op.Jump(target),
         }
     }
@@ -644,9 +647,17 @@ fn compile_while(cond: u64, body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr
     let start = code.len()
     let loop_base = c.stack_depth
     let res_slot = alloc_slot(mut c, tables.limits, sp)?
-    compile_expr(cond, ast, mut code, mut c, tables, mut places)?
-    let jf = code.len()
-    emit_c(mut code, Op.JumpIfFalse(0), cond_sp, mut c, tables, places)
+    let jf: u64 = 0
+    if local_int_cmp_operand(cond, ast, c) is .Some((slot, lit, bop)) {
+        let jpos = code.len()
+        emit_c(mut code, Op.LocalCmpJump(slot, lit, bop, 0), cond_sp, mut c, tables, places)
+        jf = jpos
+    } else {
+        compile_expr(cond, ast, mut code, mut c, tables, mut places)?
+        let jpos = code.len()
+        emit_c(mut code, Op.JumpIfFalse(0), cond_sp, mut c, tables, places)
+        jf = jpos
+    }
     c.loops.push(LoopCtx { base_stack: loop_base, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
     compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     c.stack_depth = loop_base
@@ -962,6 +973,21 @@ fn compile_method_call(target: u64, mname: str, args: [u64], sp: Span, ast: Ast,
     emit_c(mut code, Op.CallValue(args.len()), sp, mut c, tables, places)
 }
 
+fn local_int_cmp_operand(cond: u64, ast: Ast, c: CState) -> Option<(u64, i64, BinOp)> {
+    if cond >= ast.exprs.len() { return .None }
+    if ast.exprs[cond].kind is .Binary(bop, l, r) {
+        if bop != BinOp.Lt && bop != BinOp.Le && bop != BinOp.Gt && bop != BinOp.Ge && bop != BinOp.Eq && bop != BinOp.Ne {
+            return .None
+        }
+        if ast.exprs[l].kind is .Var(nm) && ast.exprs[r].kind is .Int(lit) {
+            if lookup_local(c, nm) is .Some(slot) {
+                return .Some((slot, lit, bop))
+            }
+        }
+    }
+    .None
+}
+
 fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
     if eid >= ast.exprs.len() { fail cerr("internal AST error", Span { line: 1, col: 1 }) }
     let sp = ast.exprs[eid].span
@@ -1001,6 +1027,14 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
             if op == UnOp.Neg { emit_c(mut code, Op.Neg, sp, mut c, tables, places) } else { emit_c(mut code, Op.Not, sp, mut c, tables, places) }
         },
         .Binary(op, l, r) => {
+            if op != BinOp.And && op != BinOp.Or && l < ast.exprs.len() && r < ast.exprs.len() {
+                if ast.exprs[l].kind is .Var(lnm) && ast.exprs[r].kind is .Int(lit) {
+                    if lookup_local(c, lnm) is .Some(lslot) {
+                        emit_c(mut code, Op.PushLocalBinInt(lslot, op, lit), sp, mut c, tables, places)
+                        return
+                    }
+                }
+            }
             let lhs_sp = ast.exprs[l].span
             if op == BinOp.And {
                 let lhs_base = c.stack_depth
@@ -1092,9 +1126,17 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         .If(cond, tb, eb) => {
             let cond_sp = ast.exprs[cond].span
             let base_d = c.stack_depth
-            compile_expr(cond, ast, mut code, mut c, tables, mut places)?
-            let jf = code.len()
-            emit_c(mut code, Op.JumpIfFalse(0), cond_sp, mut c, tables, places)
+            let jf: u64 = 0
+            if local_int_cmp_operand(cond, ast, c) is .Some((slot, lit, bop)) {
+                let jpos = code.len()
+                emit_c(mut code, Op.LocalCmpJump(slot, lit, bop, 0), cond_sp, mut c, tables, places)
+                jf = jpos
+            } else {
+                compile_expr(cond, ast, mut code, mut c, tables, mut places)?
+                let jpos = code.len()
+                emit_c(mut code, Op.JumpIfFalse(0), cond_sp, mut c, tables, places)
+                jf = jpos
+            }
             compile_stmt_list(tb, true, ast, mut code, mut c, tables, mut places, false)?
             c.stack_depth = base_d + 1
             let jend = code.len()
@@ -1795,6 +1837,8 @@ fn op_h(h: u64, op: Op) -> u64 {
         .ForRangeStep(a, b, c, incl) => mix_h(mix_h(mix_h(mix_h(h, 48), a), b), c),
         .LocalCompound(a, b, bop) => mix_h(mix_h(mix_h(mix_h(h, 49), a), b), binop_h(bop)),
         .LocalBinInt(a, bop, n) => hash_i64_h(mix_h(mix_h(mix_h(h, 50), a), binop_h(bop)), n),
+        .PushLocalBinInt(a, bop, n) => hash_i64_h(mix_h(mix_h(mix_h(h, 66), a), binop_h(bop)), n),
+        .LocalCmpJump(a, n, bop, t) => hash_i64_h(mix_h(mix_h(mix_h(mix_h(h, 67), a), binop_h(bop)), t), n),
         .CallBuiltinPlace(a, b, c) => mix_h(mix_h(mix_h(mix_h(h, 51), a), b), c),
         .CallBuiltinValue(a, b) => mix_h(mix_h(mix_h(h, 52), a), b),
         .MakeClosure(a, slots) => u64s_hash(mix_h(mix_h(h, 53), a), slots),

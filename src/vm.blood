@@ -222,6 +222,7 @@ pub fn Vm.recount_mem(vm: Vm) -> u64 {
     t
 }
 
+@inline
 fn pop_val_b(mut vm: Vm, sp: Span) -> (Val, u64) fails { ScriptError } {
     if vm.frames.len() == 0 { fail vm_err("internal VM error: no frame", sp) }
     let ti = vm.frames.len() - 1
@@ -238,6 +239,7 @@ fn pop_val_b(mut vm: Vm, sp: Span) -> (Val, u64) fails { ScriptError } {
     (v, b)
 }
 
+@inline
 fn pop_val(mut vm: Vm, sp: Span) -> Val fails { ScriptError } {
     let (v, _) = pop_val_b(mut vm, sp)?
     v
@@ -1138,6 +1140,44 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 } else {
                     let res = bin_arith(bop, vm.frames[ti].slots[slot].clone(), Val.Int(n), sp)?
                     store_slot_accounted(mut vm, ti, slot, move res, sp)?
+                }
+            },
+            .PushLocalBinInt(slot, bop, n) => {
+                if slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
+                if vm.frames[ti].slots[slot] is .Int(a) && (bop == BinOp.Add || bop == BinOp.Sub || bop == BinOp.Mul) {
+                    let r: i64 = if bop == BinOp.Add {
+                        a.checked_add(n) catch { std.Overflow {} => fail vm_err("integer overflow", sp) }
+                    } else if bop == BinOp.Sub {
+                        a.checked_sub(n) catch { std.Overflow {} => fail vm_err("integer overflow", sp) }
+                    } else {
+                        a.checked_mul(n) catch { std.Overflow {} => fail vm_err("integer overflow", sp) }
+                    }
+                    push_val_known(mut vm, Val.Int(r), 32, sp)?
+                } else {
+                    let res = if bop == BinOp.Add {
+                        add_values(mut vm, vm.frames[ti].slots[slot].clone(), Val.Int(n), sp)?
+                    } else {
+                        bin_arith(bop, vm.frames[ti].slots[slot].clone(), Val.Int(n), sp)?
+                    }
+                    push_val(mut vm, move res, sp)?
+                }
+            },
+            .LocalCmpJump(slot, n, bop, target) => {
+                if slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
+                let ok: bool = if vm.frames[ti].slots[slot] is .Int(x) {
+                    if bop == BinOp.Lt { x < n }
+                    else if bop == BinOp.Le { x <= n }
+                    else if bop == BinOp.Gt { x > n }
+                    else if bop == BinOp.Ge { x >= n }
+                    else if bop == BinOp.Eq { x == n }
+                    else { x != n }
+                } else {
+                    let r = bin_arith(bop, vm.frames[ti].slots[slot].clone(), Val.Int(n), sp)?
+                    if r is .Bool(b) { b } else { false }
+                }
+                if !ok {
+                    if target >= script.code.len() { fail vm_err("jump target out of range", sp) }
+                    vm.frames[ti].ip = target
                 }
             },
             .LocalCompound(slot, rslot, bop) => {

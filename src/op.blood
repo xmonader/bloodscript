@@ -61,6 +61,8 @@ pub enum Op {
     ForRangeStep(u64, u64, u64, bool),
     LocalCompound(u64, u64, BinOp),
     LocalBinInt(u64, BinOp, i64),
+    PushLocalBinInt(u64, BinOp, i64),
+    LocalCmpJump(u64, i64, BinOp, u64),
     CallBuiltinPlace(u64, u64, u64),
     CallBuiltinValue(u64, u64),
     MakeClosure(u64, Vec<u64>),
