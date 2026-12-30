@@ -83,7 +83,7 @@ never catchable.
 - `fn` with recursion and mutual recursion, calls, last expression is the script result.
 - Closures `{ x => body }` capturing by value at creation, named functions as values, runtime arity checks
   when calling function values, and higher-order methods `map`, `filter`, `reduce`, `each`, `any`, `all`,
-  `find`, `sort`, `sort_by` (input arrays are not mutated).
+  `find`, `sort`, `sort_by`. `map`, `filter`, `sort` and `sort_by` return a new array and leave the original array unchanged.
 - `match` expressions with literals, `|` alternatives, ranges, binding names, `_` and `if` guards.
 - `throw value` and `try { ... } catch (e) { ... }`: runtime errors and native `c.err` errors arrive as a
   `{message, line, col}` map, thrown values arrive as themselves, and limit errors are never catchable.

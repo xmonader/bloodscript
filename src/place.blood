@@ -66,74 +66,107 @@ fn step_span_at(steps: [PlaceStep], sidx: u64) -> Span {
     }
 }
 
-fn store_steps(mut root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val], move new_v: Val) fails { ScriptError } {
+fn place_store_delta_at(root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val], new_v: Val, extra_steps: u64) -> (i64, u64) fails { ScriptError } {
     if sidx >= steps.len() {
-        root = new_v
-        return
+        let old_m = val_mem(root)
+        let new_m = val_mem(new_v)
+        return (new_m.to_i64() - old_m.to_i64(), extra_steps)
     }
-    if sidx > 1024 { fail place_err("place path too deep", step_span_at(steps, sidx)) }
     let sp = step_span_at(steps, sidx)
-    match move std.mem.replace(mut root, .Unit) {
+    if sidx > 1024 { fail place_err("place path too deep", sp) }
+    match root {
         .Arr(xs) => {
             if steps[sidx] is .At(dpos, _) {
-                if dpos >= idx_vals.len() { root = .Arr(xs); fail place_err("index operand missing", sp) }
+                if dpos >= idx_vals.len() { fail place_err("index operand missing", sp) }
                 let u = step_index(idx_vals[dpos], sp)?
-                if u >= xs.len() {
-                    root = .Arr(xs)
-                    fail place_err("index out of range", sp)
-                }
-                store_steps(mut xs[u], steps, sidx + 1, idx_vals, move new_v)?
-                root = .Arr(xs)
-                return
+                if u >= xs.len() { fail place_err("index out of range", sp) }
+                return place_store_delta_at(xs[u], steps, sidx + 1, idx_vals, new_v, extra_steps)?
             }
-            root = .Arr(xs)
             fail place_err("cannot assign field on array", sp)
         },
         .Obj(fs) => {
             if steps[sidx] is .Field(key, _) {
                 let (idx, found) = map_search(fs, key)
                 if found && idx < fs.len() {
-                    store_steps(mut fs[idx].val, steps, sidx + 1, idx_vals, move new_v)?
-                    root = .Obj(fs)
-                    return
+                    return place_store_delta_at(fs[idx].val, steps, sidx + 1, idx_vals, new_v, extra_steps)?
                 }
                 if sidx + 1 == steps.len() {
-                    let _ = map_set_in_place(mut fs, key, move new_v)
-                    root = .Obj(fs)
-                    return
+                    let ins_work = 4 + fs.len() + key.len() / 16
+                    let add_m = val_mem(new_v) + key.len() + 24
+                    return (add_m.to_i64(), extra_steps + ins_work)
                 }
-                root = .Obj(fs)
                 fail place_err("missing key '$key'", sp)
             }
             if steps[sidx] is .At(dpos, _) {
                 if dpos < idx_vals.len() && idx_vals[dpos] is .Text(ik) {
                     let (idx, found) = map_search(fs, ik)
                     if found && idx < fs.len() {
-                        store_steps(mut fs[idx].val, steps, sidx + 1, idx_vals, move new_v)?
-                        root = .Obj(fs)
-                        return
+                        return place_store_delta_at(fs[idx].val, steps, sidx + 1, idx_vals, new_v, extra_steps)?
                     }
                     if sidx + 1 == steps.len() {
-                        let _ = map_set_in_place(mut fs, ik, move new_v)
-                        root = .Obj(fs)
-                        return
+                        let ins_work = 4 + fs.len() + ik.len() / 16
+                        let add_m = val_mem(new_v) + ik.len() + 24
+                        return (add_m.to_i64(), extra_steps + ins_work)
                     }
-                    root = .Obj(fs)
                     fail place_err("missing key '$ik'", sp)
                 }
             }
-            root = .Obj(fs)
             fail place_err("map assignment requires a string key", sp)
         },
-        other => {
-            root = other
-            fail place_err("cannot assign through non-container value", sp)
-        },
+        _ => fail place_err("cannot assign through non-container value", sp),
     }
 }
 
-pub fn place_store(mut root: Val, steps: [PlaceStep], idx_vals: [Val], move new_v: Val) fails { ScriptError } {
-    store_steps(mut root, steps, 0, idx_vals, move new_v)?
+pub fn place_store_delta(root: Val, steps: [PlaceStep], idx_vals: [Val], new_v: Val) -> (i64, u64) fails { ScriptError } {
+    place_store_delta_at(root, steps, 0, idx_vals, new_v, 0)?
+}
+
+fn apply_store(mut root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val], move new_v: Val) {
+    if sidx >= steps.len() { root = new_v; return }
+    if sidx > 1024 { return }
+    match move std.mem.replace(mut root, .Unit) {
+        .Arr(xs) => {
+            if steps[sidx] is .At(dpos, _) {
+                if dpos < idx_vals.len() && idx_vals[dpos] is .Int(iv) && iv >= 0 {
+                    let u = iv.to_u64()
+                    if u < xs.len() {
+                        apply_store(mut xs[u], steps, sidx + 1, idx_vals, move new_v)
+                        root = .Arr(xs)
+                        return
+                    }
+                }
+            }
+            root = .Arr(xs)
+        },
+        .Obj(fs) => {
+            if steps[sidx] is .Field(key, _) {
+                let (idx, found) = map_search(fs, key)
+                if found && idx < fs.len() {
+                    apply_store(mut fs[idx].val, steps, sidx + 1, idx_vals, move new_v)
+                } else if sidx + 1 == steps.len() {
+                    let _ = map_set_in_place(mut fs, key, move new_v)
+                }
+                root = .Obj(fs)
+                return
+            }
+            if steps[sidx] is .At(dpos, _) {
+                if dpos < idx_vals.len() && idx_vals[dpos] is .Text(ik) {
+                    let (idx, found) = map_search(fs, ik)
+                    if found && idx < fs.len() {
+                        apply_store(mut fs[idx].val, steps, sidx + 1, idx_vals, move new_v)
+                    } else if sidx + 1 == steps.len() {
+                        let _ = map_set_in_place(mut fs, ik, move new_v)
+                    }
+                }
+            }
+            root = .Obj(fs)
+        },
+        other => { root = other },
+    }
+}
+
+pub fn place_store(mut root: Val, steps: [PlaceStep], idx_vals: [Val], move new_v: Val) {
+    apply_store(mut root, steps, 0, idx_vals, move new_v)
 }
 
 pub fn index_get_value(target: Val, index: Val, sp: Span) -> Val fails { ScriptError } {
@@ -167,13 +200,13 @@ fn take_steps(mut root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> 
     if sidx >= steps.len() { return std.mem.replace(mut root, Val.Unit) }
     let sp = step_span_at(steps, sidx)
     if sidx > 1024 { fail place_err("place path too deep", sp) }
-    match move std.mem.replace(mut root, Val.Unit) {
+    match move std.mem.replace(mut root, .Unit) {
         .Arr(xs) => {
             if steps[sidx] is .At(dpos, _) {
                 if dpos >= idx_vals.len() { root = .Arr(xs); fail place_err("index operand missing", sp) }
-                let u = step_index(idx_vals[dpos], sp)?
+                let u = step_index(idx_vals[dpos], sp) catch { e => { root = .Arr(xs); fail e } }
                 if u >= xs.len() { root = .Arr(xs); fail place_err("index out of range", sp) }
-                let out = take_steps(mut xs[u], steps, sidx + 1, idx_vals)?
+                let out = take_steps(mut xs[u], steps, sidx + 1, idx_vals) catch { e => { root = .Arr(xs); fail e } }
                 root = .Arr(xs)
                 return out
             }
@@ -184,7 +217,7 @@ fn take_steps(mut root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> 
             if steps[sidx] is .Field(key, _) {
                 let (idx, found) = map_search(fs, key)
                 if !found || idx >= fs.len() { root = .Obj(fs); fail place_err("missing key '$key'", sp) }
-                let out = take_steps(mut fs[idx].val, steps, sidx + 1, idx_vals)?
+                let out = take_steps(mut fs[idx].val, steps, sidx + 1, idx_vals) catch { e => { root = .Obj(fs); fail e } }
                 root = .Obj(fs)
                 return out
             }
@@ -192,7 +225,7 @@ fn take_steps(mut root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> 
                 if dpos < idx_vals.len() && idx_vals[dpos] is .Text(ik) {
                     let (idx, found) = map_search(fs, ik)
                     if !found || idx >= fs.len() { root = .Obj(fs); fail place_err("missing key '$ik'", sp) }
-                    let out = take_steps(mut fs[idx].val, steps, sidx + 1, idx_vals)?
+                    let out = take_steps(mut fs[idx].val, steps, sidx + 1, idx_vals) catch { e => { root = .Obj(fs); fail e } }
                     root = .Obj(fs)
                     return out
                 }

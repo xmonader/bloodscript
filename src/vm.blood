@@ -45,6 +45,7 @@ pub struct Vm {
     limits: Limits,
     handlers: Vec<TryHandler>,
     host_reply: Option<HostReply>,
+    pub work_units: u64,
 }
 
 @inline
@@ -61,7 +62,7 @@ pub fn Vm.create(limits: Limits, script: Script) -> Vm {
     let start = if script.fns.len() > 0 { script.fns[0].start } else { 0 }
     let init_slots = slots.len()
     let frames: Vec<Frame> = [Frame { fn_index: 0, ip: start, slots: slots, stack: [], hof: .None }]
-    Vm { frames: frames, steps: 0, max_steps: limits.max_steps, max_call_depth: limits.max_call_depth, max_memory: limits.max_memory, max_string_len: limits.max_string_len, max_value_depth: limits.max_value_depth, mem_bytes: init_slots * 32, limits: limits, handlers: [], host_reply: .None }
+    Vm { frames: frames, steps: 0, max_steps: limits.max_steps, max_call_depth: limits.max_call_depth, max_memory: limits.max_memory, max_string_len: limits.max_string_len, max_value_depth: limits.max_value_depth, mem_bytes: init_slots * 32, limits: limits, handlers: [], host_reply: .None, work_units: 0 }
 }
 
 pub fn Vm.resume_host(mut vm: Vm, move v: Val, sp: Span) {
@@ -109,6 +110,7 @@ fn copy_extra_steps(bytes: u64) -> u64 {
 fn push_val(mut vm: Vm, move v: Val, sp: Span) fails { ScriptError } {
     if vm.frames.len() == 0 { fail vm_err("internal VM error: no frame", sp) }
     let vmem = val_mem_quick(v)
+    if vmem > 256 { charge_steps(mut vm, copy_extra_steps(vmem), sp)? }
     charge_mem(mut vm, vmem, sp)?
     let ti = vm.frames.len() - 1
     vm.frames[ti].stack.push(move v)
@@ -387,6 +389,9 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                     if vm.frames[ti].slots[idx_slot] is .Int(ix) && ix >= 0 {
                         let u = ix.to_u64()
                         if u < xs.len() {
+                            let emem = val_mem(xs[u])
+                            check_mem_fits(vm, emem, sp)?
+                            charge_steps(mut vm, 1 + copy_extra_steps(emem), sp)?
                             let elem = xs[u].clone()
                             push_val(mut vm, move elem, sp)?
                         } else {
@@ -639,7 +644,7 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 }
                 let hargs = pop_vec_in_order(mut vm, argc, sp)?
                 let recv = pop_val(mut vm, sp)?
-                let (hs, smem) = build_hof_state(hid, move recv, move hargs, script, sp)?
+                let (hs, smem) = build_hof_state(mut vm, hid, move recv, move hargs, script, sp)?
                 if vm.frames.len() >= vm.max_call_depth {
                     fail fail_limit_call(sp)
                 }
@@ -725,12 +730,16 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 let target = pop_val(mut vm, sp)?
                 let kl = if ix is .Text(k) { k.len() } else { 0 }
                 charge_steps(mut vm, 2 + kl / 16, sp)?
-                push_val(mut vm, move index_get_value(target, ix, sp)?, sp)?
+                let out_ix = index_get_value(target, ix, sp)?
+                charge_steps(mut vm, copy_extra_steps(val_mem(out_ix)), sp)?
+                push_val(mut vm, move out_ix, sp)?
             },
             .LoadField(fname) => {
                 let target = pop_val(mut vm, sp)?
                 charge_steps(mut vm, 2 + fname.len() / 16, sp)?
-                push_val(mut vm, move field_get_value(target, fname, sp)?, sp)?
+                let out_f = field_get_value(target, fname, sp)?
+                charge_steps(mut vm, copy_extra_steps(val_mem(out_f)), sp)?
+                push_val(mut vm, move out_f, sp)?
             },
             .LoadPlace(pid) => {
                 if pid >= script.places.len() { fail vm_err("place id out of range", sp) }
@@ -774,15 +783,16 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                     fail limit_script_err("value nesting limit exceeded", sp.line, sp.col)
                 }
                 check_mem_fits(vm, vmem + 256, sp)?
-                let before_mem = val_mem(vm.frames[ti].slots[root_slot])
+                let (dm, ins_steps) = place_store_delta(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_vals, new_v)?
+                charge_steps(mut vm, ins_steps, sp)?
+                vm.work_units += 1 + script.places[pid].steps.len()
                 let mut_root = std.mem.replace(mut vm.frames[ti].slots[root_slot], Val.Unit)
-                place_store(mut mut_root, script.places[pid].steps, idx_vals, move new_v)? // root taken; write back below
+                place_store(mut mut_root, script.places[pid].steps, idx_vals, move new_v)
                 vm.frames[ti].slots[root_slot] = mut_root
-                let after_mem = val_mem(vm.frames[ti].slots[root_slot])
-                if after_mem > before_mem {
-                    vm.mem_bytes += after_mem - before_mem
+                if dm >= 0 {
+                    vm.mem_bytes += dm.to_u64()
                 } else {
-                    release_mem(mut vm, before_mem - after_mem)
+                    release_mem(mut vm, (0 - dm).to_u64())
                 }
             },
             .Interp(n) => {
@@ -808,7 +818,9 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
             .IndexGet => {
                 let ix = pop_val(mut vm, sp)?
                 let arr = pop_val(mut vm, sp)?
-                push_val(mut vm, move index_get_value(arr, ix, sp)?, sp)?
+                let out_ig = index_get_value(arr, ix, sp)?
+                charge_steps(mut vm, copy_extra_steps(val_mem(out_ig)), sp)?
+                push_val(mut vm, move out_ig, sp)?
             },
             .ForRangeNext(is, es, loop_start, end_target) => {
                 if is >= vm.frames[ti].slots.len() || es >= vm.frames[ti].slots.len() {
@@ -880,12 +892,23 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 let idx_vals = pop_vec_in_order(mut vm, nix, sp)?
                 let headroom = if vm.max_memory > vm.mem_bytes { vm.max_memory - vm.mem_bytes } else { 0 }
                 let root_holder = std.mem.replace(mut vm.frames[ti].slots[root_slot], Val.Unit)
-                let recv_leaf = place_take(mut root_holder, script.places[pid].steps, idx_vals)?
+                let recv_leaf = place_take(mut root_holder, script.places[pid].steps, idx_vals) catch { e => {
+                    vm.frames[ti].slots[root_slot] = root_holder
+                    fail e
+                } }
                 let bcost = builtin_step_cost(bid, recv_leaf, bargs)
-                charge_steps(mut vm, bcost, sp)?
+                let leaf_mem = val_mem(recv_leaf)
+                let cb_steps = copy_extra_steps(leaf_mem)
+                charge_steps(mut vm, bcost + cb_steps, sp)? // before builtin work
+                check_mem_fits(vm, leaf_mem, sp)?
                 let lims = vm.limits
-                let (ret_v, new_leaf, mdelta) = run_builtin(bid, move recv_leaf, mut bargs, lims, headroom, sp)?
-                place_store(mut root_holder, script.places[pid].steps, idx_vals, move new_leaf)?
+                let run_arg = recv_leaf.clone()
+                let (ret_v, new_leaf, mdelta) = run_builtin(bid, move run_arg, mut bargs, lims, headroom, sp) catch { e => {
+                    place_store(mut root_holder, script.places[pid].steps, idx_vals, move recv_leaf)
+                    vm.frames[ti].slots[root_slot] = root_holder
+                    fail e
+                } }
+                place_store(mut root_holder, script.places[pid].steps, idx_vals, move new_leaf)
                 vm.frames[ti].slots[root_slot] = root_holder
                 if mdelta >= 0 {
                     vm.mem_bytes += mdelta.to_u64()
@@ -918,7 +941,8 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 for s in 0..vm.frames[ti].stack.len() {
                     leftover = leftover + val_mem(vm.frames[ti].stack[s])
                 }
-                if vm.frames[ti].hof is .Some(h) { leftover += hof_state_mem(h) }
+                let ho1 = std.mem.replace(mut vm.frames[ti].hof, .None)
+                if ho1 is .Some(h1) { leftover += hof_state_mem(mut vm, h1) }
                 release_mem(mut vm, leftover)
                 vm.frames.truncate(vm.frames.len() - 1)
                 prune_handlers(mut vm)
@@ -948,7 +972,8 @@ fn release_top_frame_all(mut vm: Vm) {
     let leftover: u64 = 0
     for s in 0..vm.frames[ti].slots.len() { leftover += val_mem(vm.frames[ti].slots[s]) }
     for s in 0..vm.frames[ti].stack.len() { leftover += val_mem(vm.frames[ti].stack[s]) }
-    if vm.frames[ti].hof is .Some(h) { leftover += hof_state_mem(h) }
+    let ho2 = std.mem.replace(mut vm.frames[ti].hof, .None)
+    if ho2 is .Some(h2) { leftover += hof_state_mem(mut vm, h2) }
     release_mem(mut vm, leftover)
     vm.frames.truncate(ti)
     prune_handlers(mut vm)

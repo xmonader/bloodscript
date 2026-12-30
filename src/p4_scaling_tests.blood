@@ -1,0 +1,69 @@
+namespace bloodscript
+
+fn scaling_meter(src: str) -> (Val, u64) fails { ScriptError } {
+    let e = Engine.create<u64>()
+    let s = e.compile(src)?
+    let vm = Vm.create(e.limits, s)
+    loop {
+        match vm.run(s) {
+            .Done(v) => return (v, vm.work_units),
+            .Failed(err) => fail err,
+            .HostCall(ni, args, sp) => fail ScriptError { msg: "unexpected host call", line: sp.line, col: sp.col },
+        }
+    }
+}
+
+fn int_array_src(n: u64, tail: str) -> str {
+    let s = "let a = ["
+    for i in 0..n {
+        if i > 0 { s.push(",") }
+        s.push("1")
+    }
+    s.push("]\n")
+    s.push(tail)
+    s
+}
+
+test "HOF accounting work per element is O(1) not O(n)" {
+    let (_, w1) = scaling_meter(int_array_src(1_000, "a.map({ x => x })"))?
+    let (_, w4) = scaling_meter(int_array_src(4_000, "a.map({ x => x })"))?
+    assert w4 <= w1 * 6
+
+    let (_, f1) = scaling_meter(int_array_src(1_000, "a.filter({ x => true })"))?
+    let (_, f4) = scaling_meter(int_array_src(4_000, "a.filter({ x => true })"))?
+    assert f4 <= f1 * 6
+
+    let (_, r1) = scaling_meter(int_array_src(1_000, "a.reduce(0, { acc, x => acc + x })"))?
+    let (_, r4) = scaling_meter(int_array_src(4_000, "a.reduce(0, { acc, x => acc + x })"))?
+    assert r4 <= r1 * 6
+}
+
+test "array place store accounting work is independent of array length" {
+    let (_, w1) = scaling_meter(int_array_src(1_000, "for i in 0..2000 { a[5] = i }\na[5]"))?
+    let (_, w8) = scaling_meter(int_array_src(8_000, "for i in 0..2000 { a[5] = i }\na[5]"))?
+    assert w8 <= w1 * 2
+    let (v, _) = scaling_meter(int_array_src(8_000, "for i in 0..2000 { a[5] = i }\na[5]"))?
+    assert val_eq(v, .Int(1999))
+}
+
+test "hostile non-constant ops stop fast under default step limit" {
+    let e = Engine.create<u64>()
+    let s = e.compile("let a = []\nloop { a.insert(0, 1) }")?
+    let vm = Vm.create(e.limits, s)
+    let exited: str = ""
+    loop {
+        match vm.run(s) {
+            .Done(v) => { exited = "done"; break },
+            .HostCall(ni, args, sp) => { exited = "host"; break },
+            .Failed(err) => { exited = err.msg; break },
+        }
+    }
+    assert exited == "step limit exceeded"
+}
+
+test "caught builtin place errors leave receiver unchanged" {
+    assert val_eq(th_run("let a = [1, 2, 3]\ntry { a[99].push(5) } catch (e) { a }")?, Val.Arr([Val.Int(1), Val.Int(2), Val.Int(3)]))
+    assert val_eq(th_run("let m = #{ x: [1, 2] }\ntry { m.missing.push(5) } catch (e) { m.x }")?, Val.Arr([Val.Int(1), Val.Int(2)]))
+    let v = th_run("let m = #{ x: #{ y: [1, 2] } }\ntry { m.x.nope.push(9) } catch (e) { m }")?
+    assert val_display(v) == "#{\"x\": #{\"y\": [1, 2]}}"
+}

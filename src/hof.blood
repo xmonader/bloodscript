@@ -66,7 +66,14 @@ fn hof_err(msg: str, sp: Span) -> ScriptError {
     ScriptError { msg: msg.clone(), line: sp.line, col: sp.col }
 }
 
-fn hof_state_mem(hs: HofState) -> u64 {
+fn hof_vec_items_mem(items: [Val]) -> u64 {
+    let t: u64 = 0
+    for i in 0..items.len() { t += val_mem(items[i]) }
+    t
+}
+
+fn hof_state_mem(mut vm: Vm, hs: HofState) -> u64 {
+    vm.work_units += hs.items.len() + hs.out.len() + 1
     let total = 64 + val_mem(hs.cb) + val_mem(hs.acc) + val_mem(hs.pivot)
     for i in 0..hs.items.len() { total += val_mem(hs.items[i]) }
     for i in 0..hs.out.len() { total += val_mem(hs.out[i]) }
@@ -85,7 +92,7 @@ fn take_array_items(move v: Val, sp: Span) -> Vec<Val> fails { ScriptError } {
     }
 }
 
-fn build_hof_state(kind: u64, move recv: Val, move args: Vec<Val>, script: Script, sp: Span) -> (HofState, u64) fails { ScriptError } {
+fn build_hof_state(mut vm: Vm, kind: u64, move recv: Val, move args: Vec<Val>, script: Script, sp: Span) -> (HofState, u64) fails { ScriptError } {
     let items = take_array_items(move recv, sp)?
     let a_vec = args
     let init_v = if kind == H_REDUCE { take_arg_owned(mut a_vec, 0, sp)? } else { Val.Unit }
@@ -103,7 +110,7 @@ fn build_hof_state(kind: u64, move recv: Val, move args: Vec<Val>, script: Scrip
     }
     let idx_init: u64 = if kind == H_SORT || kind == H_SORT_BY { 1 } else { 0 }
     let hs = HofState { kind: kind, cb: cb_v, items: items, out: [], acc: init_v, pivot: Val.Unit, idx: idx_init, j: 0, phase: PH_START, span: sp }
-    let m = hof_state_mem(hs)
+    let m = hof_state_mem(mut vm, hs)
     (hs, m)
 }
 
@@ -214,6 +221,8 @@ fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPl
             if kind == H_FIND && b {
                 if hs.idx >= hs.items.len() { fail hof_err("higher-order index error", sp) }
                 let found = std.mem.replace(mut hs.items[hs.idx], Val.Unit)
+                let fm = val_mem(found)
+                if fm > 32 { release_mem(mut vm, fm - 32) }
                 return HofPlan { act: HP_FINISH, args: [], result: found }
             }
         }
@@ -226,6 +235,7 @@ fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPl
     if kind == H_SORT || kind == H_SORT_BY {
         if hs.phase == PH_START {
             if hs.idx >= hs.items.len() {
+                release_mem(mut vm, hof_vec_items_mem(hs.items))
                 let sorted_items = std.mem.replace(mut hs.items, [])
                 return HofPlan { result: Val.Arr(sorted_items), act: HP_FINISH, args: [] }
             }
@@ -276,8 +286,10 @@ fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPl
     if hs.phase == PH_START {
         if hs.idx >= hs.items.len() {
             let fin: Val = if kind == H_MAP || kind == H_FILTER {
+                release_mem(mut vm, hof_vec_items_mem(hs.out))
                 Val.Arr(std.mem.replace(mut hs.out, []))
             } else if kind == H_REDUCE {
+                release_mem(mut vm, val_mem(hs.acc))
                 std.mem.replace(mut hs.acc, Val.Unit)
             } else if kind == H_ANY {
                 Val.Bool(false)
@@ -321,18 +333,19 @@ pub fn step_hof_frame(mut vm: Vm, script: Script, ti: u64) -> Option<Val> fails 
     if ti >= vm.frames.len() { return .None }
     let opt = std.mem.replace(mut vm.frames[ti].hof, .None)
     let .Some(hs) = opt else { return .None }
-    let pre_mem = hof_state_mem(hs)
     let plan = plan_hof_step(mut vm, script, ti, mut hs) catch { e => {
         if ti < vm.frames.len() {
             vm.frames[ti].hof = .Some(move hs)
         } else {
-            release_mem(mut vm, pre_mem)
+            let rem = hof_state_mem(mut vm, hs)
+            release_mem(mut vm, rem)
         }
         fail e
     } }
     let sp = hs.span
     if plan.act == HP_FINISH {
-        release_mem(mut vm, pre_mem)
+        let rem_mem = hof_state_mem(mut vm, hs)
+        release_mem(mut vm, rem_mem)
         while vm.frames[ti].stack.len() > 0 {
             let _ = pop_val(mut vm, sp)?
         }
@@ -342,7 +355,15 @@ pub fn step_hof_frame(mut vm: Vm, script: Script, ti: u64) -> Option<Val> fails 
         return .None
     }
     if plan.act == HP_CALL {
-        push_hof_cb_frame(mut vm, script, hs.cb, move plan.args, sp)?
+        push_hof_cb_frame(mut vm, script, hs.cb, move plan.args, sp) catch { e => {
+            if ti < vm.frames.len() {
+                vm.frames[ti].hof = .Some(move hs)
+            } else {
+                let rem = hof_state_mem(mut vm, hs)
+                release_mem(mut vm, rem)
+            }
+            fail e
+        } }
     }
     if ti < vm.frames.len() {
         vm.frames[ti].hof = .Some(move hs)
