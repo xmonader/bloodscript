@@ -1,0 +1,1 @@
+fn money(label, amount) { label + ": " + format(amount, 2) }

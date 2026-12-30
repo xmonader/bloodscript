@@ -1,0 +1,14 @@
+// Closures and higher-order methods: functional data pipeline over product maps.
+let products = [
+    #{ name: "pen", price: 2.5, tags: ["office"] },
+    #{ name: "lamp", price: 25.0, tags: ["home", "office"] },
+    #{ name: "mug", price: 5.0, tags: ["kitchen"] },
+    #{ name: "desk", price: 120.0, tags: ["office", "home"] },
+]
+let make_min_price = { min_p => { p => p.price >= min_p } }
+let affordable_filter = make_min_price(3.0)
+let chosen = products.filter(affordable_filter).map({ p => #{ name: p.name.upper(), price: p.price * 1.1 } })
+let sorted = chosen.sort_by({ a, b => if a.price < b.price { -1 } else if a.price > b.price { 1 } else { 0 } })
+for c in sorted {
+    print(c.name + " " + format(c.price, 2))
+}

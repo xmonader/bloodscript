@@ -1,0 +1,15 @@
+// Simulation: deterministic LCG Monte Carlo estimate of pi.
+let state = 123456789
+let inside = 0
+let n = 20000
+for i in 0..n {
+    state = (state * 48271) % 2147483647
+    let x = state.to_float() / 2147483647.0
+    state = (state * 48271) % 2147483647
+    let y = state.to_float() / 2147483647.0
+    if x * x + y * y <= 1.0 {
+        inside += 1
+    }
+}
+let pi_est = 4.0 * inside.to_float() / n.to_float()
+print("inside=${inside} n=${n} pi=${format(pi_est, 4)}")

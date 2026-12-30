@@ -1,0 +1,3 @@
+import "./rates.bs" as r
+fn gross(net) { net * (1.0 + r.vat_rate()) }
+fn tax_of(net) { net * r.vat_rate() }

@@ -1,0 +1,6 @@
+// Modules: imports local helper modules which themselves import relative modules.
+import "./modules/tax.bs" as tax
+import "./modules/formatters.bs" as fmt
+for net in [100, 250, 40] {
+    print(fmt.money("net", net.to_float()) + " " + fmt.money("tax", tax.tax_of(net.to_float())) + " " + fmt.money("gross", tax.gross(net.to_float())))
+}

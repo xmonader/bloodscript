@@ -1,0 +1,12 @@
+// Array algorithms: unique, sort variants, zip, enumerate, flatten and index_of.
+let nums = [5, 1, 5, 3, 2, 1]
+let u = nums.unique()
+let s = u.sort()
+print("sorted=${s}")
+print("desc=${nums.unique().sort_desc()}")
+print("zip=${u.zip(["a", "b", "c"])}")
+let flat = [[1, 2], [3], [], [4, 5]].flatten()
+print("flat=${flat} idx4=${flat.index_of(4)} has9=${9 in flat}")
+print("enum=${["x", "y"].enumerate()}")
+let pairs = [[3, "c"], [1, "a"], [2, "b"]].sort_by({ a, b => a[0] - b[0] })
+print("by_key=${pairs}")

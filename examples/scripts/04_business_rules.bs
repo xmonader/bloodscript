@@ -1,0 +1,23 @@
+// Business rules: tier and coupon discounts combined with match guards and caps.
+fn price_after(subtotal, tier, coupon) {
+    let tier_rate = match tier {
+        "gold" => 0.20
+        "silver" => 0.10
+        "bronze" => 0.05
+        _ => 0.0
+    }
+    let coupon_rate = match coupon {
+        "SAVE10" => 0.10
+        "VIP5" => 0.05
+        _ => 0.0
+    }
+    let combined = tier_rate + coupon_rate
+    let capped = if combined > 0.25 { 0.25 } else { combined }
+    subtotal * (1.0 - capped)
+}
+
+let cases = [["gold", "SAVE10", 200], ["silver", "VIP5", 80], ["guest", "NONE", 50], ["gold", "SAVE10", 1000]]
+for c in cases {
+    let final_price = price_after(c[2].to_float(), c[0], c[1])
+    print(c[0] + "/" + c[1] + " -> " + format(final_price, 2))
+}

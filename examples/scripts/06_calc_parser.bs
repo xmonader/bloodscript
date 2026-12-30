@@ -1,0 +1,77 @@
+// Parser: recursive descent arithmetic evaluator over + - * / parentheses and unary minus.
+fn skip_ws(s, pos) {
+    let i = pos
+    while i < s.len() {
+        let c = s[i]
+        if c != " " && c != "\t" { break }
+        i += 1
+    }
+    i
+}
+fn parse_factor(s, pos) {
+    let p = skip_ws(s, pos)
+    if p >= s.len() { throw "unexpected end of input" }
+    let c = s[p]
+    if c == "(" {
+        let r = parse_add(s, p + 1)
+        let p2 = skip_ws(s, r[1])
+        if p2 >= s.len() || s[p2] != ")" { throw "missing closing parenthesis" }
+        return [r[0], p2 + 1]
+    }
+    if c == "-" {
+        let r = parse_factor(s, p + 1)
+        return [0 - r[0], r[1]]
+    }
+    if c >= "0" && c <= "9" {
+        let n = parse_int(c)
+        let i = p + 1
+        while i < s.len() {
+            let d = s[i]
+            if !(d >= "0" && d <= "9") { break }
+            n = n * 10 + parse_int(d)
+            i += 1
+        }
+        return [n, i]
+    }
+    throw "bad token in expression"
+}
+fn parse_term(s, pos) {
+    let r = parse_factor(s, pos)
+    let val = r[0]
+    let i = r[1]
+    loop {
+        let p = skip_ws(s, i)
+        if p >= s.len() { break }
+        let op = s[p]
+        if op != "*" && op != "/" { break }
+        let nr = parse_factor(s, p + 1)
+        if op == "*" { val = val * nr[0] } else { val = val / nr[0] }
+        i = nr[1]
+    }
+    [val, i]
+}
+fn parse_add(s, pos) {
+    let r = parse_term(s, pos)
+    let val = r[0]
+    let i = r[1]
+    loop {
+        let p = skip_ws(s, i)
+        if p >= s.len() { break }
+        let op = s[p]
+        if op != "+" && op != "-" { break }
+        let nr = parse_term(s, p + 1)
+        if op == "+" { val = val + nr[0] } else { val = val - nr[0] }
+        i = nr[1]
+    }
+    [val, i]
+}
+let exprs = ["1 + 2 * 3", "(1 + 2) * 3", "-4 + 10 / 2", "((2+3)*(4-1)) - 7", "5 +"]
+for e in exprs {
+    let line = try {
+        let r = parse_add(e, 0)
+        e + " => " + r[0].to_string()
+    } catch (err) {
+        e + " => ERR (" + err + ")"
+    }
+    print(line)
+}

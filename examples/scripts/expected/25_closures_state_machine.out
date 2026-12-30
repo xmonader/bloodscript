@@ -1,0 +1,3 @@
+adder results=[11, 22, 33]
+compose sq(inc(4)) = 25
+map handlers: 6 10

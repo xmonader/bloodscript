@@ -1,0 +1,14 @@
+// Files: write, append, read back, list and clean up files under .work/examples_out.
+let dir = ".work/examples_out"
+make_dir(dir)
+let path = dir + "/18_report.txt"
+write_file(path, "alpha\nbeta\n")
+append_file(path, "gamma\n")
+let text = read_file(path)
+print("exists=" + exists(path).to_string())
+print(text)
+print("lines=" + text.lines().len().to_string())
+let names = list_dir(dir)
+print("dir_contains=" + names.contains("18_report.txt").to_string())
+remove_file(path)
+print("exists_after=" + exists(path).to_string())

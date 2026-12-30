@@ -1,0 +1,15 @@
+// Error recovery: try/catch over runtime errors, thrown values and catchable failures.
+fn run_throwing(kind) {
+    if kind == 1 { throw 42 }
+    if kind == 2 { throw #{ code: 7, msg: "bad-input" } }
+    if kind == 3 { throw "text-error" }
+    "no throw"
+}
+let out = []
+out.push(try { 1 / 0 } catch (e) { "div0@" + e.line.to_string() + ":" + e.col.to_string() })
+out.push(try { [1, 2][9] } catch (e) { "oob" })
+out.push(try { #{ a: 1 }.missing } catch (e) { "nokey" })
+out.push(try { run_throwing(1) } catch (e) { "caught-int:${e}" })
+out.push(try { run_throwing(2) } catch (e) { "caught-map:${e.code}:${e.msg}" })
+out.push(try { run_throwing(3) } catch (e) { e })
+for line in out { print(line) }

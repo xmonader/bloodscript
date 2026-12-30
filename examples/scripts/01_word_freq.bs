@@ -1,0 +1,18 @@
+// Text processing: normalize text, count word frequencies and print sorted words.
+let raw = "The quick brown fox jumps over the lazy dog. The dog barks, and the fox runs!"
+let clean = raw.lower().replace(".", " ").replace(",", " ").replace("!", " ")
+let words = clean.split(" ")
+let counts = #{ }
+for w in words {
+    let t = w.trim()
+    if t.len() > 0 {
+        if t in counts {
+            counts[t] += 1
+        } else {
+            counts[t] = 1
+        }
+    }
+}
+for k, v in counts {
+    print("${k}: ${v}")
+}

@@ -1,0 +1,4 @@
+edit(kitten, sitting)=3
+edit(flaw, lawn)=2
+lcs(AGGTAB, GXTXAYB2)=4
+lcs(ABCABC, BCBA)=3

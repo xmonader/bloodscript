@@ -1,0 +1,5 @@
+code=0 ok=true
+lines=2
+HELLO
+WORLD
+second code=4 ok=false

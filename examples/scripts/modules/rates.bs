@@ -1,0 +1,2 @@
+const VAT = 0.2
+fn vat_rate() { VAT }

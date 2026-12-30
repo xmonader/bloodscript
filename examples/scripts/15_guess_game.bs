@@ -1,0 +1,24 @@
+// Text game: guess-the-number with stdin lines via input(); EOF safe.
+let secret = 42
+let tries = 0
+let won = false
+loop {
+    let raw = input()
+    if raw == () { break }
+    let line = raw.trim()
+    if line.len() == 0 { continue }
+    tries += 1
+    let guess = try { line.parse_int() } catch (e) { -1 }
+    if guess == secret {
+        print("Correct! Guessed ${secret} in ${tries} tries.")
+        won = true
+        break
+    } else if guess < secret {
+        print("Try higher")
+    } else {
+        print("Try lower")
+    }
+}
+if !won {
+    print("Game over without guess (tries=${tries})")
+}

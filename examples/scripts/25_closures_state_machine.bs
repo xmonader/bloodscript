@@ -1,0 +1,25 @@
+// Closures: factories, closures stored in arrays/maps and passed through higher-order calls.
+fn make_adder(n) {
+    { x => x + n }
+}
+let adders = []
+for k in [10, 20, 30] {
+    adders.push(make_adder(k))
+}
+let vals = [1, 2, 3]
+let res = []
+for i in 0..adders.len() {
+    let f = adders[i]
+    res.push(f(vals[i]))
+}
+print("adder results=${res}")
+let compose = { f, g => { x => f(g(x)) } }
+let inc = { x => x + 1 }
+let sq = { x => x * x }
+let h = compose(sq, inc)
+print("compose sq(inc(4)) = ${h(4)}")
+let handlers = #{
+    inc: { x => x + 1 },
+    double: { x => x * 2 },
+}
+print("map handlers: ${handlers.inc(5)} ${handlers["double"](5)}")

@@ -1,0 +1,45 @@
+// Simulation: Conway's Game of Life on a 10x10 grid, printing live counts per generation.
+fn count_live(grid, w, h) {
+    let sum = 0
+    for r in 0..h {
+        for c in 0..w {
+            sum += grid[r * w + c]
+        }
+    }
+    sum
+}
+fn next_grid(grid, w, h) {
+    let out = []
+    for r in 0..h {
+        for c in 0..w {
+            let n = 0
+            for dr in -1..=1 {
+                for dc in -1..=1 {
+                    if dr == 0 && dc == 0 { continue }
+                    let rr = r + dr
+                    let cc = c + dc
+                    if rr >= 0 && rr < h && cc >= 0 && cc < w {
+                        n += grid[rr * w + cc]
+                    }
+                }
+            }
+            let alive = grid[r * w + c]
+            if alive == 1 {
+                if n == 2 || n == 3 { out.push(1) } else { out.push(0) }
+            } else {
+                if n == 3 { out.push(1) } else { out.push(0) }
+            }
+        }
+    }
+    out
+}
+let w = 10
+let h = 10
+let g = []
+for i in 0..(w * h) { g.push(0) }
+let glider = [[1, 0], [2, 1], [0, 2], [1, 2], [2, 2]]
+for p in glider { g[p[1] * w + p[0]] = 1 }
+for gen in 0..=6 {
+    print("gen ${gen}: ${count_live(g, w, h)}")
+    g = next_grid(g, w, h)
+}

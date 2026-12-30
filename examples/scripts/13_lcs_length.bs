@@ -1,0 +1,42 @@
+// Dynamic programming: Levenshtein edit distance and LCS length.
+fn levenshtein(a, b) {
+    let m = b.len()
+    let prev = []
+    let cur = []
+    for j in 0..=m { prev.push(j); cur.push(0) }
+    for i in 1..=a.len() {
+        cur[0] = i
+        for j in 1..=m {
+            let cost = if a[i - 1] == b[j - 1] { 0 } else { 1 }
+            let del = prev[j] + 1
+            let ins = cur[j - 1] + 1
+            let sub = prev[j - 1] + cost
+            cur[j] = if del < ins { if del < sub { del } else { sub } } else { if ins < sub { ins } else { sub } }
+        }
+        for j in 0..=m { prev[j] = cur[j] }
+    }
+    prev[m]
+}
+fn lcs_len(a, b) {
+    let m = b.len()
+    let dp = []
+    for i in 0..=a.len() {
+        let row = []
+        for j in 0..=m { row.push(0) }
+        dp.push(row)
+    }
+    for i in 1..=a.len() {
+        for j in 1..=m {
+            if a[i - 1] == b[j - 1] {
+                dp[i][j] = dp[i - 1][j - 1] + 1
+            } else {
+                dp[i][j] = if dp[i - 1][j] > dp[i][j - 1] { dp[i - 1][j] } else { dp[i][j - 1] }
+            }
+        }
+    }
+    dp[a.len()][m]
+}
+print("edit(kitten, sitting)=${levenshtein("kitten", "sitting")}")
+print("edit(flaw, lawn)=${levenshtein("flaw", "lawn")}")
+print("lcs(AGGTAB, GXTXAYB2)=${lcs_len("AGGTAB", "GXTXAYB2")}")
+print("lcs(ABCABC, BCBA)=${lcs_len("ABCABC", "BCBA")}")

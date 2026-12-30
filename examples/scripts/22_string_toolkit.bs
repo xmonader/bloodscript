@@ -1,0 +1,14 @@
+// String toolkit: trim, case, split/join, pad, slice, chars, replace and parse.
+let header = "  Inventory Report  ".trim().upper()
+print(header)
+let cols = ["Item".pad_right(10), "Qty".pad_left(5)].join(" ")
+print(cols)
+let data = ["apples, 12", "bananas, 5", "cherries, 40"]
+for row in data {
+    let p = row.split(",")
+    let name = p[0].trim().pad_right(10)
+    let qty = p[1].trim().parse_int()
+    print(name + qty.to_string().pad_left(5))
+}
+let motto = "sunny day"
+print(motto.slice(0, 5).replace("un", "a") + " / " + motto.chars().len().to_string())

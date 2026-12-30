@@ -30,7 +30,7 @@ run_job() {
     return 0
 }
 
-echo "== wave 1: parallel check, lint, tests, fuzz and seed sweeps, hostile smoke, CLI integration =="
+echo "== wave 1: parallel check, lint, tests, fuzz and seed sweeps, hostile smoke, CLI integration, 30 golden examples =="
 run_job check blood check &
 P1=$!
 run_job lint blood lint &
@@ -45,11 +45,13 @@ run_job hostile bash -c "blood build bloodscript_cli.main -o .work/bs-check && p
 P6=$!
 run_job cli_it bash -c "blood build bloodscript_cli.main -o .work/bs-cli-check && python3 scripts/cli_integration.py .work/bs-cli-check" &
 P7=$!
+run_job examples bash -c "blood build bloodscript_cli.main -o .work/bs-examples-check && python3 scripts/verify_examples.py .work/bs-examples-check" &
+P8=$!
 
 FAIL=0
-wait $P1 $P2 $P3 $P4 $P5 $P6 $P7 2>/dev/null || true
+wait $P1 $P2 $P3 $P4 $P5 $P6 $P7 $P8 2>/dev/null || true
 
-for job in check lint test fuzz seeds hostile cli_it; do
+for job in check lint test fuzz seeds hostile cli_it examples; do
     rc=1
     if [ -f "$LOG/$job.rc" ]; then rc="$(cat "$LOG/$job.rc")"; fi
     echo "-- $job (exit $rc) --"

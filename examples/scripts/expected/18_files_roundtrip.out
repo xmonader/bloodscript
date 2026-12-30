@@ -1,0 +1,8 @@
+exists=true
+alpha
+beta
+gamma
+
+lines=3
+dir_contains=true
+exists_after=false

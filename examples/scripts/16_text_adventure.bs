@@ -1,0 +1,46 @@
+// Text game: tiny adventure driven by commands from stdin via input().
+let rooms = #{
+    hall: #{ desc: "A dusty hall.", north: "vault", east: "library" },
+    library: #{ desc: "Rows of old books.", west: "hall", key_here: 1 },
+    vault: #{ desc: "The treasure vault.", south: "hall" },
+}
+let room = "hall"
+let has_key = false
+let moves = 0
+loop {
+    let raw = input()
+    if raw == () { break }
+    let cmd = raw.trim()
+    if cmd == "quit" { break }
+    moves += 1
+    let parts = cmd.split(" ")
+    if parts[0] == "look" {
+        print("Room: ${room} - ${rooms[room].desc}")
+    } else if parts[0] == "take" {
+        if room == "library" && !has_key {
+            has_key = true
+            print("You pick up the brass key.")
+        } else {
+            print("Nothing to take here.")
+        }
+    } else if parts[0] == "go" {
+        let dir = parts[1]
+        if dir in rooms[room] {
+            room = rooms[room][dir]
+            print("Moved to ${room}.")
+            if room == "vault" {
+                if has_key {
+                    print("Unlocked the vault with the key. You win in ${moves} moves!")
+                    break
+                } else {
+                    print("A locked chest blocks the vault; you need a key.")
+                    room = "hall"
+                }
+            }
+        } else {
+            print("No exit that way.")
+        }
+    } else {
+        print("Unknown command.")
+    }
+}

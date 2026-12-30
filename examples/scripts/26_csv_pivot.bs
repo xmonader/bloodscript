@@ -1,0 +1,23 @@
+// CSV pivot report: cross-tab totals by product and region from CSV text.
+let csv = `product,region,amount
+pen,east,10
+pen,west,15
+mug,east,20
+mug,west,5
+pen,east,3`
+let lines = csv.lines()
+let grid = #{ }
+for row in lines.slice(1, lines.len()) {
+    let f = row.split(",")
+    let prod = f[0]
+    let reg = f[1]
+    let amt = f[2].parse_int()
+    if !(prod in grid) { grid[prod] = #{ } }
+    if reg in grid[prod] { grid[prod][reg] += amt } else { grid[prod][reg] = amt }
+}
+print("product  east west total")
+for p in grid.keys() {
+    let e = if "east" in grid[p] { grid[p]["east"] } else { 0 }
+    let w = if "west" in grid[p] { grid[p]["west"] } else { 0 }
+    print(p.pad_right(9) + e.to_string().pad_left(4) + w.to_string().pad_left(5) + (e + w).to_string().pad_left(6))
+}

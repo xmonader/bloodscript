@@ -1,0 +1,13 @@
+unit
+bool:true
+bool:false
+zero-or-one
+zero-or-one
+small-neg
+digit
+even-2d
+odd-2d
+pet
+hundred
+other
+other

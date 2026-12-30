@@ -1,0 +1,3 @@
+{"db":{"host":"localhost","opts":{"pool":5,"ssl":true},"port":6432},"debug":true}
+6432
+true

@@ -1,0 +1,39 @@
+// Graph: unweighted shortest path with BFS over an adjacency map.
+let adj = #{
+    A: ["B", "C"],
+    B: ["D", "E"],
+    C: ["F"],
+    D: [],
+    E: ["F"],
+    F: ["G"],
+    G: []
+}
+let start = "A"
+let dist = #{ }
+let prev = #{ }
+dist[start] = 0
+let q = [start]
+let qi = 0
+while qi < q.len() {
+    let u = q[qi]
+    qi += 1
+    for v in adj[u] {
+        if !(v in dist) {
+            dist[v] = dist[u] + 1
+            prev[v] = u
+            q.push(v)
+        }
+    }
+}
+for k in dist.keys() {
+    print("${k}: ${dist[k]}")
+}
+let target = "G"
+let path = [target]
+let cur = target
+while cur != start {
+    cur = prev[cur]
+    path.push(cur)
+}
+let rev = path.reverse()
+print("path: " + rev.join(" -> "))

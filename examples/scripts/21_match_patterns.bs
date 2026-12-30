@@ -1,0 +1,20 @@
+// Match expressions: literal, OR, range, binding, unit and guard patterns over mixed values.
+fn classify(v) {
+    match v {
+        () => "unit"
+        true => "bool:true"
+        false => "bool:false"
+        0 | 1 => "zero-or-one"
+        -10..=-1 => "small-neg"
+        2..=9 => "digit"
+        10..=99 => {
+            if v % 2 == 0 { "even-2d" } else { "odd-2d" }
+        }
+        "cat" | "dog" => "pet"
+        x if x == 100 => "hundred"
+        n => "other"
+    }
+}
+for v in [(), true, false, 0, 1, -5, 7, 20, 21, "cat", 100, 999, "bird"] {
+    print(classify(v))
+}

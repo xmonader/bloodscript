@@ -1,0 +1,19 @@
+// Deep merge of JSON configuration maps with nested defaults.
+fn deep_merge(a, b) {
+    let out = a
+    for k, v in b {
+        if k in out && out[k].type_of() == "map" && v.type_of() == "map" {
+            out[k] = deep_merge(out[k], v)
+        } else {
+            out[k] = v
+        }
+    }
+    out
+}
+const DEFAULTS_JSON = "{\"db\":{\"host\":\"localhost\",\"port\":5432,\"opts\":{\"ssl\":false,\"pool\":5}},\"debug\":false}"
+let overrides = json_parse("{\"db\":{\"port\":6432,\"opts\":{\"ssl\":true}},\"debug\":true}")
+let base_cfg = json_parse(DEFAULTS_JSON)
+let merged = deep_merge(base_cfg, overrides)
+print(json_stringify(merged))
+print(merged["db"]["port"])
+print(merged["db"]["opts"]["ssl"])

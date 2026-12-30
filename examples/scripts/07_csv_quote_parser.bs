@@ -1,0 +1,38 @@
+// Parser: RFC-style quoted CSV fields with escaped quotes and embedded commas.
+fn parse_csv_line(line) {
+    let fields = []
+    let cur = ""
+    let in_q = false
+    let i = 0
+    while i < line.len() {
+        let c = line[i]
+        if in_q {
+            if c == "\"" {
+                if i + 1 < line.len() && line[i + 1] == "\"" {
+                    cur += "\""
+                    i += 2
+                    continue
+                }
+                in_q = false
+            } else {
+                cur += c
+            }
+        } else if c == "\"" {
+            in_q = true
+        } else if c == "," {
+            fields.push(cur)
+            cur = ""
+        } else {
+            cur += c
+        }
+        i += 1
+    }
+    fields.push(cur)
+    fields
+}
+let sample = "\"Smith, John\",42,\"He said \"\"hi\"\"\",plain"
+let f = parse_csv_line(sample)
+print(f.len())
+for item in f {
+    print("[" + item + "]")
+}

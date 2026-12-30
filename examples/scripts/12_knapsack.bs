@@ -1,0 +1,34 @@
+// Dynamic programming: 0/1 knapsack value and item reconstruction.
+fn solve_knapsack(weights, values, cap) {
+    let n = weights.len()
+    let dp = []
+    for i in 0..=n {
+        let row = []
+        for w in 0..=cap { row.push(0) }
+        dp.push(row)
+    }
+    for i in 1..=n {
+        let wt = weights[i - 1]
+        let v = values[i - 1]
+        for w in 0..=cap {
+            dp[i][w] = dp[i - 1][w]
+            if w >= wt && dp[i - 1][w - wt] + v > dp[i][w] {
+                dp[i][w] = dp[i - 1][w - wt] + v
+            }
+        }
+    }
+    let chosen = []
+    let w = cap
+    for i_rev in 1..=n {
+        let i = n - i_rev + 1
+        if dp[i][w] != dp[i - 1][w] {
+            chosen.push(i - 1)
+            w -= weights[i - 1]
+        }
+    }
+    [dp[n][cap], chosen.reverse()]
+}
+let res = solve_knapsack([2, 3, 4, 5], [3, 4, 5, 6], 5)
+print("max_value=${res[0]} items=${res[1]}")
+let res2 = solve_knapsack([1, 3, 4, 5], [15, 20, 30, 50], 10)
+print("max_value=${res2[0]} items=${res2[1]}")

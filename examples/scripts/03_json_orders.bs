@@ -1,0 +1,14 @@
+// JSON report: parse orders JSON, aggregate by status and emit compact JSON summary.
+let input_json = "{\"orders\":[{\"id\":1,\"status\":\"paid\",\"total\":120.0},{\"id\":2,\"status\":\"new\",\"total\":45.5},{\"id\":3,\"status\":\"paid\",\"total\":80.0},{\"id\":4,\"status\":\"void\",\"total\":10.0}]}"
+let doc = json_parse(input_json)
+let by_status = #{ }
+for o in doc["orders"] {
+    let st = o["status"]
+    if st in by_status {
+        by_status[st] += o["total"]
+    } else {
+        by_status[st] = o["total"]
+    }
+}
+print(json_stringify(by_status))
+print(json_stringify(by_status) == json_stringify(json_parse(json_stringify(by_status))))

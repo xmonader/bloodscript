@@ -1,0 +1,22 @@
+// CSV report: parse sales rows and sum revenue by department.
+let csv = "name,dept,qty,price\nana,books,3,10\nbob,food,5,4\ncid,books,2,15\ndee,food,2,6\neve,toys,4,8"
+let lines = csv.lines()
+let dept_totals = #{ }
+let grand = 0
+for row in lines.slice(1, lines.len()) {
+    let f = row.split(",")
+    let qty = f[2].parse_int()
+    let price = f[3].parse_int()
+    let rev = qty * price
+    let dept = f[1]
+    if dept in dept_totals {
+        dept_totals[dept] += rev
+    } else {
+        dept_totals[dept] = rev
+    }
+    grand += rev
+}
+for k, v in dept_totals {
+    print(k.pad_right(8) + "= " + format(v, 0).pad_left(4))
+}
+print("total: " + grand.to_string())

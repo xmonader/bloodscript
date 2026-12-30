@@ -1,0 +1,41 @@
+// Dates: convert civil dates to epoch days and back, compute weekday and date offsets.
+fn floor_div(a, b) {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
+}
+fn days_from_civil(y, m, d) {
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = floor_div(yy, 400)
+    let yoe = yy - era * 400
+    let mp = m + if m > 2 { -3 } else { 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + floor_div(yoe, 4) - floor_div(yoe, 100) + doy
+    era * 146097 + doe - 719468
+}
+fn civil_from_days(z) {
+    let zz = z + 719468
+    let era = floor_div(zz, 146097)
+    let doe = zz - era * 146097
+    let yoe = doe / 365
+    while 365 * yoe + yoe / 4 - yoe / 100 > doe { yoe -= 1 }
+    while 365 * (yoe + 1) + (yoe + 1) / 4 - (yoe + 1) / 100 <= doe { yoe += 1 }
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + floor_div(yoe, 4) - floor_div(yoe, 100))
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yy = if m <= 2 { y + 1 } else { y }
+    [yy, m, d]
+}
+fn pad2(n) { n.to_string().pad_left(2, "0") }
+fn iso_of_days(z) {
+    let c = civil_from_days(z)
+    "${c[0]}-${pad2(c[1])}-${pad2(c[2])}"
+}
+let names = ["Thursday", "Friday", "Saturday", "Sunday", "Monday", "Tuesday", "Wednesday"]
+for d in [[2024, 2, 28], [2024, 2, 29], [2024, 3, 1], [1970, 1, 1], [1969, 12, 31], [2000, 1, 1]] {
+    let z = days_from_civil(d[0], d[1], d[2])
+    let wd = names[((z % 7) + 7) % 7]
+    print("${d[0]}-${d[1]}-${d[2]} -> days=${z} weekday=${wd} iso_plus40=${iso_of_days(z + 40)}")
+}

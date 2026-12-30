@@ -1,0 +1,10 @@
+// Processes: run shell commands and inspect stdout, exit code and ok flag.
+let r = run("printf 'hello\nworld\n'")
+let lines = r.stdout.lines()
+print("code=" + r.code.to_string() + " ok=" + r.ok.to_string())
+print("lines=" + lines.len().to_string())
+for line in lines {
+    print(line.upper())
+}
+let r2 = run("exit 4")
+print("second code=" + r2.code.to_string() + " ok=" + r2.ok.to_string())

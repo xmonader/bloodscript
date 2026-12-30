@@ -1,0 +1,32 @@
+// Graph: weighted shortest paths with Dijkstra's algorithm.
+let weights = #{
+    A: #{ B: 4, C: 1 },
+    B: #{ C: 2, D: 5 },
+    C: #{ D: 8, E: 10 },
+    D: #{ E: 2 },
+    E: #{ F: 3 },
+    F: #{ },
+}
+let dist = #{ }
+let done = #{ }
+for k in weights.keys() { dist[k] = 1000000 }
+dist["A"] = 0
+for step in 0..6 {
+    let best = ""
+    let best_d = 1000001
+    for k in weights.keys() {
+        if !(k in done) && dist[k] < best_d {
+            best = k
+            best_d = dist[k]
+        }
+    }
+    if best == "" { break }
+    done[best] = true
+    for nb, w in weights[best] {
+        let alt = dist[best] + w
+        if alt < dist[nb] { dist[nb] = alt }
+    }
+}
+for k in dist.keys() {
+    print("${k}=${dist[k]}")
+}

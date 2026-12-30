@@ -1,0 +1,23 @@
+// Bitwise operators, hex/binary/underscore literals and labelled break search.
+const MASK_A = 0x0F
+const MASK_B = 0b1010
+let flags = MASK_A | (MASK_B << 4)
+flags = flags & ~0x03
+flags ^= 0x20
+print("flags=${flags} pop_mask=${flags & 0xff} shr=${flags >> 2}")
+let lo = 1_000
+let hi = 1_000_000
+print("range_ok=${lo < hi}")
+
+let found_r = -1
+let found_c = -1
+'grid: for r in 0..5 {
+    for c in 0..5 {
+        if r * 5 + c == 13 {
+            found_r = r
+            found_c = c
+            break 'grid
+        }
+    }
+}
+print("found at (${found_r}, ${found_c})")

@@ -1,0 +1,13 @@
+// Recursion: Towers of Hanoi move list generated recursively with array concatenation.
+fn hanoi(n, src, dst, aux) {
+    if n == 0 { return [] }
+    let moves1 = hanoi(n - 1, src, aux, dst)
+    let own = src + "->" + dst
+    let tail = hanoi(n - 1, aux, dst, src)
+    moves1.concat([own]).concat(tail)
+}
+let m3 = hanoi(3, "A", "C", "B")
+print("n=3 count=${m3.len()}")
+for step in m3 { print(step) }
+let m4 = hanoi(4, "A", "C", "B")
+print("n=4 count=${m4.len()} first=${m4.first()} last=${m4.last()}")
