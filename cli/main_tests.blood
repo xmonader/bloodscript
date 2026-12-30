@@ -80,3 +80,21 @@ fn exec_steps_err(src: str, ms: Option<u64>) -> str {
     let _ = execute_steps(src, ms) catch { e => return e.msg }
     "no error"
 }
+
+test "cli has no default step limit larger bounded memory and max-memory flag" {
+    assert bloodscript.Limits.default().max_steps == 1_000_000
+    let big_loop = "let t = 0\nfor i in 0..200000 { t += i }\nt"
+    assert bloodscript.val_eq(execute(big_loop)?, bloodscript.Val.Int(19_999_900_000))
+
+    let o = parse_options(["--max-memory", "50000", "-e", "1+1"])?
+    assert o.max_memory is .Some(50_000) && o.max_steps is .None
+    assert opts_err_msg(["--max-memory", "bad"]) == "usage: --max-memory expects a non-negative integer"
+
+    assert exec_mem_err() == "memory limit exceeded"
+    assert bloodscript.val_eq(execute_opts(big_loop, .None, .Some(10_000_000))?, bloodscript.Val.Int(19_999_900_000))
+}
+
+fn exec_mem_err() -> str {
+    let _ = execute_opts("let a = []\nloop { a.push(1) }", .None, .Some(50_000)) catch { e => return e.msg }
+    "no error"
+}

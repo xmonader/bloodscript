@@ -16,8 +16,10 @@ const HP_FINISH: u64 = 2
 
 const PH_START: u64 = 0
 const PH_WAIT_ELEM: u64 = 1
-const PH_SORT_INNER: u64 = 2
-const PH_SORT_WAIT: u64 = 3
+const PH_MERGE_PASS: u64 = 2
+const PH_MERGE_BLOCK: u64 = 3
+const PH_MERGE_STEP: u64 = 4
+const PH_MERGE_WAIT: u64 = 5
 
 pub struct HofState {
     pub kind: u64,
@@ -30,6 +32,9 @@ pub struct HofState {
     pub j: u64,
     pub phase: u64,
     pub span: Span,
+    pub width: u64 = 1,
+    pub r: u64 = 0,
+    pub k: u64 = 0,
 }
 
 pub struct HofPlan {
@@ -108,8 +113,9 @@ fn build_hof_state(mut vm: Vm, kind: u64, move recv: Val, move args: Vec<Val>, s
             fail hof_err("wrong arity for callback: expected ${want}, got ${arity}", sp)
         }
     }
-    let idx_init: u64 = if kind == H_SORT || kind == H_SORT_BY { 1 } else { 0 }
-    let hs = HofState { kind: kind, cb: cb_v, items: items, out: [], acc: init_v, pivot: Val.Unit, idx: idx_init, j: 0, phase: PH_START, span: sp }
+    let is_sort = kind == H_SORT || kind == H_SORT_BY
+    let init_phase = if is_sort { PH_MERGE_PASS } else { PH_START }
+    let hs = HofState { kind: kind, cb: cb_v, items: items, out: [], acc: init_v, pivot: Val.Unit, idx: 0, j: 0, phase: init_phase, span: sp, width: 1, r: 0, k: 0 }
     let m = hof_state_mem(mut vm, hs)
     (hs, m)
 }
@@ -173,21 +179,67 @@ fn sort_val_cmp(a: Val, b: Val, sp: Span) -> i64 fails { ScriptError } {
     fail hof_err("sort elements must be mutually comparable", sp)
 }
 
-fn apply_sort_insert(mut vm: Vm, mut hs: HofState) -> HofPlan fails { ScriptError } {
-    let sp = hs.span
-    if hs.idx >= hs.items.len() || hs.j > hs.idx {
-        fail hof_err("sort index state error", sp)
-    }
-    let shifts = hs.idx - hs.j
-    charge_steps(mut vm, 2 + shifts * 4, sp)?
-    let removed = hs.items.remove(hs.idx) catch { std.NotFound {} => fail hof_err("sort remove failed", sp) }
-    hs.items.insert(hs.j, removed) catch { std.NotFound {} => fail hof_err("sort insert failed", sp) }
-    hof_set_val(mut vm, mut hs.pivot, Val.Unit, sp)?
-    hs.idx += 1
-    hs.phase = PH_START
-    HofPlan { act: HP_PUT, args: [], result: Val.Unit }
+fn hof_vec_items_mem_sat(items: [Val]) -> u64 {
+    let t: u64 = 0
+    for i in 0..items.len() { t += val_mem(items[i]) }
+    t
 }
 
+fn run_bounds(n: u64, lo: u64, w: u64) -> (u64, u64) {
+    if lo >= n { return (n, n) }
+    let mid = if w > n - lo { n } else { lo + w }
+    let hi = if w > n - mid { n } else { mid + w }
+    (mid, hi)
+}
+
+fn merge_pass_finish(mut vm: Vm, mut hs: HofState) {
+    let old_items = std.mem.replace(mut hs.items, [])
+    release_mem(mut vm, hof_vec_items_mem(old_items))
+    hs.items = std.mem.replace(mut hs.out, [])
+}
+
+fn merge_native_pass(mut vm: Vm, mut hs: HofState, w: u64, sp: Span) fails { ScriptError } {
+    let n = hs.items.len()
+    let lo: u64 = 0
+    while lo < n {
+        let (mid, hi) = run_bounds(n, lo, w)
+        let l: u64 = lo
+        let r: u64 = mid
+        while l < mid && r < hi {
+            charge_steps(mut vm, 3, sp)?
+            let c = sort_val_cmp(hs.items[l], hs.items[r], sp)?
+            if c <= 0 {
+                let ic = clone_budget(mut vm, hs.items[l], sp)?
+                hof_push_out(mut vm, mut hs.out, move ic, sp)?
+                l += 1
+            } else {
+                let ic = clone_budget(mut vm, hs.items[r], sp)?
+                hof_push_out(mut vm, mut hs.out, move ic, sp)?
+                r += 1
+            }
+        }
+        while l < mid {
+            charge_steps(mut vm, 1, sp)?
+            let ic = clone_budget(mut vm, hs.items[l], sp)?
+            hof_push_out(mut vm, mut hs.out, move ic, sp)?
+            l += 1
+        }
+        while r < hi {
+            charge_steps(mut vm, 1, sp)?
+            let ic = clone_budget(mut vm, hs.items[r], sp)?
+            hof_push_out(mut vm, mut hs.out, move ic, sp)?
+            r += 1
+        }
+        lo = hi
+    }
+}
+
+fn hof_push_clone_to_out(mut vm: Vm, mut hs: HofState, src_idx: u64, sp: Span) fails { ScriptError } {
+    if src_idx >= hs.items.len() { fail hof_err("sort index out of range", sp) }
+    let ic = clone_budget(mut vm, hs.items[src_idx], sp)?
+    hof_push_out(mut vm, mut hs.out, move ic, sp)?
+    charge_steps(mut vm, 1, sp)?
+}
 
 fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPlan fails { ScriptError } {
     let sp = hs.span
@@ -233,50 +285,82 @@ fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPl
     }
 
     if kind == H_SORT || kind == H_SORT_BY {
-        if hs.phase == PH_START {
-            if hs.idx >= hs.items.len() {
+        if hs.phase == PH_MERGE_PASS {
+            if hs.width >= hs.items.len() || hs.items.len() <= 1 {
                 release_mem(mut vm, hof_vec_items_mem(hs.items))
                 let sorted_items = std.mem.replace(mut hs.items, [])
                 return HofPlan { result: Val.Arr(sorted_items), act: HP_FINISH, args: [] }
             }
-            let pc = clone_budget(mut vm, hs.items[hs.idx], sp)?
-            hof_set_val(mut vm, mut hs.pivot, move pc, sp)?
-            hs.j = hs.idx
-            hs.phase = PH_SORT_INNER
+            let w = hs.width
+            if kind == H_SORT {
+                let w2 = if w > hs.items.len() { hs.items.len() } else { w * 2 }
+                merge_native_pass(mut vm, mut hs, w, sp)?
+                merge_pass_finish(mut vm, mut hs)
+                hs.width = if w2 > hs.items.len() { hs.items.len() } else { w2 }
+                return HofPlan { act: HP_PUT, args: [], result: Val.Unit }
+            }
+            hs.idx = 0
+            hs.phase = PH_MERGE_BLOCK
             return HofPlan { act: HP_PUT, args: [], result: Val.Unit }
         }
-        if hs.phase == PH_SORT_INNER {
-            if hs.idx >= hs.items.len() || hs.j > hs.idx { fail hof_err("sort index state error", sp) }
-            if hs.j == 0 { return apply_sort_insert(mut vm, mut hs)? }
-            let jm = hs.j - 1
-            if hs.kind == H_SORT_BY {
-                if jm >= hs.items.len() { fail hof_err("sort index state error", sp) }
-                let a1 = clone_budget(mut vm, hs.items[jm], sp)?
-                let a2 = clone_budget(mut vm, hs.pivot, sp)?
-                hs.phase = PH_SORT_WAIT
-                return HofPlan { act: HP_CALL, args: [a1, a2], result: Val.Unit }
+        if hs.phase == PH_MERGE_BLOCK {
+            let n = hs.items.len()
+            if hs.idx >= n {
+                merge_pass_finish(mut vm, mut hs)
+                hs.width = if hs.width >= n { n } else { hs.width * 2 }
+                hs.phase = PH_MERGE_PASS
+                return HofPlan { act: HP_PUT, args: [], result: Val.Unit }
             }
-            if jm < hs.items.len() {
-                let cmp_cost = 1 + (val_mem(hs.items[jm]) + val_mem(hs.pivot)) / 64
-                charge_steps(mut vm, cmp_cost, sp)?
-                let c = sort_val_cmp(hs.items[jm], hs.pivot, sp)?
-                if c > 0 {
-                    hs.j -= 1
-                    hs.phase = PH_SORT_INNER
-                    return HofPlan { act: HP_PUT, args: [], result: Val.Unit }
-                }
-            }
-            return apply_sort_insert(mut vm, mut hs)?
+            let (mid, hi) = run_bounds(n, hs.idx, hs.width)
+            hs.j = hs.idx
+            hs.r = mid
+            hs.k = 0
+            let _ = (mid, hi)
+            hs.phase = PH_MERGE_STEP
+            return HofPlan { act: HP_PUT, args: [], result: Val.Unit }
         }
-        if hs.phase == PH_SORT_WAIT {
+        if hs.phase == PH_MERGE_STEP {
+            let n = hs.items.len()
+            let (mid, hi) = run_bounds(n, hs.idx, hs.width)
+            let block_len = hi - hs.idx
+            if hs.k >= block_len {
+                hs.idx = hi
+                hs.phase = PH_MERGE_BLOCK
+                return HofPlan { act: HP_PUT, args: [], result: Val.Unit }
+            }
+            if hs.j >= mid {
+                hof_push_clone_to_out(mut vm, mut hs, hs.r, sp)?
+                hs.r += 1
+                hs.k += 1
+                return HofPlan { act: HP_PUT, args: [], result: Val.Unit }
+            }
+            if hs.r >= hi {
+                hof_push_clone_to_out(mut vm, mut hs, hs.j, sp)?
+                hs.j += 1
+                hs.k += 1
+                return HofPlan { act: HP_PUT, args: [], result: Val.Unit }
+            }
+            if hs.j >= hs.items.len() || hs.r >= hs.items.len() { fail hof_err("sort index state error", sp) }
+            let a1 = clone_budget(mut vm, hs.items[hs.j], sp)?
+            let b1 = clone_budget(mut vm, hs.items[hs.r], sp)?
+            charge_steps(mut vm, 2, sp)?
+            hs.phase = PH_MERGE_WAIT
+            return HofPlan { act: HP_CALL, args: [a1, b1], result: Val.Unit }
+        }
+        if hs.phase == PH_MERGE_WAIT {
             let v = pop_val(mut vm, sp)?
+            if !(v is .Int(_)) { fail hof_err("sort_by comparator must return an integer", sp) }
             if v is .Int(c) {
-                if c > 0 && hs.j > 0 {
-                    hs.j -= 1
-                    hs.phase = PH_SORT_INNER
-                    return HofPlan { act: HP_PUT, args: [], result: Val.Unit }
+                if c <= 0 {
+                    hof_push_clone_to_out(mut vm, mut hs, hs.j, sp)?
+                    hs.j += 1
+                } else {
+                    hof_push_clone_to_out(mut vm, mut hs, hs.r, sp)?
+                    hs.r += 1
                 }
-                return apply_sort_insert(mut vm, mut hs)?
+                hs.k += 1
+                hs.phase = PH_MERGE_STEP
+                return HofPlan { act: HP_PUT, args: [], result: Val.Unit }
             }
             fail hof_err("sort_by comparator must return an integer", sp)
         }

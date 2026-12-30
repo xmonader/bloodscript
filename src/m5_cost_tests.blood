@@ -1,0 +1,83 @@
+namespace bloodscript
+
+fn cost_steps(src: str, max_steps_cap: u64) -> (Val, u64) fails { ScriptError } {
+    let e = Engine.create<u64>()
+    let s = e.compile(src)?
+    let lim = e.limits
+    lim.max_steps = max_steps_cap
+    let h: u64 = 0
+    let (v, st) = e.run_with_stats(s, mut h, lim)?
+    (v, st.steps)
+}
+
+fn cost_steps_default(src: str) -> (Val, u64) fails { ScriptError } {
+    let e = Engine.create<u64>()
+    let s = e.compile(src)?
+    let h: u64 = 0
+    let (v, st) = e.run_with_stats(s, mut h, e.limits)?
+    (v, st.steps)
+}
+
+test "10,000 pushes cost O(1) per push and stay under 300k steps under default limits" {
+    let (_, s5k) = cost_steps_default("let a=[]\nfor i in 0..5000 { a.push(i) }\na.len()")?
+    let (_, s10k) = cost_steps_default("let a=[]\nfor i in 0..10000 { a.push(i) }\na.len()")?
+    assert s10k < 300_000
+    let (_, s1k) = cost_steps_default("let a=[]\nfor i in 0..1000 { a.push(i) }\na.len()")?
+    let (_, s2k) = cost_steps_default("let a=[]\nfor i in 0..2000 { a.push(i) }\na.len()")?
+    assert (s2k.to_f64() / s1k.to_f64()) <= 2.3
+    assert (s10k.to_f64() / s5k.to_f64()) <= 2.3
+
+    let (v, _) = cost_steps_default("let a=[]\nfor i in 0..10000 { a.push(i) }\na[9999]")?
+    assert val_eq(v, .Int(9_999))
+}
+
+test "10,000 distinct sorted-map inserts stay under 1,000,000 steps under default limits" {
+    let (_, st) = cost_steps_default("let m=#{}\nfor i in 0..10000 { m[\"k$$i\"] = i }\nm.len()")?
+    assert st < 1_000_000
+}
+
+test "map filter reduce and full for iteration over 10,000 stay under 300k and scale linearly" {
+    let b = "let a=[]\nfor i in 0.."
+    let suffix = " { a.push(i) }\n"
+    let ops: Vec<str> = [
+        "a.map({ x => x }).len()",
+        "a.filter({ x => true }).len()",
+        "a.reduce(0, { p, q => p + q })",
+        "let t = 0\nfor x in a { t += x }\nt",
+    ]
+    for op in ops {
+        let src5 = "${b}5000${suffix}${op}"
+        let src10 = "${b}10000${suffix}${op}"
+        let (v10, s10) = cost_steps_default(src10)?
+        let (_, s5) = cost_steps_default(src5)?
+        let _ = v10
+        assert s10 < 300_000
+        assert (s10.to_f64() / s5.to_f64()) <= 2.3
+    }
+}
+
+test "sort is O(n log n) in real charged steps and sorts reversed inputs" {
+    let src_rev = "let a=[]\nfor i in 0..10000 { a.push(10000 - i) }\na = a.sort()\na[0] * 100000 + a[9999]"
+    let (v, st) = cost_steps(src_rev, 50_000_000)?
+    assert val_eq(v, .Int(110_000))
+    assert st > 50_000 && st < 2_000_000
+    let rev2k = "let a=[]\nfor i in 0..2000 { a.push(2000 - i) }\na = a.sort()\na[0]"
+    let (_, s2) = cost_steps(rev2k, 50_000_000)?
+    assert st.to_f64() / s2.to_f64() >= 4.5
+}
+
+
+fn cost_elem_loop_delta(n_str: str) -> u64 fails { ScriptError } {
+    let base = "let a = []\nfor i in 0..${n_str} { a.push(i) }\nlet m = #{ k: 7 }\n"
+    let (_, s_base) = cost_steps(base, 20_000_000)?
+    let tail = "let t = 0\nfor k in 0..1000 {\n  a.push(k)\n  a.pop()\n  let x = a[5]\n  a[5] = k\n  let mk = m.k\n  let al = a.len()\n  t = x + mk + al\n}\nt"
+    let (_, s_with) = cost_steps("${base}${tail}", 20_000_000)?
+    s_with - s_base
+}
+
+test "element ops push pop index read write len map read cost O(1) steps independent of container size" {
+    let d1 = cost_elem_loop_delta("1000")?
+    let d8 = cost_elem_loop_delta("8000")?
+    assert d1 < 60_000
+    assert d8.to_f64() / d1.to_f64() <= 1.1
+}

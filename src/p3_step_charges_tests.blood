@@ -9,11 +9,27 @@ test "p3 array insert shift work is charged before doing it" {
 }
 
 test "p3 sorted map insert shift and key work charged" {
+    // Review pricing: O(log n) key search plus cheap per-moved-element shift (1 step per 64 moved).
+    let base_src = "let m=#{}\nfor i in 0..5000 { m[\"k$$i\"] = i }\n0"
+    let ins_tail = "for j in 0..40 { m.insert(\"extra_$$j\", j) }\n0"
+    let full_src = "let m=#{}\nfor i in 0..5000 { m[\"k$$i\"] = i }\n${ins_tail}"
+    let e_hi = Engine.create<TestHost>()
+    e_hi.limits.max_steps = 50_000_000
+    let base_script = e_hi.compile(base_src)?
+    let full_script = e_hi.compile(full_src)?
+    let h1 = TestHost { hits: 0, acc: 0 }
+    let (_, bst) = e_hi.run_with_stats(base_script, mut h1, e_hi.limits)?
+    let h2 = TestHost { hits: 0, acc: 0 }
+    let (_, fst) = e_hi.run_with_stats(full_script, mut h2, e_hi.limits)?
+    let ins_steps = fst.steps - bst.steps
+    assert ins_steps > 2_500
+    let budget = bst.steps + ins_steps / 2
+
     let e = Engine.create<TestHost>()
-    e.limits.max_steps = 50_000
-    let map_lit = build_big_map(300)
-    let err = run_err_on(e, "let m = #{ ${map_lit} }
-for i in 0..30 { m.insert(\"extra_$$i\", i) }")
+    e.limits.max_steps = budget
+    let hs = TestHost { hits: 0, acc: 0 }
+    let _ = e.run(base_script, mut hs)?
+    let err = run_err_on(e, full_src)
     assert err.msg == "step limit exceeded"
 }
 

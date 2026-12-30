@@ -69,11 +69,20 @@ fn step_span_at(steps: [PlaceStep], sidx: u64) -> Span {
     }
 }
 
-fn place_store_delta_at(root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val], new_v: Val, extra_steps: u64) -> (i64, u64) fails { ScriptError } {
+fn map_shift_insert_steps(n: u64) -> u64 {
+    let probes: u64 = 0
+    let span: u64 = 1
+    while span < n && probes < 64 {
+        span *= 2
+        probes += 1
+    }
+    probes / 4
+}
+
+fn place_store_delta_at(root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val], new_bytes: u64, extra_steps: u64) -> (i64, u64) fails { ScriptError } {
     if sidx >= steps.len() {
         let old_m = val_mem(root)
-        let new_m = val_mem(new_v)
-        return (new_m.to_i64() - old_m.to_i64(), extra_steps)
+        return (new_bytes.to_i64() - old_m.to_i64(), extra_steps)
     }
     let sp = step_span_at(steps, sidx)
     if sidx > 1024 { fail place_err("place path too deep", sp) }
@@ -83,7 +92,7 @@ fn place_store_delta_at(root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val
                 if dpos >= idx_vals.len() { fail place_err("index operand missing", sp) }
                 let u = step_index(idx_vals[dpos], sp)?
                 if u >= xs.len() { fail place_err("index out of range", sp) }
-                return place_store_delta_at(xs[u], steps, sidx + 1, idx_vals, new_v, extra_steps)?
+                return place_store_delta_at(xs[u], steps, sidx + 1, idx_vals, new_bytes, extra_steps)?
             }
             fail place_err("cannot assign field on array", sp)
         },
@@ -91,11 +100,11 @@ fn place_store_delta_at(root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val
             if steps[sidx] is .Field(key, _) {
                 let (idx, found) = map_search(fs, key)
                 if found && idx < fs.len() {
-                    return place_store_delta_at(fs[idx].val, steps, sidx + 1, idx_vals, new_v, extra_steps)?
+                    return place_store_delta_at(fs[idx].val, steps, sidx + 1, idx_vals, new_bytes, extra_steps)?
                 }
                 if sidx + 1 == steps.len() {
-                    let ins_work = 4 + fs.len() + key.len() / 16
-                    let add_m = val_mem(new_v) + key.len() + 24
+                    let ins_work = map_shift_insert_steps(fs.len()) + fs.len() / 64
+                    let add_m = new_bytes + key.len() + 24
                     return (add_m.to_i64(), extra_steps + ins_work)
                 }
                 fail place_err("missing key '$key'", sp)
@@ -104,11 +113,11 @@ fn place_store_delta_at(root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val
                 if dpos < idx_vals.len() && idx_vals[dpos] is .Text(ik) {
                     let (idx, found) = map_search(fs, ik)
                     if found && idx < fs.len() {
-                        return place_store_delta_at(fs[idx].val, steps, sidx + 1, idx_vals, new_v, extra_steps)?
+                        return place_store_delta_at(fs[idx].val, steps, sidx + 1, idx_vals, new_bytes, extra_steps)?
                     }
                     if sidx + 1 == steps.len() {
-                        let ins_work = 4 + fs.len() + ik.len() / 16
-                        let add_m = val_mem(new_v) + ik.len() + 24
+                        let ins_work = map_shift_insert_steps(fs.len()) + fs.len() / 64
+                        let add_m = new_bytes + ik.len() + 24
                         return (add_m.to_i64(), extra_steps + ins_work)
                     }
                     fail place_err("missing key '$ik'", sp)
@@ -120,8 +129,9 @@ fn place_store_delta_at(root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val
     }
 }
 
-pub fn place_store_delta(root: Val, steps: [PlaceStep], idx_vals: [Val], new_v: Val) -> (i64, u64) fails { ScriptError } {
-    place_store_delta_at(root, steps, 0, idx_vals, new_v, 0)?
+pub fn place_store_delta(root: Val, steps: [PlaceStep], idx_vals: [Val], new_v: Val, new_bytes: u64) -> (i64, u64) fails { ScriptError } {
+    let _ = new_v
+    place_store_delta_at(root, steps, 0, idx_vals, new_bytes, 0)?
 }
 
 fn apply_store(mut root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val], move new_v: Val) {

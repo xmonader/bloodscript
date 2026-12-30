@@ -1,0 +1,64 @@
+namespace bloodscript
+
+fn empty_script_for_audit() -> Script {
+    Script { code: [Instr { op: Op.ConstUnit, span: Span { line: 1, col: 1 } }, Instr { op: Op.Return, span: Span { line: 1, col: 1 } }], fns: [FnInfo { name: "<main>", arity: 0, n_slots: 0, start: 0, end: 2 }], places: [], native_fp: 0 }
+}
+
+test "memory accounting matches full recount on Done Failed and caught paths" {
+    let sources: Vec<str> = [
+        "let a=[]\nfor i in 0..200 { a.push(i) }\na.pop()\na[3]=1\na.len()",
+        "let m=#{}\nfor i in 0..300 { m[\"k$$i\"] = i }\nm.k5",
+        "let m=#{a: 1}\nfor i in 0..200 { m.insert(\"x$$i\", [i, i+1, i+2]) }\nm.keys().len()",
+        "let a=[]\nfor i in 0..300 { a.push(i) }\nlet b = a.map({ x => [x, x+1] })\nb[10][0]",
+        "[5,4,3,2,1].sort()\n[5,4,3,2,1].sort_by({a,b => b-a})\n[5,4,3,2,1].filter({x=>x>2}).reduce(0,{p,q=>p+q})",
+        "let a = [[1,2],[3,4]]\nfor i in 0..100 { a[0][1] += 2 }\na[0][1]",
+        "let f = { x => { y => x + y } }\nlet g = f(10)\ng(32)",
+        "fn fact(n) { if n < 2 { 1 } else { n * fact(n-1) } }\nfact(10)",
+        "try { let a = [1,2,3]\na.push(4)\n1 / 0 } catch (e) { e.message }",
+        "try { let a = [] \nfor i in 0..100 { a.push(i) }\nthrow a } catch (e) { e[50] }",
+        "try { loop { let b = [1,2,3]\nlet c = [b, b] } } catch (e) { 1 }",
+        "match [1,2] { _ => 42 }",
+        "let s = \"abcdef\"\nfor i in 0..50 { s = s + \"xyz\" }\ns.len()",
+        "let a = [1, 2]\nfor x in a { a.push(x) }\na.len()",
+        "let a = [3,1,2]\na.sort_by({x,y => if x > y { 1 } else { 0 - 1 }}).len()",
+    ]
+    let cap: u64 = 18_446_744_073_709_551_615
+    let lims: Vec<Limits> = []
+    let caps: Vec<u64> = [18_446_744_073_709_551_615, 500, 5_000]
+    let mcaps: Vec<u64> = [18_446_744_073_709_551_615, 2_000, 20_000]
+    for cap_step in caps {
+        for cap_mem in mcaps {
+            let l = Limits.default()
+            l.max_steps = cap_step
+            l.max_memory = cap_mem
+            lims.push(l)
+        }
+    }
+    for l0 in lims {
+        let l = l0
+        let _ = cap
+        for src in sources {
+            if l.max_steps > 10_000_000 && src.contains("loop {") { continue }
+            let e = Engine.create<u64>()
+            e.limits = l
+            match try e.compile(src) {
+                .Err(_) => (),
+                .Ok(script) => {
+                let vm = Vm.create(l, script)
+                loop {
+                    let out = vm.run(script)
+                    if out is .HostCall { break }
+                    assert vm.recount_mem() == vm.memory_used()
+                    if out is .Done {
+                        assert vm.memory_used() == 0
+                    }
+                    break
+                }
+                }
+            }
+        }
+    }
+    // also check compile-failure baseline zero VM
+    let z = Vm.create(Limits.default(), empty_script_for_audit())
+    assert z.recount_mem() == z.memory_used()
+}

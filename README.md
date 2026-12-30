@@ -37,7 +37,10 @@ Run the CLI directly:
 
 The CLI prints non-unit results to stdout, errors to stderr with line, column and a bounded call stack
 trace (`at NAME (line L, col C)`), and exits `0` on success, `1` on script/IO errors and `2` on bad CLI
-arguments. `--max-steps N` can appear before or after `-e` or the file path.
+arguments. `--max-steps N` and `--max-memory N` can appear before or after `-e` or the file path.
+Unlike the library default (`max_steps` 1,000,000, `max_memory` 64 MiB for untrusted scripts), the CLI
+defaults to **no step limit** (`max_steps = u64::MAX`) and a larger memory limit (256 MiB), because it runs
+the user's own scripts. Pass `--max-steps` to bound runaway CPU loops and `--max-memory` to tighten memory.
 
 ## Embedding
 

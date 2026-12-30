@@ -461,6 +461,49 @@ every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_dep
      not pull examples or CLI into consumers. Doc code blocks in `docs/embedding.md` are verified verbatim by
      extracting all 8 `blood` blocks into standalone package files and running `blood check` and `blood test`.
 
+11. Container memory byte cache and step-cost rules (round-4 Part 1):
+   - Design choice: keep `Val` variants unchanged (`Val.Arr(Vec<Val>)`, `Val.Obj(Vec<MapField>)`) so the public
+     host API is untouched, and cache each value's exact `val_mem` **inside the VM frame** in parallel arrays
+     `Frame.slot_bytes` (`slot_bytes[i] == val_mem(slots[i])`) and `Frame.stack_bytes`
+     (`stack_bytes[i] == val_mem(stack[i])`), maintained at every slot/stack write, move, push, pop and frame
+     creation (`store_slot_b`/`store_slot_accounted`, `push_val_known`/`push_val`/`pop_val_b` helpers).
+     `MakeArray`/`MakeMap` compute their container `val_mem` from cached operand byte sizes during their
+     existing O(n) pop pass (`64 + sum(elem bytes)` and `64 + sum(elem bytes + key.len + 24)`), so `val_mem`
+     is not recomputed over the container. In-place stores and place built-ins apply exact deltas (`dm` from
+     the path-leaf delta plan, `mdelta` from `run_builtin`) to both `mem_bytes` and `slot_bytes[root_slot]`
+     in O(1) without walking the root. On non-catchable limit failures mid-builtin, catches resync
+     `slot_bytes`/`mem_bytes` before re-failing so `Vm.recount_mem() == vm.memory_used()` on EVERY exit
+     (`Done` or `Failed`), and equals baseline `0` after `Done` on a fresh VM.
+   - Whole-container recursive `val_mem` now runs only at value birth for uncached arrivals (host values,
+     constants), at O(size) operations that already walk the value (clone pre-charge on big non-scalars,
+     equality, display, limits checks) or once at HOF build/finish/drop. No O(1) element operation walks a
+     container. Step charges match real work:
+     * O(1) steps & real work: local array `push` (direct-slot fast path for `arr.push(local_int)` plus
+       allocation-free non-cloning general path after `builtin_preflight` validates all non-limit errors
+       before taking the leaf; preflight failure restores `recv_leaf` via `place_store`), `pop` at end,
+       `a[i]` read/store, `m.k` read, `len`, slot loads/moves, for-loop steps. Large value copies (`vmem > 256`)
+       still charge `vmem/64 + 1` copy steps before cloning. Removed the old per-push receiver deep clone
+       (`run_arg = recv_leaf.clone()`) and `leaf_mem/64` step tax.
+     * Sorted-map insert (`m[k] = v` new key and `insert`): `O(log n)` key comparison (`probes/4` step charge in
+       addition to place work steps) plus cheap shift charge of `fs.len() / 64` steps (1 step per 64 moved
+       `MapField`s, matching prompt's example), pre-charged before `fields.insert`. Array `insert`/`remove`
+       keep `~1 step` per shifted `Val` (`4 + xs.len()`) because moving a `Val` slot is real O(n) work that
+       must stay bounded; `m.insert` builtin map branch uses `fs.len()/64` plus `key_search_cost`.
+     * HOF `map`/`filter`/`reduce` are O(n) charged steps (`map` of 10k ~57k steps, full loop with push setup
+       ~157k steps < 300k default). `sort` replaced O(n²) insertion sort with bottom-up merge sort: native
+       `sort` merges one pass per VM turn charging per-compare and per-move steps (`O(n log n)` real work and
+       steps; 10,000 reverse ints sort costs ~0.4M steps total including push build, fits default 1M), and
+       `sort_by` steps its merge per VM frame with comparator callbacks (`O(n log n)` comparisons and bounded
+       monotonic indices so inconsistent comparators still terminate). Both leave the input array unchanged.
+   - `Script` carries `consts` embedded; CLI defaults differ from library defaults on purpose: library
+     `Limits.default()` keeps `max_steps = 1_000_000` and `max_memory = 64 MiB` for untrusted code, whereas CLI
+     defaults to **no step limit** (`max_steps = u64::MAX`) and a larger bounded memory limit so runaway
+     memory bombs stop on `max_memory` and long legitimate scripts run unrestricted. CLI `--max-steps N` and
+     `--max-memory N` flags (anywhere on the command line) restrict a specific invocation. Consequently pure
+     CPU infinite loops under bare CLI run until interrupted or until `--max-steps` is passed; passing e.g.
+     `--max-steps 2000000` lets every review hostile script finish its setup (setup never trips the limit)
+     and stop its loop in a fraction of a second.
+
 ## Status
 
 ### Milestone 1 (walking skeleton): done, review defects fixed

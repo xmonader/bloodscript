@@ -66,21 +66,24 @@ pub fn builtin_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
         if recv is .Text(s) {
             if args.len() > 0 && args[0] is .Text(a) { return 2 + (s.len() + a.len()) / 32 }
         }
-        return 4
+        if args.len() > 0 && (args[0] is .Arr(_) || args[0] is .Obj(_) || args[0] is .Func(_)) {
+            return cost_add(2, val_mem(args[0]) / 32)
+        }
+        return 2
     }
     if id == B_INSERT {
-        if recv is .Arr(xs) { return cost_add(4, xs.len()) }
+        if recv is .Arr(xs) { return 4 + xs.len() }
         if recv is .Obj(fs) {
             let kl = if args.len() > 0 && args[0] is .Text(k) { k.len() } else { 0 }
-            return cost_add(cost_add(4, fs.len()), key_search_cost(kl, fs.len()))
+            return cost_add(cost_add(2, fs.len() / 64), key_search_cost(kl, fs.len()))
         }
-        return 4
+        return 2
     }
     if id == B_REMOVE {
-        if recv is .Arr(xs) { return cost_add(4, xs.len()) }
+        if recv is .Arr(xs) { return 4 + xs.len() }
         if recv is .Obj(fs) {
             let kl = if args.len() > 0 && args[0] is .Text(k) { k.len() } else { 0 }
-            return cost_add(cost_add(4, fs.len()), key_search_cost(kl, fs.len()))
+            return cost_add(cost_add(2, fs.len() / 64), key_search_cost(kl, fs.len()))
         }
         return 4
     }
@@ -307,3 +310,111 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
     fail b_err("unknown builtin function", sp)
 }
 
+fn pre_index_int(v: Val) -> Option<u64> {
+    if v is .Int(n) {
+        if n < 0 { return .None }
+        return .Some(n.to_u64())
+    }
+    .None
+}
+
+pub fn builtin_preflight(id: u64, recv: Val, args: [Val], sp: Span) -> Option<ScriptError> {
+
+    if id == B_LEN {
+        if !(recv is .Arr(_) || recv is .Obj(_) || recv is .Text(_)) { return .Some(pre_err(sp, "len() requires a string, array or map")) }
+        return .None
+    }
+    if id == B_TYPE_OF { return .None }
+    if id == B_TO_STRING { return .None }
+    if id == B_TO_INT {
+        if recv is .Int(_) { return .None }
+        if recv is .Float(f) {
+            if f.is_nan() || !f.is_finite() { return .Some(pre_err(sp, "to_int on NaN or infinity")) }
+            if f < -9223372036854775808.0 || f >= 9223372036854775808.0 { return .Some(pre_err(sp, "to_int out of i64 range")) }
+            return .None
+        }
+        return .Some(pre_err(sp, "to_int requires a number"))
+    }
+    if id == B_TO_FLOAT {
+        if recv is .Int(_) || recv is .Float(_) { return .None }
+        return .Some(pre_err(sp, "to_float requires a number"))
+    }
+    if id == B_CONTAINS {
+        let item: Val = if args.len() > 0 { args[0].clone() } else { Val.Unit }
+        if recv is .Obj(_) {
+            if !(item is .Text(_)) { return .Some(pre_err(sp, "map keys must be strings")) }
+            return .None
+        }
+        if recv is .Text(_) {
+            if !(item is .Text(_)) { return .Some(pre_err(sp, "string contains expects a string")) }
+            return .None
+        }
+        if recv is .Arr(_) { return .None }
+        return .Some(pre_err(sp, "contains() requires an array, map or string"))
+    }
+    if id == B_KEYS {
+        if !(recv is .Obj(_)) { return .Some(pre_err(sp, "keys() requires a map")) }
+        return .None
+    }
+    if id == B_VALUES {
+        if !(recv is .Obj(_)) { return .Some(pre_err(sp, "values() requires a map")) }
+        return .None
+    }
+    if id == B_PUSH {
+        if recv is .Arr(_) { return .None }
+        if recv is .Text(_) {
+            if args.len() > 0 && args[0] is .Text(_) { return .None }
+            return .Some(pre_err(sp, "string push expects a string"))
+        }
+        return .Some(pre_err(sp, "push() requires an array or string receiver"))
+    }
+    if id == B_POP {
+        if recv is .Arr(xs) {
+            if xs.is_empty() { return .Some(pre_err(sp, "pop on empty array")) }
+            return .None
+        }
+        return .Some(pre_err(sp, "pop() requires an array"))
+    }
+    if id == B_INSERT {
+        if recv is .Arr(xs) {
+            if args.len() == 0 { return .Some(pre_err(sp, "builtin argument missing")) }
+            let uo = pre_index_int(args[0])
+            if uo is .None { return .Some(pre_err(sp, "index must be an integer")) }
+            if uo is .Some(u) {
+                if args[0] is .Int(n) && n < 0 { return .Some(pre_err(sp, "index out of range")) }
+                if u > xs.len() { return .Some(pre_err(sp, "insert index out of range")) }
+            }
+            return .None
+        }
+        if recv is .Obj(_) {
+            if args.len() == 0 || !(args[0] is .Text(_)) { return .Some(pre_err(sp, "map keys must be strings")) }
+            return .None
+        }
+        return .Some(pre_err(sp, "insert() requires an array or map"))
+    }
+    if id == B_REMOVE {
+        if recv is .Arr(xs) {
+            if args.len() == 0 || !(args[0] is .Int(_)) { return .Some(pre_err(sp, "index must be an integer")) }
+            if args[0] is .Int(n) && n < 0 { return .Some(pre_err(sp, "index out of range")) }
+            if args[0] is .Int(n) && n >= 0 {
+                let u = n.to_u64()
+                if u >= xs.len() { return .Some(pre_err(sp, "index out of range")) }
+            }
+            return .None
+        }
+        if recv is .Obj(fs) {
+            if args.len() == 0 || !(args[0] is .Text(k)) { return .Some(pre_err(sp, "map keys must be strings")) }
+            if args[0] is .Text(k) {
+                let (_, found) = map_search(fs, k)
+                if !found { return .Some(pre_err(sp, "missing key '$k'")) }
+            }
+            return .None
+        }
+        return .Some(pre_err(sp, "remove() requires an array or map"))
+    }
+    .None
+}
+
+fn pre_err(sp: Span, m: str) -> ScriptError {
+    ScriptError { msg: m.clone(), line: sp.line, col: sp.col }
+}
