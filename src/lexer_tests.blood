@@ -1,0 +1,58 @@
+namespace bloodscript
+
+priv fn lex_err(src: str) -> ScriptError {
+    let _ = lex(src) catch { e => return e }
+    ScriptError { msg: "expected lex error", line: 0, col: 0 }
+}
+
+test "lexer reads keywords, idents, numbers and operators" {
+    let toks = lex("let x = 12 + y >= 3 && !ok || a != b")?
+    assert toks.len() == 16
+    assert toks[0].kind is .Let
+    if toks[1].kind is .Ident(name) { assert name == "x" } else { assert false }
+    assert toks[2].kind is .Assign
+    if toks[3].kind is .Int(n) { assert n == 12 } else { assert false }
+    assert toks[4].kind is .Plus
+    assert toks[5].kind is .Ident("y")
+    assert toks[6].kind is .Ge
+    assert toks[8].kind is .AndAnd
+    assert toks[9].kind is .Bang
+    assert toks[11].kind is .OrOr
+    assert toks[13].kind is .BangEq
+    assert toks[15].kind is .Eof
+}
+
+test "lexer tracks exact line and column with comments" {
+    let src = "let a = 1 // trailing\n  b = a * 2\n"
+    let toks = lex(src)?
+    assert toks[0].span.line == 1 && toks[0].span.col == 1
+    assert toks[3].span.line == 1 && toks[3].span.col == 9
+    assert toks[4].kind is .Newline
+    assert toks[4].span.line == 1 && toks[4].span.col == 22
+    assert toks[5].span.line == 2 && toks[5].span.col == 3
+    if toks[5].kind is .Ident(name) { assert name == "b" } else { assert false }
+    assert toks[7].span.line == 2 && toks[7].span.col == 7
+    assert toks[8].span.line == 2 && toks[8].span.col == 9
+}
+
+test "lexer decodes string escapes and utf8 text" {
+    let toks = lex("\"a\\nb\\t\\\"\\\\\\0\" \"héllo\"")?
+    assert toks.len() == 3
+    if toks[0].kind is .Str(s) { assert s == "a\nb\t\"\\\0" } else { assert false }
+    if toks[1].kind is .Str(s) { assert s == "héllo" } else { assert false }
+    assert toks[1].span.col == 16
+}
+
+test "lexer rejects malformed input without trapping" {
+    let e1 = lex_err("\"abc")
+    assert e1.line == 1 && e1.col == 1
+    assert e1.msg == "unterminated string literal"
+    let e2 = lex_err("let x = \"a\\q\"")
+    assert e2.line == 1 && e2.col == 11
+    assert e2.msg == "unknown escape sequence in string"
+    let e3 = lex_err("a & b")
+    assert e3.line == 1 && e3.col == 3
+    let e4 = lex_err("99999999999999999999999999")
+    assert e4.line == 1 && e4.col == 1
+    assert e4.msg == "integer literal is too large"
+}
