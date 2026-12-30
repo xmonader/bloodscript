@@ -64,8 +64,10 @@ reference cycles impossible, and so what lets us have no GC. A closure cannot be
 - **Bytecode stack VM** with its own frame stack. Script recursion never uses the host stack, which
   Blood does not protect with tail calls.
 - **Locals are resolved to slots** and natives to an index at compile time; no name lookup at run time.
-- **Moves on last use:** the compiler moves a local instead of copying it when it is not read again,
-  because copying arrays is the main cost of value semantics.
+- **Moves on last use:** `MoveLocal` moves a local slot instead of cloning it when the compiler proves
+  last use (implemented for variables read once in non-loop top-level statements of a function or script,
+  outside enclosing loops). Loop bodies never move out a reused slot. Slot-direct ops (`ArrLenSlot`,
+  `SlotIndexGet`) also avoid whole-array clones in `for x in array` iteration.
 - **The VM is resumable:** its core returns `Done(value)` or `HostCall(name, args)`. One interpreter
   then serves both kinds of host function below.
 - **Limits:** steps, call depth, memory, string and array size, parser nesting. Exceeding one ends
@@ -124,11 +126,13 @@ Later: script modules, optional optimiser passes, `lsp`.
 
 ## Risks
 
-- **Copy cost** is the largest unknown; nothing has been measured. Fallback: copy-on-write for large arrays.
+- **Copy cost** was measured in milestone 2 and dominated array iteration and handoffs before
+  `MoveLocal` and slot-direct `for` ops (see Benchmarks: ~50x and ~2.3x improvements). Copy-on-write
+  remains a fallback if shared array reuse still dominates.
 - **Traps:** a Blood trap in the interpreter kills the host. All script arithmetic, indexing and
   string slicing must use checked forms; the fuzzing in milestone 5 checks this.
-- **Map keys from untrusted input:** `std.Map` is open to hash flooding. Use `std.SecureMap` or a
-  sorted vector; decide by benchmark in milestone 2.
+- **Map keys from untrusted input:** resolved in milestone 2 with a sorted `Vec<MapField>` (no hashing
+  at all, so hash flooding is impossible; measured lookup tradeoff below).
 - **Blood is pre-1.0** and breaks compatibility. Pin `toolchain: "0.0.25"`.
 
 ## Decisions made
@@ -174,47 +178,189 @@ Later: script modules, optional optimiser passes, `lsp`.
      boundary (`Vm.resume_host`). `val_eq` and `val_display` are depth-bounded, and Blood's own `clone` and
      drop of recursive enums are stackless.
 
+5. Methods and built-ins (milestone 2):
+   - `x.f(y)` is `f(x, y)`. For VM built-ins, when `x` is a place (`var`, `m.field`, `a[i]` and chains),
+     the receiver is mutated in place in the frame slot via path take/edit/put-back (`place_take` and
+     `place_store` moving `Vec` handles, not deep-copying containers). Non-place receivers (literals,
+     arithmetic results, function call results) are passed by value and mutations on them are discarded.
+     Free function form `f(x, y)` behaves the same (`push(a, 1)` mutates `a` if `a` is a place).
+     For a script function or registered native with matching name and arity `argc + 1`, `x.f(y)` is
+     syntactic sugar for `f(x, y)` (native `Call` args remain by-value copies). Unknown methods and
+     wrong method arity are compile errors at the method name span.
+   - Built-ins now (`x` is receiver, total arg counts include `x`): `len(x)` (`str` byte length, array or
+     map length), `push(x, v)` (appends to array or appends string to string; returns unit), `pop(x)`
+     (removes and returns last array element; `pop on empty array` is a positioned script error),
+     `insert(x, k, v)` (array: insert at `0 <= i <= len` else `insert index out of range`; map: string key
+     insert-or-replace), `remove(x, k)` (removes and returns array element at index or map value by string
+     key; missing key/index is a positioned script error), `contains(x, k)` (array element equality,
+     map key membership or string substring), `keys(m)` and `values(m)` (arrays in sorted key order;
+     values deep-copied), `to_string(x)` (`Text` raw, numbers/bools formatted, arrays `[a, b]`, maps
+     `#{k: v}`; string limit checked before every append), `type_of(x)` (`unit`, `int`, `float`, `bool`,
+     `string`, `array`, `map`), `to_int` and `to_float`. Built-ins check `max_string_len`, `max_value_depth`
+     and memory headroom before allocating.
+   - Map keys are strings (`insert` with non-string key is a script error; map literals accept identifier
+     or quoted string keys, duplicate literal keys are compile errors).
+6. Loops and interpolation (milestone 2):
+   - `for x in array` iterates a snapshot copy of the array made once before the loop; `x` is a fresh value
+     copy per iteration scoped to the loop. `for i in a..b` (exclusive) and `a..=b` (inclusive) evaluate
+     `a` and `b` once; non-integer bounds fail with a positioned script error. `loop { ... }` runs until
+     `break`. Bare `break` and `continue` apply to the innermost `while`, `for` or `loop` (outside a loop
+     they are compile errors). `break`/`continue` emit `DropTo(loop_base_stack)` so operand stack unwinds
+     cleanly even inside expression blocks (`return` pops the return value and drops the whole frame).
+   - Interpolation `"$x ${expr}"`: `$name` interpolates a variable; `${expr}` parses one expression with
+     real source line/column spans so syntax, compile and runtime errors inside braces carry exact inner
+     positions; `$$` is a literal `$`, and `$` before anything else is a literal `$`. Strings format raw;
+     other values use `to_string` formatting. `max_string_len` is checked before every append.
+
+## Benchmarks (milestone 2)
+
+Run from the repo root (Blood 0.0.25, `bench/` workspace member with pure-Blood `pkg/lua` `v0.0.25`
+dependency, `caps: []`):
+
+```sh
+blood bench --samples 9 --warmup-ms 60 --min-ms 100
+```
+
+`blood bench` compiles with `-O3`. Each benchmark compiles the script / Lua chunk once outside the
+timed loop and runs it per iteration. Limits are raised equally in spirit so neither interpreter stops on
+its default step budget (`bloodscript` `max_steps` 50M, `max_memory` 128 MiB; Lua `max_steps` 100M,
+`max_mem_bytes` 128 MiB). Workload parity (exact matching results for bloodscript and Lua) is asserted in
+`bench/bench_tests.blood`, which runs under `blood test`.
+
+Measured medians on this Linux x86-64 host (shared machine; run-to-run p95 variation exists — see numbers):
+
+| Benchmark (workload) | bloodscript median ns/iter | Lua median ns/iter | Ratio bs / Lua |
+|---|---|---|---|
+| `fib(12)` recursive calls (`f12`) | 96,116 | 88,135 | 1.09x |
+| Loop sum 20,000 (`for i in 0..20000` / Lua `0,19999`) | 2,098,140 | 816,670 | 2.57x |
+| Array build 3,000 pushes (`for i in 0..3000 { a.push(i) }`) | 619,309 | 1,191,392 | 0.52x (bs faster) |
+| Array iteration 1,500 (`for x in a { s += x }` / Lua index loop) | 524,560 | 577,918 | 0.91x (bs faster) |
+| Nested stores 10,000 (`a.b[i % 32] += 1` / Lua `t.b[k] + 1`) | 6,150,780 | 4,278,329 | 1.44x |
+| Native map lookup batch: 64 lookups in 256-entry map | sorted Vec: 3,039.7 | `SecureMap`: 938.1 | sorted Vec ~3.2x slower |
+
+Full raw output of that run (including p95 and peak RSS):
+
+```text
+name                                                 median ns/iter  p95 ns/iter  peak RSS
+------------------------------------------------------------------------------------------
+bloodscript_bench.bench_bs_array_build_3000                  619309       955172   2.7 MiB
+bloodscript_bench.bench_bs_array_iter_1500                   524560       635525   2.8 MiB
+bloodscript_bench.bench_bs_fib12                              96116       146208   2.7 MiB
+bloodscript_bench.bench_bs_local_handoff_64                 1065995      1127104   2.8 MiB
+bloodscript_bench.bench_bs_loop_20k                         2098140      2924930   2.7 MiB
+bloodscript_bench.bench_bs_nested_store_10k                 6150780      9644226   2.6 MiB
+bloodscript_bench.bench_lua_array_build_3000                1191392      1450513  37.3 MiB
+bloodscript_bench.bench_lua_array_iter_1500                  577918       701305  38.3 MiB
+bloodscript_bench.bench_lua_fib12                             88135       150892   3.1 MiB
+bloodscript_bench.bench_lua_loop_20k                         816670       919151   2.7 MiB
+bloodscript_bench.bench_lua_nested_store_10k                4278329      4620840   2.8 MiB
+bloodscript_bench.bench_map_secure_map_contains_256           938.1        958.8   2.5 MiB
+bloodscript_bench.bench_map_sorted_vec_contains_256          3039.7       3321.6   2.5 MiB
+bench: 13 benchmarks (-O3)
+```
+
+Fairness notes:
+- Fib, loop sum, array build, array iteration and nested stores are like-for-like algorithms on local data
+  with no aliasing dependence. Lua numbers are `f64` internally; benchmarks here use exact small integers.
+  Peak RSS of Lua runs after larger benchmarks shows ~37 MiB (allocator high-water mark across Lua states),
+  whereas bloodscript RSS stays ~2.7 MiB.
+- `bench_bs_local_handoff_64` measures bloodscript local value-copy handoffs; it is NOT compared against
+  Lua tables because Lua `local b = a` aliases a table by reference rather than copying values.
+
+Map representation benchmark and tradeoff:
+- At 256 keys, 64 lookups take 3,039.7 ns in the sorted `Vec<MapField>` binary search (~47.5 ns/lookup)
+  versus 938.1 ns in `std.SecureMap` (~14.7 ns/lookup), so sorted-vector lookup is ~3.2x slower here and
+  insert is `O(n)` shift versus hash insert. We still chose the sorted vector because (a) hash flooding is
+  impossible with no hash function at all, (b) `SecureMap.new()` needs `std.sys.Random` which our `caps: []`
+  library cannot use, and a fixed hardcoded SipKey in a public library is vulnerable to offline collision
+  crafting, and (c) worst-case `O(log n)` lookup is deterministic. Scripts can also use natives or handles
+  in future milestones if host-scale hash maps are needed.
+
+Copying dominance and before/after:
+Baseline measurement showed copying dominated before move-on-last-use and slot-direct loop ops:
+
+1. `for x in array` iteration (`compile_for_arr` originally did `LoadLocal` of the whole array twice per
+   iteration for `ArrLen` and `IndexGet`) — command:
+   `blood bench -k 'iter_1500' --samples 7 --warmup-ms 30 --min-ms 50`
+   - Before (whole array cloned per step): median 51,292,108 ns (p95 52,820,635 ns), peak RSS 2.7 MiB.
+   - After (slot-direct `ArrLenSlot` and `SlotIndexGet`, zero whole-array clones): median 1,033,301 ns
+     (p95 1,326,234 ns) on the identical command — ~49.6x faster (524,560 ns median in the full run above).
+     Lua on the same command: 485,176 ns median.
+
+2. 64 chained local array handoffs (`let v_k = v_{k-1}` on a 2,000-element array, each binding read once) —
+   command: `blood bench -k 'handoff_64' --samples 7 --warmup-ms 30 --min-ms 50`
+   - Before (`LoadLocal` deep-copied each array: 128,000 element copies): median 2,492,422 ns
+     (p95 2,533,118 ns), peak RSS 6.4 MiB.
+   - After (`MoveLocal` moves the slot handle in O(1), no deep copies): median 1,066,171 ns
+     (p95 1,079,271 ns) — ~2.34x faster and peak RSS down from 6.4 MiB to 2.5 MiB.
+
+Array-building loop improvement was also measured with identical `--samples 7 --warmup-ms 50 --min-ms 80`
+flags: median dropped from 23,801,753 ns (before removing per-push O(n) `val_mem` root scans, charging local
+container deltas instead) to 1,086,334 ns after the first delta pass, and 619,309 ns in the final table run.
+
+Also fixed in the pre-milestone-2 review (Part 1): script runs check a BLAKE3-free FNV registry fingerprint
+over all native names and arities in registration order (`native registry mismatch` on mismatch, including
+after extra registrations). Re-registering the same native name replaces arity and function in place at
+its original index (last registration wins). Non-loop AST recursion is bounded by node heights stored on
+every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_depth`, hard cap 512), covering
+`+` chains, `&&` chains and `else if` chains built in parser loops. Compiler name/slot lookups use
+`std.SecureMap` with a `now_ns`-derived key (no OS randomness `needs`).
+
 ## Status
 
-### Milestone 1 (walking skeleton): done
+### Milestone 1 (walking skeleton): done, review defects fixed
 
-Implemented in package `bloodscript` (`src/`, `caps: []`, toolchain `0.0.25` pinned in `workspace.blood`)
-and workspace member `cli/` (`bloodscript_cli`). `spikes/embedding` is a workspace member and its tests
-pass.
+Package `bloodscript` (`src/`, `caps: []`, toolchain `0.0.25` in `workspace.blood`) plus workspace members
+`cli`, `bench` and `spikes/embedding`. The 5 milestone-1 review defects were fixed first, each with
+regression tests (and pre-fix failures/crashes reproduced):
 
-What works today:
+1. AST chain host stack overflows: node heights tracked on all AST nodes, `max_parse_depth` (hard cap 512)
+   bounds AST height and parser recursion (`else if` included), so collector/compiler walks are bounded.
+2. String-doubling `arena_out_of_memory`: `max_string_len` (default 1 MiB) and `max_memory` (default 64 MiB)
+   on `Limits` checked before allocating; `mem_bytes` tracked on stack push/pop, slot writes and native
+   returns; large copies and slot allocation charge steps proportional to size.
+3. 70,000-parameter compile cost: caps `max_params` 255, `max_args` 255, `max_slots` 65,535; compiler
+   local, function and native lookups are non-quadratic (`std.SecureMap` maps).
+4. Bare native indices: `Script` stores `native_fp` verified in `Engine.run` (`native registry mismatch`);
+   duplicate `register` replaces in place at the same index (tested).
+5. `if`/`while` non-boolean condition errors point at the condition expression span.
 
-- Pipeline: lexer with line/column spans and string escapes, parser producing an arena AST with spans and
-  an enforced parser nesting limit, bytecode compiler resolving locals to slots and functions/natives
-  to compile-time indices, and a stack VM with its own frame stack.
-- Resumable VM core: `Vm.run` returns `VmExit` (`Done(Val)`, `HostCall(native_id, args, span)` or
-  `Failed(ScriptError)`) and `Vm.resume_host` pushes the host result to continue execution. `Engine.run`
-  drives this loop over registered `fn(mut C, mut Call)` natives.
-- Public API: `Engine.create<C>()`, `e.register(name, arity, native)` (with `Call.int` / `Call.text`
-  helpers that set `c.err`), `e.compile(src)?` (`Script`), `e.run(script, mut ctx)?` (`Val`, failing with
-  `ScriptError { msg, line, col }`). Unknown functions and wrong arity fail in `compile`.
-- Language: `i64`, `bool`, unit `()`, strings with escapes and `+` concatenation, `let`, assignment
-  (`=` and compound forms, copy semantics), `if/else` expressions (including `else if` and bare `if`),
-  `while`, `fn` with recursion and mutual recursion, calls, `return`, comparison, short-circuit `&&`/`||`,
-  `!`, checked arithmetic, `//` comments, newline statements with optional `;`, last expression result.
-- Limits and safety: step limit (`max_steps`, default 1,000,000), call-depth limit (`max_call_depth`,
-  default 128) and parser nesting limit (`max_parse_depth`, default 256), all exposed on `e.limits`
-  (all three on `e.limits`, applied by `e.run` and `e.compile` respectively). Infinite loops, infinite
-  recursion and deep nesting end in positioned script errors, never Blood traps. Overflow, division by
-  zero, `MIN / -1` and `MIN % -1` are script errors with operator line/column.
-- CLI: runs a file or `-e EXPR`, prints non-unit results to stdout, errors to stderr, exit codes 0/1/2.
+### Milestone 2 (values): done
 
-Known gaps (deferred by milestone plan, not bugs in milestone 1):
+What works now (all tested, 92 tests passing across the workspace including `spikes/embedding` and
+benchmark parity tests):
 
-- `Val` has only `Unit`, `Int`, `Bool`, `Text`. Floats, arrays, maps, interpolation, `for`, methods and
-  built-in string/array libraries are milestone 2.
-- Closures, `match`, `loop`, `break`/`continue`, `throw`/`try`/`catch` and stack traces are milestones
-  2–3. Runtime type errors and native `c.err` errors are uncatchable by the script in milestone 1.
-- `Host` service API, handles, calling script functions from the host and persistent scopes are
-  milestone 4. Memory, string-size and array-size limits and fuzzing are milestone 5; REPL and golden
-  examples are milestone 6.
-- Move-on-last-use is not implemented: `LoadLocal` clones values so value semantics hold without GC.
-  Milestone 2 benchmarks decide whether to add it.
-- Compiled `Script` native ids index the engine's registration list; register all natives before
-  compiling and do not reorder them before running. Calling script functions by function value is not
-  in v1.
+- Values: `unit`, `bool`, `i64`, `f64` (rules in Decisions 3), strings with escapes and `+` concatenation,
+  arrays `[...]` and object maps `#{ key: val, "k 2": val }` (`Val.Arr`, `Val.Obj` with sorted keys).
+- Indexing `a[i]` (and `m["key"]`), fields `m.key`, nested in-place assignment `a.b[2].c = x` and compound
+  `+= -= *= /= %=` with index expressions evaluated exactly once; out-of-range index and missing key are
+  script errors with exact line/column. Copy semantics on `let`, assignment, storage and call arguments.
+- `for x in array`, `for i in a..b` and `a..=b`, `while`, `loop`, bare `break` and `continue`, `fn` with
+  recursion, `return`, last expression result; operand stack stays balanced across jumps inside
+  expressions. String interpolation `"$x ${expr}"` with inner positions and `$$` escape.
+- Method calls `x.f(y)` with by-reference place receivers (`a.push(1)`, `m.items.push(1)` mutate in place
+  without copying containers) and non-place value receivers; built-ins `len`, `push`, `pop`, `insert`,
+  `remove`, `contains`, `keys`, `values`, `to_string`, `type_of` (plus `to_int`, `to_float`). Method
+  semantics, map rules and float rules in Decisions 3–6.
+- Limits: `max_steps`, `max_call_depth`, `max_parse_depth` (also AST height), `max_string_len`,
+  `max_memory`, `max_value_depth`, `max_params`, `max_args`, `max_slots`, all on `Limits`.
+- Move-on-last-use for last-use variables in non-loop top-level statements; benchmark numbers above.
+- Benchmark suite in `bench/` (`blood bench`) compared with pure-Blood `pkg/lua`; sorted-Vec map choice
+  benchmarked and justified. `README.md` documents usage.
+
+Known gaps (not in milestone 2, deferred to milestones 3–6):
+
+- Milestone 3 features are not started: no closures, `match`, `throw`/`try`/`catch` or script stack traces.
+  Script type/runtime errors and native `c.err` errors end the run and cannot be caught by the script.
+- No labeled or value-carrying `break`/`continue` (bare `break`/`continue` only); `for` iterates arrays and
+  integer ranges, not map keys directly (use `m.keys()` with `for`). Maps have string keys only.
+- Built-ins beyond the required list (e.g. higher-order `map`/`filter`/`sort`, numeric library) are not
+  added yet (library milestone 6); method calls to user natives or script functions pass receiver by value.
+- Move-on-last-use is deliberately conservative (only non-loop top-level statements, Var name count 1 in
+  remaining statements); other copies remain value copies via `LoadLocal` cloning.
+- `Host` service API, handles, host->script calls and persistent scope are milestone 4. Property/fuzz
+  testing (`blood test --fuzz`) and hostile-input fuzzing of lexer/parser/compiler are milestone 5 (depth,
+  memory and string limits themselves are implemented and tested now). REPL and golden example programs
+  are milestone 6.
+- Method syntax for registered natives and script functions exists by value; only VM built-ins write
+  mutations back through a place reference.

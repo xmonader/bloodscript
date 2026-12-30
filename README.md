@@ -1,16 +1,17 @@
 # bloodscript
 
 An embeddable, sandboxed scripting language for Blood programs (targeting Blood `0.0.25`, pure Blood,
-`caps: []`, no FFI). `PLAN.md` is the specification and roadmap; this repository currently delivers
-milestone 1 (the walking skeleton).
+`caps: []`, no FFI). `PLAN.md` is the specification, decisions, benchmark results and roadmap; this
+repository currently delivers milestones 1 and 2 plus the milestone-1 hardening review fixes.
 
 ## Layout
 
 - `package.blood`, `src/` — library package `bloodscript` (`src: "src"`, `caps: []`).
-- `workspace.blood` — workspace grouping `.`, `cli` and `spikes/embedding`, pinned to toolchain `0.0.25`.
+- `workspace.blood` — workspace grouping `.`, `cli`, `bench` and `spikes/embedding`, toolchain `0.0.25`.
 - `cli/` — workspace member `bloodscript_cli` (entry `bloodscript_cli.main`) that runs scripts.
+- `bench/` — workspace member `bloodscript_bench` with `blood bench` benchmarks against pure-Blood `pkg/lua`.
 
-## Build and test
+## Build, test and benchmark
 
 With `~/.local/blood` on `PATH`:
 
@@ -19,22 +20,25 @@ blood check
 blood lint
 blood test
 blood build bloodscript_cli.main -o .work/bloodscript
+blood bench --samples 9 --warmup-ms 60 --min-ms 100
 ```
 
-Run the CLI directly (or through `blood run bloodscript_cli.main -- ...`):
+Run the CLI directly:
 
 ```sh
-.work/bloodscript -e '1 + 2 * 3'
+.work/bloodscript -e 'let s = 0; for x in [1, 2, 3, 4] { s += x }; s'
+.work/bloodscript -e 'let a = [10, 20]; let m = #{ items: a }; m.items.push(30); m.items[2]'
+.work/bloodscript -e 'let n = 7; "n=$n next=${n + 1}"'
 .work/bloodscript path/to/script.bs
 ```
 
-The CLI prints the script's last expression (unless it is unit), prints script or usage errors to
-stderr with line and column, and exits with `0` on success, `1` on script/IO errors and `2` on bad CLI
-arguments.
+The CLI prints non-unit results to stdout, errors to stderr with line and column, and exits `0` on
+success, `1` on script/IO errors and `2` on bad CLI arguments.
 
 ## Embedding
 
-From another package or namespace, qualify the public `bloodscript` names (there are no imports in Blood):
+From another package or namespace, qualify the public `bloodscript` names (Blood has no imports):
+
 ```blood
 struct App { total: i64 }
 
@@ -53,20 +57,44 @@ fn run_it(src: str) -> bloodscript.Val fails { bloodscript.ScriptError } {
 }
 ```
 
-A native is a `fn(mut C, mut Call) -> ()`: arguments arrive in `c.args` (`c.int(i)` / `c.text(i)` read
-them and set `c.err` on a type mismatch), the return value goes in `c.ret` and a script-visible error
-goes in `c.err`. Native indices are fixed at compile time to their registration order, so keep the
-registration set unchanged between `compile` and `run`.
+A native is a `fn(mut C, mut Call) -> ()`: arguments arrive in `c.args` (`c.int(i)`, `c.float(i)` and
+`c.text(i)` read them and set `c.err` on a type mismatch), the return value goes in `c.ret` and a script
+error goes in `c.err`. `Script` records a fingerprint of the engine's native names and arities at compile
+time: `Engine.run` refuses a script on a different native registry or after new registrations (returns a
+`native registry mismatch` error). Re-registering a name replaces its arity and function in place at its
+existing index. Host return values are checked against string-length and value-nesting limits on entry.
 
-## Milestone 1 language
+## Language (milestones 1–2)
 
-- Values: `i64` integers, `bool` (`true`, `false`), unit (`()`), strings with escapes
-  (`\n`, `\r`, `\t`, `\\`, `\"`, `\0`).
-- `let`, assignment (`=`, `+=`, `-=`, `*=`, `/=`, `%=`), value-copy semantics for strings.
-- `if/else` as an expression (including `else if` and omitted `else`), `while` loops.
-- `fn` declarations with recursion and mutual recursion, calls, `return`, last expression as result.
-- Comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`), short-circuit `&&` and `||`, `!`.
-- Checked arithmetic (`+ - * / %`, unary `-`, plus string concatenation with `+`): overflow,
-  `i64::MIN / -1`, `MIN % -1` and division by zero are script errors, never host traps.
-- `//` line comments, newline-terminated statements with optional `;` separators.
-- Limits on VM steps, VM call depth and parser nesting; errors carry line and column.
+- Values: unit `()`, `bool`, `i64`, `f64`, strings with escapes (`\n`, `\r`, `\t`, `\\`, `\"`, `\0`),
+  arrays `[1, 2]` and string-keyed maps `#{ key: value, "k 2": value }`.
+- `let`, assignment (`=` and `+= -= *= /= %=`), value-copy semantics (`let b = a` copies containers; nested
+  stores `a.b[2].c = x` mutate in place without deep-copying containers; compound place assignment
+  evaluates index expressions once). Out-of-range indices and missing keys are positioned script errors.
+- `if/else` expressions (including `else if` and omitted `else`), `while`, `loop`, `for x in array`,
+  `for i in a..b` and `a..=b`, `break`, `continue`, `return`.
+- `fn` with recursion and mutual recursion, calls, last expression is the script result.
+- Comparison (`== != < <= > >=`), short-circuit `&& ||`, `!`; checked integer arithmetic and IEEE float
+  arithmetic with mixing rules in `PLAN.md`. `to_int`/`to_float` conversions never trap.
+- String interpolation `"$x ${expr}"` with real error positions inside `${...}` and `$$` for a literal `$`.
+- Method calls `x.f(y)` on places by reference (built-ins): `len`, `push`, `pop`, `insert`, `remove`,
+  `contains`, `keys`, `values`, `to_string`, `type_of` (plus `to_int`, `to_float`). Non-place receivers
+  work by value. `x.f(y)` on script functions or natives with matching arity `f(x, y)` sugar calls by value.
+- Comments `//` and newline-terminated statements with optional `;`.
+
+## Limits (`Limits` on `e.limits`)
+
+| Limit | Default | Meaning |
+|---|---|---|
+| `max_steps` | 1,000,000 | VM instruction steps plus size-proportional copy/slot steps |
+| `max_call_depth` | 128 | VM script frame depth (host stack is never used for script calls) |
+| `max_parse_depth` | 256 | Parser recursion and AST node height (hard ceiling 512) |
+| `max_string_len` | 1,048,576 | Max bytes of one string (literals, `+`, interpolation, `push`, `to_string`) |
+| `max_memory` | 67,108,864 | Budgeted live memory in slots, stack and built-in container growth |
+| `max_value_depth` | 64 | Container nesting depth (hard ceiling 512; enforced for host values too) |
+| `max_params` | 255 | Max parameters per function |
+| `max_args` | 255 | Max call arguments |
+| `max_slots` | 65,535 | Max local/parameter slots per function |
+
+`max_value_depth` is capped at 512 internally; parser recursion is hard-capped at 512 frames even if
+`max_parse_depth` is raised. `PLAN.md` Status lists remaining milestone 3–6 gaps.
