@@ -1,0 +1,14 @@
+let text = `[{"name": "Ada", "tags": "admin,ops"},
+ {"name": "Zoë", "tags": "ops"},
+ {"name": "Lin", "tags": "admin"}]`
+
+let by_tag = #{}
+for user in json_parse(text) {
+    for tag in user.tags.split(",") {
+        by_tag[tag] = by_tag.get(tag, []).concat([user.name])
+    }
+}
+for tag, names in by_tag {
+    print(tag.pad_right(6), names.join(" and "))
+}
+json_stringify(by_tag)

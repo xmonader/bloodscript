@@ -22,6 +22,7 @@
     <a href="#embed">Embed</a>
     <a href="#language">Language</a>
     <a href="#limits">Limits</a>
+    <a href="#docs">Docs</a>
     <a href="https://github.com/xmonader/bloodscript">GitHub</a>
   </nav>
 </header>
@@ -137,20 +138,41 @@ a    // [1, 2]</code></pre>
   </section>
 
   <section class="start" id="start">
-    <div class="wrap split">
-      <div class="say">
-        <h2>Add it to your program</h2>
-        <p>bloodscript is pure Blood, with no C code and no other packages. It needs Blood 0.0.25.</p>
-        <p>It is young, and so is Blood: expect changes before 1.0, and pin a commit if you depend on it.</p>
-      </div>
-      <div class="show">
-        <div class="install">
-          <pre><code id="install">blood pkg add github:xmonader/bloodscript --branch main
+    <div class="wrap">
+      <h2>Get started</h2>
+      <p class="lede">bloodscript is pure Blood, with no C code and no other packages. It needs Blood 0.0.25. Both are young: expect changes before 1.0, and pin a commit if you depend on one.</p>
+      <div class="ways">
+        <div>
+          <h3>In your Blood program</h3>
+          <p>Add the package, then follow the <a href="https://github.com/xmonader/bloodscript/blob/main/docs/embedding.md">embedding guide</a>.</p>
+          <div class="install">
+            <pre><code>blood pkg add github:xmonader/bloodscript --branch main
 blood pkg lock</code></pre>
-          <button type="button" id="copy">Copy commands</button>
+            <button type="button">Copy commands</button>
+          </div>
+        </div>
+        <div>
+          <h3>On the command line</h3>
+          <p>Run script files that read and write files, start programs and import modules. With no file, you get a prompt.</p>
+          <div class="install">
+            <pre><code>git clone https://github.com/xmonader/bloodscript
+cd bloodscript && make install
+bloodscript examples/scripts/01_word_freq.bs</code></pre>
+            <button type="button">Copy commands</button>
+          </div>
         </div>
       </div>
     </div>
+  </section>
+
+  <section class="wrap" id="docs">
+    <h2>Read further</h2>
+    <dl class="docs">
+      <div><dt><a href="https://github.com/xmonader/bloodscript/blob/main/docs/tutorial.md">Tutorial</a></dt><dd>Start here if you are new to the language.</dd></div>
+      <div><dt><a href="https://github.com/xmonader/bloodscript/blob/main/docs/language.md">Language reference</a></dt><dd>Every rule, with the full grammar.</dd></div>
+      <div><dt><a href="https://github.com/xmonader/bloodscript/blob/main/docs/stdlib.md">Standard library</a></dt><dd>Strings, arrays, maps, numbers, JSON and the command-line functions.</dd></div>
+      <div><dt><a href="https://github.com/xmonader/bloodscript/tree/main/examples/scripts">Example programs</a></dt><dd>Reports, parsers, games, simulations and more, each with its expected output.</dd></div>
+    </dl>
   </section>
 </main>
 

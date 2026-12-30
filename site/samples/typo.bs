@@ -1,0 +1,5 @@
+// Misspell something and see what you get.
+let order = #{ total: 40, customer: "Mona" }
+
+print("Hello", order.customer)
+print("You owe", order.totl)

@@ -66,8 +66,8 @@ nav a:hover { text-decoration: underline; }
 #output .line + .fault { margin-top: 0.9rem; }
 #output .fault { color: #960b30; font-weight: 700; }
 #output .hint { margin-top: 0.4rem; }
-#run, #copy { font: inherit; font-weight: 750; color: #fff; background: var(--cell); border: 0; cursor: pointer; padding: 0.8rem 1.4rem; }
-#run:hover, #copy:hover { background: #960b30; }
+#run, .install button { font: inherit; font-weight: 750; color: #fff; background: var(--cell); border: 0; cursor: pointer; padding: 0.8rem 1.4rem; }
+#run:hover, .install button:hover { background: #960b30; }
 #run:focus-visible { outline-offset: -5px; outline-color: #fff; }
 
 .vessel { margin-top: 1.25rem; height: clamp(92px, 13vw, 168px); }
@@ -100,8 +100,18 @@ nav a:hover { text-decoration: underline; }
 .start a:hover { color: var(--nucleus); }
 .install { background: var(--nucleus); color: #fdeef3; border-radius: 14px; overflow: hidden; }
 .install pre { padding: 1.5rem 1.4rem; overflow-x: auto; line-height: 1.8; }
-#copy { width: 100%; }
-#copy:focus-visible { outline-offset: -5px; outline-color: #fff; }
+.install button { width: 100%; }
+.install button:focus-visible { outline-offset: -5px; outline-color: #fff; }
+
+.ways { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2.5rem clamp(1.5rem, 4vw, 3rem); margin-top: 2.25rem; }
+.ways > div { display: grid; grid-template-rows: auto 1fr auto; }
+.ways p { margin-block: 0.4rem 1rem; }
+.ways .install { display: grid; grid-template-rows: 1fr auto; min-height: 11.5rem; font-size: 0.92rem; }
+
+#docs { padding-block: clamp(4rem, 8vw, 6rem) 3rem; }
+.docs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.75rem clamp(1.5rem, 4vw, 3rem); margin-top: 1.75rem; }
+.docs dt { font-weight: 750; font-size: 1.15rem; }
+.docs dd { margin: 0.2rem 0 0; }
 
 footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.5rem 2rem; padding-block: 2.25rem; }
 
@@ -111,7 +121,7 @@ footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.
 .editor .n, .language .code .n { color: #ffd08a; } .editor .c, .language .code .c { color: #b9a0d6; }
 
 @media (max-width: 54rem) {
-  .bench, .split, .notes { grid-template-columns: minmax(0, 1fr); }
+  .bench, .split, .notes, .ways, .docs { grid-template-columns: minmax(0, 1fr); }
   .pane.editor { height: 23rem; }
   .pane.output { height: auto; min-height: 13rem; }
   .editor textarea:focus-visible { border-radius: 14px 14px 0 0; }

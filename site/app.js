@@ -1,9 +1,11 @@
 const MAX_STEPS = 1_000_000;
 const EXAMPLES = [
   ["rules", "Pricing rules"],
+  ["json", "Text and JSON"],
   ["closures", "Closures"],
   ["errors", "Catching errors"],
   ["copies", "Copies"],
+  ["typo", "A typo"],
   ["loop", "Endless loop"],
 ];
 const ATTACKS = [
@@ -133,6 +135,7 @@ function report(r) {
   if (r.out.length > 200) lines.push(["hint", `${(r.out.length - 200).toLocaleString("en")} more lines not shown.`]);
   if (r.error !== undefined) {
     show(...lines, ["fault", `Line ${r.line}, column ${r.col}: ${r.error}`],
+      r.hint && ["hint", `${r.hint[0].toUpperCase()}${r.hint.slice(1)}`],
       r.limit && ["hint", "The host program carries on. It gets this as an ordinary error."]);
   } else {
     show(...lines, r.value !== "" && ["value", r.value],
@@ -186,10 +189,12 @@ source.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); run(); }
 });
 runButton.onclick = run;
-$("#copy").onclick = async (e) => {
-  const b = e.currentTarget;
-  try { await navigator.clipboard.writeText($("#install").textContent); b.textContent = "Copied commands"; }
-  catch { getSelection().selectAllChildren($("#install")); b.textContent = "Press Ctrl+C to copy"; }
-  setTimeout(() => (b.textContent = "Copy commands"), 2000);
-};
+for (const b of document.querySelectorAll(".install button")) {
+  const code = b.parentElement.querySelector("code");
+  b.onclick = async () => {
+    try { await navigator.clipboard.writeText(code.textContent); b.textContent = "Copied commands"; }
+    catch { getSelection().selectAllChildren(code); b.textContent = "Press Ctrl+C to copy"; }
+    setTimeout(() => (b.textContent = "Copy commands"), 2000);
+  };
+}
 open("rules");
