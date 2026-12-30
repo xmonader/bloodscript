@@ -66,6 +66,10 @@ pub enum Op {
     StartHof(u64, u64),
     MatchPat(u64, MatchPat, u64, u64),
     MatchFail,
+    PushTry(u64),
+    PopTry,
+    UnwindTry(u64),
+    Throw,
     Return,
 }
 

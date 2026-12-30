@@ -1,0 +1,187 @@
+namespace bloodscript
+
+@derive(Copy)
+struct ThrowHost {
+    calls: u64,
+}
+
+fn th_fail(mut h: ThrowHost, mut c: Call) {
+    h.calls += 1
+    c.err = .Some("host boom")
+}
+
+fn th_note(mut h: ThrowHost, mut c: Call) {
+    h.calls += 1
+    c.ret = .Int(77)
+}
+
+fn th_run(src: str) -> Val fails { ScriptError } {
+    let e = Engine.create<ThrowHost>()
+    e.register("th_fail", 1, th_fail)
+    e.register("th_note", 1, th_note)
+    let s = e.compile(src)?
+    let h = ThrowHost { calls: 0 }
+    e.run(s, mut h)?
+}
+
+fn th_run_with(src: str, lim: Limits) -> Val fails { ScriptError } {
+    let e = Engine.create<ThrowHost>()
+    e.register("th_fail", 1, th_fail)
+    e.register("th_note", 1, th_note)
+    e.limits = lim
+    let s = e.compile(src)?
+    let h = ThrowHost { calls: 0 }
+    e.run(s, mut h)?
+}
+
+fn th_err(src: str) -> ScriptError {
+    let v = th_run(src) catch { e => return e }
+    ScriptError { msg: "expected error, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+fn th_err_with(src: str, lim: Limits) -> ScriptError {
+    let v = th_run_with(src, lim) catch { e => return e }
+    ScriptError { msg: "expected error, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+test "throw any value caught as itself and try/catch is an expression" {
+    assert val_eq(th_run("try { throw 42 } catch (e) { e + 1 }")?, .Int(43))
+    assert val_eq(th_run("try { throw #{ code: 5, msg: \"x\" } } catch (e) { e.code * 2 }")?, .Int(10))
+    assert val_eq(th_run("try { throw [7, 8, 9] } catch (e) { e[2] }")?, .Int(9))
+    assert val_eq(th_run("try { throw 1.5 } catch (e) { e }")?, .Float(1.5))
+    assert val_eq(th_run("let r = 3 + (try { throw 4 } catch (e) { e })\nr * 2")?, .Int(14))
+    assert val_eq(th_run("let r = try { \"ok\" } catch (e) { \"bad\" }\nr")?, .Text("ok"))
+    assert val_eq(th_run("try { throw () } catch (e) { type_of(e) }")?, .Text("unit"))
+}
+
+test "runtime errors caught as map with message line and col" {
+    let v = th_run("let e = try { 1 / 0 } catch (err) { err }\n[e.message, e.line, e.col]")?
+    assert v is .Arr(xs) && xs.len() == 3
+    if v is .Arr(xs) {
+        assert xs[0] is .Text(m) && m == "division by zero"
+        assert xs[1] is .Int(l) && l == 1
+        assert xs[2] is .Int(c) && c == 17
+    }
+    assert val_eq(th_run("try { [1][5] } catch (e) { type_of(e) }")?, .Text("map"))
+    assert val_eq(th_run("let m = #{ a: 1 }\ntry { m.missing } catch (e) { e.line }")?, .Int(2))
+}
+
+test "match miss and throw position details" {
+    let v = th_run("try {\n  match 99 { 1 => 2 }\n} catch (e) { [e.message, e.line] }")?
+    assert v is .Arr(xs) && xs.len() == 2
+    if v is .Arr(xs) {
+        assert xs[0] is .Text(m) && m == "no matching arm in match expression"
+        assert xs[1] is .Int(l) && l == 2
+    }
+    let e = th_err("let x = 1\nthrow \"nope\"")
+    assert e.line == 2 && e.col == 1 && !e.limit_error
+}
+
+test "limit errors are never catchable" {
+    let lim = Limits.default()
+    lim.max_steps = 2_000
+    let e1 = th_err_with("try { while true {} } catch (e) { 42 }", lim)
+    assert e1.limit_error && e1.msg.contains("step limit")
+
+    let e2 = th_err("fn rec(n) { rec(n + 1) }\ntry { rec(1) } catch (e) { 42 }")
+    assert e2.limit_error && e2.msg.contains("call depth limit")
+
+    let lim3 = Limits.default()
+    lim3.max_memory = 20_000
+    let e3 = th_err_with("try {\n  let a = []\n  loop { a.push(\"abcdefghijklmnop\") }\n} catch (e) { 42 }", lim3)
+    assert e3.limit_error && e3.msg.contains("memory limit")
+
+    let lim4 = Limits.default()
+    lim4.max_string_len = 40
+    let e4 = th_err_with("try {\n  let s = \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\"\n  s\n} catch (e) { 42 }", lim4)
+    assert e4.limit_error && e4.msg.contains("string length limit")
+}
+
+test "host native errors are catchable and position at the call" {
+    let v = th_run("let a = 5\ntry { th_fail(a) } catch (e) { [e.message, e.line, e.col] }")?
+    assert v is .Arr(xs) && xs.len() == 3
+    if v is .Arr(xs) {
+        assert xs[0] is .Text(m) && m == "host boom"
+        assert xs[1] is .Int(l) && l == 2
+        assert xs[2] is .Int(c) && c == 7
+    }
+}
+
+test "host error catch continues script and reports native error uncaught" {
+    let v = th_run("let r = try { th_fail(1) } catch (e) { e.message }\nr")?
+    assert val_eq(v, .Text("host boom"))
+    let e = th_err("fn wrap() {\n  th_fail(1)\n}\nwrap()")
+    assert e.msg == "host boom" && e.line == 2 && e.col == 3 && !e.limit_error
+    assert e.trace.len() >= 1
+    assert e.trace[0].name == "wrap"
+}
+
+test "return break and continue through try handlers keep stack and handlers exact" {
+    assert val_eq(th_run("fn f(n) {\n  try {\n    if n > 0 { return n * 5 }\n    n\n  } catch (e) { 0 }\n}\nf(3)")?, .Int(15))
+    assert val_eq(th_run("let r = try {\n  loop {\n    try {\n      break 42\n    } catch (e) { 1 }\n  }\n} catch (e2) { 500 }\nr")?, .Int(42))
+    assert val_eq(th_run("let r = loop {\n  for j in 0..10 {\n    try {\n      if j == 3 { throw 99 }\n      continue\n    } catch (e) { }\n  }\n  break 7\n}\nr")?, .Int(7))
+    assert val_eq(th_run("[1, 2, 3].map({ x => try {\n  if x == 2 { return 99 }\n  x\n} catch (e) { 0 } })")?,
+        Val.Arr([Val.Int(1), Val.Int(99), Val.Int(3)]))
+    assert val_eq(th_run("[1, 2, 3, 4].map({ x => try {\n  if x % 2 == 0 { throw x * 10 }\n  x\n} catch (e) { e + 1 } })")?,
+        Val.Arr([Val.Int(1), Val.Int(21), Val.Int(3), Val.Int(41)]))
+}
+
+test "throw from inside HOF callback unwinds HOF frame cleanly" {
+    assert val_eq(th_run("try {\n  [10, 20, 30].map({ x =>\n    if x == 20 { throw #{ v: x } }\n    x\n  })\n} catch (err) { err.v * 3 }")?, .Int(60))
+    let lim = Limits.default()
+    lim.max_memory = 80_000
+    assert val_eq(th_run_with("let k = 0\nlet acc = 0\nwhile k < 2000 {\n  acc += try { [10, 20, 30].map({ x =>\n    if x == 20 { throw 7 }\n    x\n  }) } catch (err) { err }\n  k += 1\n}\nacc", lim)?, .Int(14_000))
+}
+
+test "50,000 throws in loops expressions callbacks and nested tries leak no memory or stack" {
+    let src = r#"fn deep(i) {
+  let a = [i, i + 1, i + 2]
+  try {
+    a.push(i * 2)
+    if i % 2 == 0 { throw a }
+    i
+  } catch (e) {
+    try {
+      if e[0] >= 0 { throw e }
+      e
+    } catch (inner) { inner[0] }
+  }
+}
+let s = 0
+let i = 0
+while i < 50000 {
+  s += 10 + (try { deep(i) } catch (outer) { -1 })
+  i += 1
+}
+s"#
+    let small = Limits.default()
+    small.max_memory = 60_000
+    small.max_steps = 200_000_000
+    let expected: i64 = 10 * 50_000 + 49_999 * 50_000 / 2
+    let wide = Limits.default()
+    wide.max_steps = 200_000_000
+    assert val_eq(th_run_with(src, small)?, .Int(expected))
+    assert val_eq(th_run_with(src, wide)?, .Int(expected))
+}
+
+test "uncaught throw fails script with position" {
+    let e = th_err("let a = 1\nthrow 123 + 4")
+    assert !e.limit_error
+    assert e.line == 2 && e.col == 1
+}
+
+test "stack trace records call chain bounded to 32 and displays on error" {
+    let e = th_err("fn a() { b() }\nfn b() { c() }\nfn c() { 1 / 0 }\na()")
+    assert e.msg == "division by zero"
+    assert e.trace.len() >= 3 && e.trace.len() <= 32
+    assert e.trace[0].name == "c" && e.trace[0].line == 3 && e.trace[0].col == 12
+    assert e.trace[1].name == "b" && e.trace[1].line == 2 && e.trace[1].col == 10
+    assert e.trace[2].name == "a" && e.trace[2].line == 1 && e.trace[2].col == 10
+    let d = e.display()
+    assert d.contains("at c (") && d.contains("at b (")
+
+    let lim = Limits.default()
+    let deep_e = th_err_with("fn f(n) { f(n + 1) }\nf(0)", lim)
+    assert deep_e.limit_error
+    assert deep_e.trace.len() == 32
+}

@@ -338,7 +338,7 @@ every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_dep
 
 7. Higher-order methods on VM frames (milestone 3):
    - `map`, `filter`, `reduce`, `each`, `any`, `all`, `find`, `sort`, `sort_by` are VM built-in frames
-     (`Frame.hof` state machines stepped one transition per `run_inner` turn, each transition charged a VM
+     (`Frame.hof` state machines stepped one transition per `step_one` turn, each transition charged a VM
      step plus size-proportional clone/compare/shift charges). Callbacks are script function values invoked
      by pushing script VM frames (`push_script_frame`); script recursion and nested higher-order calls
      never recurse on the host stack and count towards `max_call_depth` and `max_memory`.
@@ -362,6 +362,37 @@ every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_dep
      are separated by newline, `;` or `,`. Scrutinee evaluated exactly once into a hidden slot. `match` is
      an expression yielding the chosen arm's value. If no pattern (with guard) matches, a script error
      `no matching arm in match expression` is raised at the `match` keyword line/column.
+
+9. `throw`, `try/catch` and stack traces (milestone 3):
+   - `throw value` is a statement raising any value (`StmtKind.Throw`, `Op.Throw`); `try { ... } catch (e) { ... }`
+     is an expression (`ExprKind.TryCatch`, `catch { ... }` without a binding is also allowed). Both blocks
+     have normal statement scoping and yield their last expression as the result of `try`.
+   - Runtime script errors (overflow, division by zero, bad index, missing key, type errors, wrong runtime
+     call arity, `match` failure, `to_int` on NaN/inf/out-of-range, and native `c.err` errors or argument
+     helpers setting `c.err`) are **catchable**. The catch binding receives a map
+     `#{ "col": c, "line": l, "message": "..." }` (accessed as `e.message`, `e.line`, `e.col`) for runtime
+     errors, and arrives **as the thrown value itself** for `throw value`. Uncaught `throw v` fails the run
+     with `uncaught throw: <display of v>` at the `throw` keyword span.
+   - **Limit errors are never catchable**: step limit, memory limit, call depth limit, string length limit,
+     value nesting limit and source length limit carry `ScriptError.limit_error = true` and bypass all
+     handlers (`unwind` is not attempted; `try/catch` around `while true {}` still ends in `Failed`).
+   - Unwinding is iterative and host-stack safe: `TryHandler { frame_depth, stack_base, catch_ip }` entries
+     form a handler stack per VM; an error or throw pops the innermost handler, drops frames above
+     `frame_depth` (releasing slot, stack and HOF state memory), pops operand stack values down to
+     `stack_base` releasing their `val_mem`, sets the handler frame's `ip = catch_ip` and pushes the payload
+     onto the operand stack, which `StoreLocal(catch_slot)` then binds to the catch variable. `break` and
+     `continue` out of `try` blocks emit `UnwindTry(n)` to close inner handlers; `return` and normal function
+     return prune handlers by `frame_depth`; HOF callback errors unwind through the HOF frame. HOF state
+     memory is accounted on every frame drop so memory bytes never leak across repeated throws.
+   - Uncaught `ScriptError` and uncatchable limit errors carry `trace: Vec<TraceFrame>` (each with `name`,
+     `line`, `col`), innermost first, **bounded to 32 entries** and skipping HOF state-machine frames.
+     Entry 0 is the error site `(line, col)` in the innermost script function; outer entries are the call
+     instruction positions in caller frames. `ScriptError.display()` formats the error followed by
+     `\n  at NAME (line L, col C)` lines; the CLI prints this to stderr via `err.display()`.
+   - Host resume protocol: `Vm.run` remains non-failing and resumable. On `VmExit.HostCall` the host either
+     calls `vm.resume_host(v, sp)` or `vm.resume_host_err(msg, sp)` (both non-failing setters storing a
+     pending `HostReply`) and calls `vm.run` again; host errors then flow through the same catchable path as
+     VM runtime errors instead of escaping `Engine.run` uncatchably.
 
 ## Status
 

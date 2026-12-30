@@ -75,6 +75,7 @@ pub enum ExprKind {
     Closure(Vec<Param>, Vec<u64>),
     CallExpr(u64, Vec<u64>),
     Match(u64, Vec<MatchArmAst>),
+    TryCatch(Vec<u64>, str, Vec<u64>),
 }
 
 pub struct Expr {
@@ -92,6 +93,7 @@ pub enum StmtKind {
     ForRange(str, u64, u64, bool, Vec<u64>),
     Break(u64),
     Continue,
+    Throw(u64),
 }
 
 pub struct Stmt {

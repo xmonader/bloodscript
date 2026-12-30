@@ -74,10 +74,11 @@ pub fn Engine.run<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val fails { Sc
                 let call = Call { args: args, ret: .Unit, err: .None }
                 run(mut ctx, mut call)
                 if call.err is .Some(msg) {
-                    fail ScriptError { msg: msg.clone(), line: sp.line, col: sp.col }
+                    vm.resume_host_err(msg, sp)
+                } else {
+                    let ret = std.mem.replace(mut call.ret, .Unit)
+                    vm.resume_host(move ret, sp)
                 }
-                let ret = std.mem.replace(mut call.ret, .Unit)
-                vm.resume_host(move ret, sp)?
             },
         }
     }

@@ -322,7 +322,14 @@ pub fn step_hof_frame(mut vm: Vm, script: Script, ti: u64) -> Option<Val> fails 
     let opt = std.mem.replace(mut vm.frames[ti].hof, .None)
     let .Some(hs) = opt else { return .None }
     let pre_mem = hof_state_mem(hs)
-    let plan = plan_hof_step(mut vm, script, ti, mut hs)?
+    let plan = plan_hof_step(mut vm, script, ti, mut hs) catch { e => {
+        if ti < vm.frames.len() {
+            vm.frames[ti].hof = .Some(move hs)
+        } else {
+            release_mem(mut vm, pre_mem)
+        }
+        fail e
+    } }
     let sp = hs.span
     if plan.act == HP_FINISH {
         release_mem(mut vm, pre_mem)

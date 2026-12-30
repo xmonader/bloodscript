@@ -53,6 +53,9 @@ pub enum TokenKind {
     Continue,
     StrInterp(Vec<StrSeg>),
     Match,
+    Try,
+    Catch,
+    Throw,
     Pipe,
     Let,
     If,
@@ -111,6 +114,9 @@ fn keyword_kind(word: str) -> TokenKind {
     if word == "break" { return .Break }
     if word == "continue" { return .Continue }
     if word == "match" { return .Match }
+    if word == "try" { return .Try }
+    if word == "catch" { return .Catch }
+    if word == "throw" { return .Throw }
     TokenKind.Ident(word.clone())
 }
 

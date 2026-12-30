@@ -362,11 +362,18 @@ pub struct NativeInfo {
     pub arity: u64,
 }
 
+pub struct TraceFrame {
+    pub name: str,
+    pub line: u64,
+    pub col: u64,
+}
+
 pub struct ScriptError {
     pub msg: str,
     pub line: u64,
     pub col: u64,
     pub limit_error: bool = false,
+    pub trace: Vec<TraceFrame> = [],
 }
 
 pub fn limit_script_err(msg: str, line: u64, col: u64) -> ScriptError {
@@ -374,5 +381,10 @@ pub fn limit_script_err(msg: str, line: u64, col: u64) -> ScriptError {
 }
 
 pub fn ScriptError.display(e: ScriptError) -> str {
-    "line ${e.line}, col ${e.col}: ${e.msg}"
+    let out: str = "line ${e.line}, col ${e.col}: ${e.msg}"
+    for i in 0..e.trace.len() {
+        let t = e.trace[i]
+        out.push("\n  at ${t.name} (line ${t.line}, col ${t.col})")
+    }
+    out
 }

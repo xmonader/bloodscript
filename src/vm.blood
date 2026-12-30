@@ -6,6 +6,25 @@ pub enum VmExit {
     Failed(ScriptError),
 }
 
+enum StepOut {
+    Next,
+    Done(Val),
+    HostCall(u64, Vec<Val>, Span),
+    Thrown(Val, Span),
+}
+
+enum HostReply {
+    Val(Val, Span),
+    Err(str, Span),
+}
+
+@derive(Copy)
+struct TryHandler {
+    frame_depth: u64,
+    stack_base: u64,
+    catch_ip: u64,
+}
+
 struct Frame {
     fn_index: u64,
     ip: u64,
@@ -24,6 +43,8 @@ pub struct Vm {
     max_value_depth: u64,
     mem_bytes: u64,
     limits: Limits,
+    handlers: Vec<TryHandler>,
+    host_reply: Option<HostReply>,
 }
 
 @inline
@@ -40,19 +61,15 @@ pub fn Vm.create(limits: Limits, script: Script) -> Vm {
     let start = if script.fns.len() > 0 { script.fns[0].start } else { 0 }
     let init_slots = slots.len()
     let frames: Vec<Frame> = [Frame { fn_index: 0, ip: start, slots: slots, stack: [], hof: .None }]
-    Vm { frames: frames, steps: 0, max_steps: limits.max_steps, max_call_depth: limits.max_call_depth, max_memory: limits.max_memory, max_string_len: limits.max_string_len, max_value_depth: limits.max_value_depth, mem_bytes: init_slots * 32, limits: limits }
+    Vm { frames: frames, steps: 0, max_steps: limits.max_steps, max_call_depth: limits.max_call_depth, max_memory: limits.max_memory, max_string_len: limits.max_string_len, max_value_depth: limits.max_value_depth, mem_bytes: init_slots * 32, limits: limits, handlers: [], host_reply: .None }
 }
 
-pub fn Vm.resume_host(mut vm: Vm, move v: Val, sp: Span) fails { ScriptError } {
-    if !val_within_limits(v, vm.max_string_len, vm.max_value_depth) {
-        fail limit_script_err("host return value exceeds string or nesting limits", sp.line, sp.col)
-    }
-    let vmem = val_mem_quick(v)
-    charge_mem(mut vm, vmem, sp)?
-    if vm.frames.len() > 0 {
-        let ti = vm.frames.len() - 1
-        vm.frames[ti].stack.push(move v)
-    }
+pub fn Vm.resume_host(mut vm: Vm, move v: Val, sp: Span) {
+    vm.host_reply = .Some(HostReply.Val(move v, sp))
+}
+
+pub fn Vm.resume_host_err(mut vm: Vm, msg: str, sp: Span) {
+    vm.host_reply = .Some(HostReply.Err(msg.clone(), sp))
 }
 
 @inline
@@ -298,9 +315,9 @@ fn push_script_frame(mut vm: Vm, script: Script, fn_idx: u64, move args: Vec<Val
     }
 }
 
-fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
+fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
     loop {
-        if vm.frames.len() == 0 { return .Done(.Unit) }
+        if vm.frames.len() == 0 { return .Done(Val.Unit) }
         let ti = vm.frames.len() - 1
         if vm.frames[ti].hof is .Some(_) {
             let hsp = hof_frame_span(vm, ti)
@@ -829,6 +846,22 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
             .MatchFail => {
                 fail vm_err("no matching arm in match expression", sp)
             },
+            .PushTry(catch_ip) => {
+                if catch_ip >= script.code.len() { fail vm_err("try target out of range", sp) }
+                let st_len = vm.frames[ti].stack.len()
+                vm.handlers.push(TryHandler { frame_depth: vm.frames.len(), stack_base: st_len, catch_ip: catch_ip })
+            },
+            .PopTry => {
+                if vm.handlers.len() > 0 { vm.handlers.truncate(vm.handlers.len() - 1) }
+            },
+            .UnwindTry(n) => {
+                if n > vm.handlers.len() { fail vm_err("try handler stack underflow", sp) }
+                if n > 0 { vm.handlers.truncate(vm.handlers.len() - n) }
+            },
+            .Throw => {
+                let v = pop_val(mut vm, sp)?
+                return .Thrown(move v, sp)
+            },
             .DropTo(target) => {
                 if vm.frames[ti].stack.len() < target { fail vm_err("stack underflow on loop control jump", sp) }
                 while vm.frames[ti].stack.len() > target {
@@ -885,9 +918,10 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 for s in 0..vm.frames[ti].stack.len() {
                     leftover = leftover + val_mem(vm.frames[ti].stack[s])
                 }
-                if vm.frames[ti].hof is .Some(h) { leftover += val_mem(Val.Unit) }
+                if vm.frames[ti].hof is .Some(h) { leftover += hof_state_mem(h) }
                 release_mem(mut vm, leftover)
                 vm.frames.truncate(vm.frames.len() - 1)
+                prune_handlers(mut vm)
                 if vm.frames.len() == 0 {
                     return .Done(ret)
                 }
@@ -895,9 +929,164 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
             },
         }
         }
+        return .Next
     }
 }
 
+fn prune_handlers(mut vm: Vm) {
+    let n = vm.frames.len()
+    while vm.handlers.len() > 0 {
+        let last = vm.handlers.len() - 1
+        if vm.handlers[last].frame_depth <= n { break }
+        vm.handlers.truncate(last)
+    }
+}
+
+fn release_top_frame_all(mut vm: Vm) {
+    if vm.frames.len() == 0 { return }
+    let ti = vm.frames.len() - 1
+    let leftover: u64 = 0
+    for s in 0..vm.frames[ti].slots.len() { leftover += val_mem(vm.frames[ti].slots[s]) }
+    for s in 0..vm.frames[ti].stack.len() { leftover += val_mem(vm.frames[ti].stack[s]) }
+    if vm.frames[ti].hof is .Some(h) { leftover += hof_state_mem(h) }
+    release_mem(mut vm, leftover)
+    vm.frames.truncate(ti)
+    prune_handlers(mut vm)
+}
+
+fn drop_stack_to_unwind(mut vm: Vm, base: u64) -> bool {
+    if vm.frames.len() == 0 { return false }
+    let ti = vm.frames.len() - 1
+    if vm.frames[ti].stack.len() < base { return false }
+    while vm.frames[ti].stack.len() > base {
+        let top = vm.frames[ti].stack.len() - 1
+        let v = std.mem.replace(mut vm.frames[ti].stack[top], Val.Unit)
+        vm.frames[ti].stack.truncate(top)
+        release_mem(mut vm, val_mem(v))
+    }
+    true
+}
+
+fn unwind_last_handler(mut vm: Vm, move payload: Val) -> bool {
+    if vm.handlers.len() == 0 { return false }
+    let hi = vm.handlers.len() - 1
+    let h = vm.handlers[hi]
+    vm.handlers.truncate(hi)
+    while vm.frames.len() > h.frame_depth {
+        release_top_frame_all(mut vm)
+    }
+    if h.frame_depth == 0 || h.frame_depth > vm.frames.len() { return false }
+    if !drop_stack_to_unwind(mut vm, h.stack_base) { return false }
+    let ti = h.frame_depth - 1
+    vm.frames[ti].ip = h.catch_ip
+    let pmem = val_mem(payload)
+    vm.mem_bytes += pmem
+    vm.frames[ti].stack.push(move payload)
+    true
+}
+
+fn build_error_map(msg: str, line: u64, col: u64) -> Val {
+    let fs: Vec<MapField> = []
+    let _ = map_set_in_place(mut fs, "message", .Text(msg.clone()))
+    let _ = map_set_in_place(mut fs, "line", .Int(line.to_i64()))
+    let _ = map_set_in_place(mut fs, "col", .Int(col.to_i64()))
+    Val.Obj(fs)
+}
+
+fn attach_trace(move e: ScriptError, vm: Vm, script: Script) -> ScriptError {
+    let max_tr: u64 = 32
+    let tr: Vec<TraceFrame> = []
+    let idx = vm.frames.len()
+    while idx > 0 && tr.len() < max_tr {
+        idx -= 1
+        if vm.frames[idx].hof is .None {
+            let fi = vm.frames[idx].fn_index
+            let nm = if fi < script.fns.len() { script.fns[fi].name.clone() } else { "<unknown>" }
+            if tr.len() == 0 {
+                tr.push(TraceFrame { name: nm, line: e.line, col: e.col })
+            } else {
+                let fip = vm.frames[idx].ip
+                if fip > 0 && fip - 1 < script.code.len() {
+                    tr.push(TraceFrame { name: nm, line: script.code[fip - 1].span.line, col: script.code[fip - 1].span.col })
+                } else {
+                    tr.push(TraceFrame { name: nm, line: e.line, col: e.col })
+                }
+            }
+        }
+    }
+    e.trace = tr
+    e
+}
+
+fn step_one_catch(mut vm: Vm, script: Script) -> Result<StepOut, ScriptError> {
+    let out = step_one(mut vm, script) catch { e => return .Err(e) }
+    .Ok(out)
+}
+
 pub fn Vm.run(mut vm: Vm, script: Script) -> VmExit {
-    run_inner(mut vm, script) catch { e => VmExit.Failed(e) }
+    loop {
+        if vm.host_reply is .Some(_) {
+            let hr = std.mem.replace(mut vm.host_reply, .None)
+            if hr is .Some(hrv) {
+                match hrv {
+                    .Val(v, hsp) => {
+                        if !val_within_limits(v, vm.max_string_len, vm.max_value_depth) {
+                            let e = limit_script_err("host return value exceeds string or nesting limits", hsp.line, hsp.col)
+                            return .Failed(attach_trace(move e, vm, script))
+                        }
+                        let vmem = val_mem_quick(v)
+                        if vmem > vm.max_memory || vm.mem_bytes > vm.max_memory - vmem {
+                            let e = limit_script_err("memory limit exceeded", hsp.line, hsp.col)
+                            return .Failed(attach_trace(move e, vm, script))
+                        }
+                        if vm.frames.len() == 0 {
+                            let e = vm_err("internal VM error: no frame", hsp)
+                            return .Failed(attach_trace(move e, vm, script))
+                        }
+                        vm.mem_bytes += vmem
+                        let ti = vm.frames.len() - 1
+                        vm.frames[ti].stack.push(move v)
+                    },
+                    .Err(msg, hsp) => {
+                        let e = vm_err(msg, hsp)
+                        if vm.handlers.len() == 0 { return .Failed(attach_trace(move e, vm, script)) }
+                        let payload = build_error_map(e.msg, e.line, e.col)
+                        if !unwind_last_handler(mut vm, move payload) {
+                            return .Failed(attach_trace(move e, vm, script))
+                        }
+                    },
+                }
+            }
+            continue
+        }
+        match step_one_catch(mut vm, script) {
+            .Ok(so) => {
+                match so {
+                    .Done(v) => return .Done(v),
+                    .HostCall(ni, args, sp) => return .HostCall(ni, args, sp),
+                    .Next => (),
+                    .Thrown(v, tsp) => {
+                        if vm.handlers.len() == 0 {
+                            let d = val_display(v)
+                            let e = vm_err(std.text.concat("uncaught throw: ", d), tsp)
+                            return .Failed(attach_trace(move e, vm, script))
+                        }
+                        if !unwind_last_handler(mut vm, move v) {
+                            let e = vm_err("internal VM error during throw unwind", tsp)
+                            return .Failed(attach_trace(move e, vm, script))
+                        }
+                    },
+                }
+            },
+            .Err(e) => {
+                if e.limit_error || vm.handlers.len() == 0 {
+                    return .Failed(attach_trace(move e, vm, script))
+                }
+                let payload = build_error_map(e.msg, e.line, e.col)
+                if !unwind_last_handler(mut vm, move payload) {
+                    return .Failed(attach_trace(move e, vm, script))
+                }
+            },
+        }
+    }
 }

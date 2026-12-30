@@ -10,6 +10,7 @@ struct LoopCtx {
     breaks: Vec<u64>,
     continues: Vec<u64>,
     res_slot: u64,
+    try_open: u64,
 }
 
 struct NameSets {
@@ -53,6 +54,7 @@ struct CState {
     move_stmt_ok: bool,
     fn_locals: Vec<FnLocal>,
     fn_by_name: std.SecureMap<str, u64>,
+    try_open: u64,
 }
 
 struct LookupTables {
@@ -143,6 +145,7 @@ fn free_in_stmts(stmts: [u64], ast: Ast, ns: NameSets, mut bound: std.SecureMap<
             .Expr(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
             .Return(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
             .Break(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
+            .Throw(e) => free_in_expr(e, ast, ns, mut bound, mut seen, mut order),
             .Continue => (),
             .ForArr(vn, it, body) => {
                 free_in_expr(it, ast, ns, mut bound, mut seen, mut order)
@@ -229,6 +232,12 @@ fn free_in_expr(eid: u64, ast: Ast, ns: NameSets, mut bound: std.SecureMap<str, 
             free_in_stmts(body, ast, ns, mut bound, mut seen, mut order)
         },
         .Loop(body) => free_in_stmts(body, ast, ns, mut bound, mut seen, mut order),
+        .TryCatch(tb, cn, cb) => {
+            free_in_stmts(tb, ast, ns, mut bound, mut seen, mut order)
+            if cn.len() > 0 { b_add(mut bound, cn) }
+            free_in_stmts(cb, ast, ns, mut bound, mut seen, mut order)
+            if cn.len() > 0 { b_sub(mut bound, cn) }
+        },
         .Closure(cps, cbody) => {
             let p_added: Vec<str> = []
             for p in 0..cps.len() { b_add(mut bound, cps[p].name); p_added.push(cps[p].name.clone()) }
@@ -257,6 +266,7 @@ fn walk_units_in_stmts(stmts: [u64], ast: Ast, parent_u: u64, mut units: Vec<FnU
             .Expr(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
             .Return(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
             .Break(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+            .Throw(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
             .Continue => (),
             .ForArr(_, it, body) => {
                 walk_units_in_expr(it, ast, parent_u, mut units, mut stmt_units, mut expr_units)
@@ -324,6 +334,10 @@ fn walk_units_in_expr(eid: u64, ast: Ast, parent_u: u64, mut units: Vec<FnUnit>,
             walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units)
         },
         .Loop(body) => walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units),
+        .TryCatch(tb, _, cb) => {
+            walk_units_in_stmts(tb, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+            walk_units_in_stmts(cb, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+        },
         .Match(scr, arms) => {
             walk_units_in_expr(scr, ast, parent_u, mut units, mut stmt_units, mut expr_units)
             for i in 0..arms.len() {
@@ -404,6 +418,10 @@ fn op_stack_delta(op: Op, tables: LookupTables, places: [PlaceSpec]) -> i64 {
         .StartHof(_, argc) => 0 - argc.to_i64(),
         .MatchPat(_, _, _, _) => 0,
         .MatchFail => 0,
+        .PushTry(_) => 0,
+        .PopTry => 0,
+        .UnwindTry(_) => 0,
+        .Throw => -1,
     }
 }
 
@@ -443,6 +461,14 @@ fn patch_range_end(mut code: Vec<Instr>, idx: u64, target: u64) {
                 .ForRangeNext(a, b, ls, _) => code[idx].op = Op.ForRangeNext(a, b, ls, target),
                 _ => (),
             }
+        }
+    }
+}
+
+fn patch_push_try(mut code: Vec<Instr>, idx: u64, target: u64) {
+    if idx < code.len() {
+        if code[idx].op is .PushTry {
+            code[idx].op = Op.PushTry(target)
         }
     }
 }
@@ -593,7 +619,7 @@ fn compile_while(cond: u64, body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr
     compile_expr(cond, ast, mut code, mut c, tables, mut places)?
     let jf = code.len()
     emit_c(mut code, Op.JumpIfFalse(0), cond_sp, mut c, tables, places)
-    c.loops.push(LoopCtx { base_stack: loop_base, breaks: [], continues: [], res_slot: res_slot })
+    c.loops.push(LoopCtx { base_stack: loop_base, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
     compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     c.stack_depth = loop_base
     emit_c(mut code, Op.Jump(start), sp, mut c, tables, places)
@@ -608,7 +634,7 @@ fn compile_loop_expr(body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut 
     let loop_base = c.stack_depth
     let loop_start = code.len()
     let res_slot = alloc_slot(mut c, tables.limits, sp)?
-    c.loops.push(LoopCtx { base_stack: loop_base, breaks: [], continues: [], res_slot: res_slot })
+    c.loops.push(LoopCtx { base_stack: loop_base, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
     compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     c.stack_depth = loop_base
     emit_c(mut code, Op.Jump(loop_start), sp, mut c, tables, places)
@@ -635,7 +661,7 @@ fn compile_for_range(vname: str, start_e: u64, end_e: u64, inclusive: bool, body
     if inclusive { emit_c(mut code, Op.Le, sp, mut c, tables, places) } else { emit_c(mut code, Op.Lt, sp, mut c, tables, places) }
     let jf = code.len()
     emit_c(mut code, Op.JumpIfFalse(0), sp, mut c, tables, places)
-    c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [], res_slot: res_slot })
+    c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
     declare_local(mut c, vname, var_slot, tables.limits, sp)?
     compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     leave_scope(mut c, saved_outer, saved_fn_outer)
@@ -668,7 +694,7 @@ fn compile_for_arr(vname: str, arr_e: u64, body: [u64], sp: Span, ast: Ast, mut 
     emit_c(mut code, Op.Lt, sp, mut c, tables, places)
     let jf = code.len()
     emit_c(mut code, Op.JumpIfFalse(0), sp, mut c, tables, places)
-    c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [], res_slot: res_slot })
+    c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [], res_slot: res_slot, try_open: c.try_open })
     declare_local(mut c, vname, var_slot, tables.limits, sp)?
     emit_c(mut code, Op.SlotIndexGet(arr_slot, idx_slot), sp, mut c, tables, places)
     emit_c(mut code, Op.StoreLocal(var_slot), sp, mut c, tables, places)
@@ -699,6 +725,10 @@ fn compile_jump_stmt(is_break: bool, val_eid: u64, sp: Span, ast: Ast, mut code:
         compile_expr(val_eid, ast, mut code, mut c, tables, mut places)?
         let rs = c.loops[li].res_slot
         emit_c(mut code, Op.StoreLocal(rs), sp, mut c, tables, places)
+    }
+    let ltry = c.loops[li].try_open
+    if c.try_open > ltry {
+        emit_c(mut code, Op.UnwindTry(c.try_open - ltry), sp, mut c, tables, places)
     }
     emit_c(mut code, Op.DropTo(base), sp, mut c, tables, places)
     let ji = code.len()
@@ -1041,6 +1071,9 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         .Match(scr, arms) => {
             compile_match(scr, arms, sp, ast, mut code, mut c, tables, mut places)?
         },
+        .TryCatch(tb, cn, cb) => {
+            compile_try_catch(tb, cn, cb, sp, ast, mut code, mut c, tables, mut places)?
+        },
         .Closure(_, _) => {
             let .Some(ui) = tables.expr_units.get_cloned(eid) else {
                 fail cerr("internal closure unit missing", sp)
@@ -1127,6 +1160,29 @@ fn compile_match(scrut: u64, arms: [MatchArmAst], sp: Span, ast: Ast, mut code: 
     emit_c(mut code, Op.MatchFail, sp, mut c, tables, places)
     let end_label = code.len()
     patch_list(mut code, end_jumps, end_label)
+    c.stack_depth = base_d + 1
+}
+
+fn compile_try_catch(tb: [u64], cname: str, cb: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    let base_d = c.stack_depth
+    let catch_slot = alloc_slot(mut c, tables.limits, sp)?
+    let push_idx = code.len()
+    emit_c(mut code, Op.PushTry(0), sp, mut c, tables, places)
+    c.try_open += 1
+    compile_stmt_list(tb, true, ast, mut code, mut c, tables, mut places, false)?
+    emit_c(mut code, Op.PopTry, sp, mut c, tables, places)
+    c.try_open -= 1
+    let j_end = code.len()
+    emit_c(mut code, Op.Jump(0), sp, mut c, tables, places)
+    patch_push_try(mut code, push_idx, code.len())
+    c.stack_depth = base_d + 1
+    emit_c(mut code, Op.StoreLocal(catch_slot), sp, mut c, tables, places)
+    let saved_locals = c.locals.len()
+    let saved_fn_locals = c.fn_locals.len()
+    if cname.len() > 0 { declare_local(mut c, cname, catch_slot, tables.limits, sp)? }
+    compile_stmt_list(cb, true, ast, mut code, mut c, tables, mut places, false)?
+    leave_scope(mut c, saved_locals, saved_fn_locals)
+    patch_target(mut code, j_end, code.len())
     c.stack_depth = base_d + 1
 }
 
@@ -1222,6 +1278,10 @@ fn compile_stmt(sid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
             c.stack_depth = bsd
         },
         .Break(bv) => compile_jump_stmt(true, bv, sp, ast, mut code, mut c, tables, mut places)?,
+        .Throw(e) => {
+            compile_expr(e, ast, mut code, mut c, tables, mut places)?
+            emit_c(mut code, Op.Throw, sp, mut c, tables, places)
+        },
         .Continue => compile_jump_stmt(false, 0, sp, ast, mut code, mut c, tables, mut places)?,
     }
 }
@@ -1278,6 +1338,10 @@ fn count_var_names_expr(eid: u64, ast: Ast, mut map: std.SecureMap<str, u64>, ad
             count_var_names_in_stmts(body, ast, mut map, add)
         },
         .Loop(body) => count_var_names_in_stmts(body, ast, mut map, add),
+        .TryCatch(tb, _, cb) => {
+            count_var_names_in_stmts(tb, ast, mut map, add)
+            count_var_names_in_stmts(cb, ast, mut map, add)
+        },
         .Match(scr, arms) => {
             count_var_names_expr(scr, ast, mut map, add)
             for i in 0..arms.len() {
@@ -1309,6 +1373,7 @@ fn count_var_names_in_stmts(stmts: [u64], ast: Ast, mut map: std.SecureMap<str, 
                 count_var_names_in_stmts(body, ast, mut map, add)
             },
             .Break(bv) => count_var_names_expr(bv, ast, mut map, add),
+            .Throw(e) => count_var_names_expr(e, ast, mut map, add),
             .Continue => (),
         }
     }
@@ -1327,6 +1392,7 @@ fn expr_has_loop(eid: u64, ast: Ast) -> bool {
     match ast.exprs[eid].kind {
         .While(_, _) => true,
         .Loop(_) => true,
+        .TryCatch(_, _, _) => true,
         .Match(_, _) => true,
         .Closure(_, _) => false,
         .Unary(_, a) => expr_has_loop(a, ast),
@@ -1368,6 +1434,7 @@ fn stmt_has_loop(sid: u64, ast: Ast) -> bool {
         .Return(e) => expr_has_loop(e, ast),
         .Fn(_, _, _, _) => false,
         .Break(bv) => expr_has_loop(bv, ast),
+        .Throw(e) => expr_has_loop(e, ast),
         .Continue => false,
     }
 }
@@ -1411,7 +1478,7 @@ fn predeclare_block_fns(stmts: [u64], saved_locals: u64, ast: Ast, mut c: CState
 
 fn compile_unit_into(u_idx: u64, ast: Ast, mut code: Vec<Instr>, mut places: Vec<PlaceSpec>, tables: LookupTables) -> FnInfo fails { ScriptError } {
     let start_pc = code.len()
-    let c = CState { locals: [], by_name: new_str_u64_map(), next_slot: 0, stack_depth: 0, loops: [], var_remaining: new_str_u64_map(), move_stmt_ok: false, fn_locals: [], fn_by_name: new_str_u64_map() }
+    let c = CState { locals: [], by_name: new_str_u64_map(), next_slot: 0, stack_depth: 0, loops: [], var_remaining: new_str_u64_map(), move_stmt_ok: false, fn_locals: [], fn_by_name: new_str_u64_map(), try_open: 0 }
     for p in 0..tables.units[u_idx].params.len() {
         let ps = tables.units[u_idx].params[p].span
         let pn = tables.units[u_idx].params[p].name.clone()
@@ -1501,6 +1568,7 @@ fn direct_calls_stmts(stmts: [u64], ast: Ast, mut m: std.SecureMap<str, u64>) {
             .Expr(e) => direct_calls_expr(e, ast, mut m),
             .Return(e) => direct_calls_expr(e, ast, mut m),
             .Break(e) => direct_calls_expr(e, ast, mut m),
+            .Throw(e) => direct_calls_expr(e, ast, mut m),
             .ForArr(_, it, body) => { direct_calls_expr(it, ast, mut m); direct_calls_stmts(body, ast, mut m) },
             .ForRange(_, s, e, _, body) => { direct_calls_expr(s, ast, mut m); direct_calls_expr(e, ast, mut m); direct_calls_stmts(body, ast, mut m) },
             _ => (),
@@ -1527,6 +1595,7 @@ fn direct_calls_expr(eid: u64, ast: Ast, mut m: std.SecureMap<str, u64>) {
         .If(cond, tb, eb) => { direct_calls_expr(cond, ast, mut m); direct_calls_stmts(tb, ast, mut m); direct_calls_stmts(eb, ast, mut m) },
         .While(cond, body) => { direct_calls_expr(cond, ast, mut m); direct_calls_stmts(body, ast, mut m) },
         .Loop(body) => direct_calls_stmts(body, ast, mut m),
+        .TryCatch(tb, _, cb) => { direct_calls_stmts(tb, ast, mut m); direct_calls_stmts(cb, ast, mut m) },
         .Match(scr, arms) => {
             direct_calls_expr(scr, ast, mut m)
             for i in 0..arms.len() {

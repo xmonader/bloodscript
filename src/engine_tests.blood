@@ -246,7 +246,7 @@ test "VM core is directly resumable across HostCall events" {
                 assert ni == 0 && args.len() == 0
                 assert sp.line == 1 && (sp.col == 1 || sp.col == 15)
                 let idx = if ri == 0 { 0 } else { 1 }
-                vm.resume_host(resumes[idx].clone(), sp)?
+                vm.resume_host(resumes[idx].clone(), sp)
                 ri += 1
             },
             .Failed(err) => fail err,

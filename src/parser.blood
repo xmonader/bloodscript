@@ -108,6 +108,7 @@ fn expr_kind_height(p: Parser, kind: ExprKind) -> u64 {
         },
         .While(cond, body) => max2(expr_height_at(p, cond), stmts_height(p, body)) + 1,
         .Loop(body) => stmts_height(p, body) + 1,
+        .TryCatch(tb, _, cb) => max2(stmts_height(p, tb), stmts_height(p, cb)) + 1,
         _ => 1,
     }
 }
@@ -121,6 +122,7 @@ fn stmt_kind_height(p: Parser, kind: StmtKind) -> u64 {
         .ForArr(_, e, body) => max2(expr_height_at(p, e), stmts_height(p, body)) + 1,
         .ForRange(_, s, e, _, body) => max2(max2(expr_height_at(p, s), expr_height_at(p, e)), stmts_height(p, body)) + 1,
         .Break(e) => expr_height_at(p, e) + 1,
+        .Throw(e) => expr_height_at(p, e) + 1,
         .Continue => 1,
     }
 }
@@ -635,6 +637,26 @@ fn parse_match_after_kw(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
     add_expr(mut p, ExprKind.Match(scrut, arms), sp)?
 }
 
+fn parse_try_after_kw(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
+    p_enter(mut p)?
+    let (tb, _) = parse_block(mut p)?
+    p_skip_nl(mut p)
+    if !p_is(p, TokenKind.Catch) {
+        fail err_at("expected 'catch' after try block", p_peek(p).span)
+    }
+    let _ = p_bump(mut p)
+    let cname = ""
+    if p_is(p, TokenKind.LParen) {
+        let _ = p_bump(mut p)
+        let (nm, _) = p_ident(mut p)?
+        cname = nm
+        let _ = p_expect(mut p, TokenKind.RParen, "')' after catch variable")?
+    }
+    let (cb, _) = parse_block(mut p)?
+    p_leave(mut p)
+    add_expr(mut p, ExprKind.TryCatch(tb, cname, cb), sp)?
+}
+
 fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
     p_skip_nl(mut p)
     let t = p_bump(mut p)
@@ -680,6 +702,9 @@ fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
     }
     if t.kind == TokenKind.Match {
         return parse_match_after_kw(mut p, t.span)?
+    }
+    if t.kind == TokenKind.Try {
+        return parse_try_after_kw(mut p, t.span)?
     }
     if t.kind == TokenKind.Loop {
         let (body, _) = parse_block(mut p)?
@@ -763,6 +788,11 @@ fn parse_stmt(mut p: Parser) -> u64 fails { ScriptError } {
     if t.kind == TokenKind.Continue {
         let _ = p_bump(mut p)
         return add_stmt(mut p, StmtKind.Continue, t.span)?
+    }
+    if t.kind == TokenKind.Throw {
+        let _ = p_bump(mut p)
+        let tv = parse_expr(mut p)?
+        return add_stmt(mut p, StmtKind.Throw(tv), t.span)?
     }
     if t.kind == TokenKind.Return {
         let _ = p_bump(mut p)
