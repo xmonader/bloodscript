@@ -1,0 +1,61 @@
+namespace bloodscript
+
+@derive(Copy, Eq)
+pub enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+@derive(Copy, Eq)
+pub enum UnOp {
+    Neg,
+    Not,
+}
+
+pub enum ExprKind {
+    Int(i64),
+    Bool(bool),
+    Unit,
+    Str(str),
+    Var(str),
+    Unary(UnOp, u64),
+    Binary(BinOp, u64, u64),
+    Assign(str, u64),
+    Call(str, Vec<u64>),
+    If(u64, Vec<u64>, Vec<u64>),
+    While(u64, Vec<u64>),
+}
+
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+pub enum StmtKind {
+    Let(str, u64),
+    Expr(u64),
+    Fn(str, Vec<str>, Vec<u64>),
+    Return(u64),
+}
+
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+pub struct Ast {
+    pub exprs: Vec<Expr>,
+    pub stmts: Vec<Stmt>,
+    pub root: Vec<u64>,
+}

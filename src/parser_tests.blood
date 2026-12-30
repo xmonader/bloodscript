@@ -1,0 +1,98 @@
+namespace bloodscript
+
+priv fn parse_err(src: str, max_depth: u64) -> ScriptError {
+    let _ = parse_ast(src, max_depth) catch { e => return e }
+    ScriptError { msg: "expected parse error", line: 0, col: 0 }
+}
+
+test "parser precedence builds tree with spans" {
+    let ast = parse_ast("let a = 1 + 2 * 3", 64)?
+    assert ast.root.len() == 1
+    if ast.stmts[ast.root[0]].kind is .Let(name, init) {
+        assert name == "a"
+        if ast.exprs[init].kind is .Binary(op, l, r) {
+            assert op == BinOp.Add
+            assert ast.exprs[l].span.line == 1 && ast.exprs[l].span.col == 9
+            if ast.exprs[r].kind is .Binary(rop, _, _) { assert rop == BinOp.Mul } else { assert false }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "parser handles if expression chains, while and assignment" {
+    let src = "let x = if 1 < 2 { 10 } else if 2 < 3 { 20 } else { 30 }\nwhile x > 0 {\n x = x - 1\n x += 2\n}\nx"
+    let ast = parse_ast(src, 64)?
+    assert ast.root.len() == 3
+    if ast.stmts[ast.root[0]].kind is .Let(_, init) {
+        if ast.exprs[init].kind is .If(_, tb, eb) {
+            assert tb.len() == 1
+            assert eb.len() == 1
+            if ast.stmts[eb[0]].kind is .Expr(inner) {
+                assert ast.exprs[inner].kind is .If
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "parser handles fn, recursion, return and calls" {
+    let src = "fn fib(n) {\n if n < 2 { return n }\n return fib(n - 1) + fib(n - 2)\n}\nlet u = ()\nfib(fib(3))"
+    let ast = parse_ast(src, 64)?
+    assert ast.root.len() == 3
+    if ast.stmts[ast.root[0]].kind is .Fn(name, params, body) {
+        assert name == "fib"
+        assert params.len() == 1 && params[0] == "n"
+        assert body.len() == 2
+        if ast.stmts[body[1]].kind is .Return(v) {
+            assert ast.exprs[v].kind is .Binary
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "parser handles i64 MIN literal and rejects out of range" {
+    let ast = parse_ast("-9223372036854775808", 64)?
+    if ast.stmts[ast.root[0]].kind is .Expr(e) {
+        if ast.exprs[e].kind is .Int(n) { assert n == std.i64.MIN } else { assert false }
+    } else {
+        assert false
+    }
+    let e = parse_err("9223372036854775808", 64)
+    assert e.msg == "integer literal out of range"
+}
+
+test "parser errors carry exact line and column" {
+    let e1 = parse_err("let = 3", 64)
+    assert e1.msg == "expected identifier" && e1.line == 1 && e1.col == 5
+    let e2 = parse_err("let a = (1 + 2", 64)
+    assert e2.msg == "expected ')'" && e2.line == 1 && e2.col == 15
+    let e3 = parse_err("x = 1 y = 2", 64)
+    assert e3.msg == "expected newline after statement" && e3.line == 1 && e3.col == 7
+    let e4 = parse_err("if true {\n let a = 1\n", 64)
+    assert e4.msg == "unclosed block: expected '}'" && e4.line == 1 && e4.col == 9
+    let e5 = parse_err("1 = 2", 64)
+    assert e5.msg == "invalid assignment target" && e5.line == 1 && e5.col == 3
+}
+
+test "parser enforces nesting depth limit" {
+    let deep = "((((((((((((((((((((((1))))))))))))))))))))))"
+    let e = parse_err(deep, 8)
+    assert e.msg == "parser nesting limit exceeded"
+    assert e.line == 1 && e.col > 1
+    let ok = parse_ast(deep, 64)?
+    assert ok.root.len() == 1
+    let blocks = "if true { if true { if true { if true { 1 } } } }"
+    let eb = parse_err(blocks, 3)
+    assert eb.msg == "parser nesting limit exceeded"
+}

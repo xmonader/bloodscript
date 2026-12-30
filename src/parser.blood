@@ -1,0 +1,381 @@
+namespace bloodscript
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: u64,
+    exprs: Vec<Expr>,
+    stmts: Vec<Stmt>,
+    depth: u64,
+    max_depth: u64,
+}
+
+fn err_at(msg: str, sp: Span) -> ScriptError {
+    ScriptError { msg: msg.clone(), line: sp.line, col: sp.col }
+}
+
+fn p_peek(p: Parser) -> Token {
+    let n = p.tokens.len()
+    let idx = if p.pos < n { p.pos } else { n - 1 }
+    p.tokens[idx].clone()
+}
+
+fn p_peek_next(p: Parser) -> Token {
+    let n = p.tokens.len()
+    let idx = if p.pos + 1 < n { p.pos + 1 } else { n - 1 }
+    p.tokens[idx].clone()
+}
+
+fn p_bump(mut p: Parser) -> Token {
+    let t = p_peek(p)
+    if p.pos + 1 < p.tokens.len() {
+        p.pos += 1
+    }
+    t
+}
+
+fn p_is(p: Parser, kind: TokenKind) -> bool {
+    p_peek(p).kind == kind
+}
+
+fn p_skip_nl(mut p: Parser) {
+    while p_is(p, TokenKind.Newline) {
+        let _ = p_bump(mut p)
+    }
+}
+
+fn p_enter(mut p: Parser) fails { ScriptError } {
+    p.depth += 1
+    if p.depth > p.max_depth {
+        let sp = p_peek(p).span
+        fail err_at("parser nesting limit exceeded", sp)
+    }
+}
+
+fn p_leave(mut p: Parser) {
+    if p.depth > 0 { p.depth -= 1 }
+}
+
+fn add_expr(mut p: Parser, move kind: ExprKind, sp: Span) -> u64 {
+    p.exprs.push(Expr { kind: kind, span: sp })
+    p.exprs.len() - 1
+}
+
+fn add_stmt(mut p: Parser, move kind: StmtKind, sp: Span) -> u64 {
+    p.stmts.push(Stmt { kind: kind, span: sp })
+    p.stmts.len() - 1
+}
+
+fn expr_span(p: Parser, id: u64) -> Span {
+    if id < p.exprs.len() { p.exprs[id].span } else { Span { line: 1, col: 1 } }
+}
+
+fn p_expect(mut p: Parser, kind: TokenKind, what: str) -> Token fails { ScriptError } {
+    p_skip_nl(mut p)
+    let t = p_bump(mut p)
+    if t.kind != kind {
+        fail err_at("expected $what", t.span)
+    }
+    t
+}
+
+fn p_ident(mut p: Parser) -> (str, Span) fails { ScriptError } {
+    p_skip_nl(mut p)
+    let t = p_bump(mut p)
+    if t.kind is .Ident(name) { return (name.clone(), t.span) }
+    fail err_at("expected identifier", t.span)
+}
+
+fn bin_info(kind: TokenKind) -> Option<(BinOp, u64)> {
+    match kind {
+        .OrOr => .Some((BinOp.Or, 1)),
+        .AndAnd => .Some((BinOp.And, 2)),
+        .EqEq => .Some((BinOp.Eq, 3)),
+        .BangEq => .Some((BinOp.Ne, 3)),
+        .Lt => .Some((BinOp.Lt, 4)),
+        .Le => .Some((BinOp.Le, 4)),
+        .Gt => .Some((BinOp.Gt, 4)),
+        .Ge => .Some((BinOp.Ge, 4)),
+        .Plus => .Some((BinOp.Add, 5)),
+        .Minus => .Some((BinOp.Sub, 5)),
+        .Star => .Some((BinOp.Mul, 6)),
+        .Slash => .Some((BinOp.Div, 6)),
+        .Percent => .Some((BinOp.Rem, 6)),
+        _ => .None,
+    }
+}
+
+fn parse_expr(mut p: Parser) -> u64 fails { ScriptError } {
+    let lhs = parse_or(mut p)?
+    let t = p_peek(p)
+    let compound: Option<BinOp> = if t.kind == TokenKind.PlusEq {
+        .Some(BinOp.Add)
+    } else if t.kind == TokenKind.MinusEq {
+        .Some(BinOp.Sub)
+    } else if t.kind == TokenKind.StarEq {
+        .Some(BinOp.Mul)
+    } else if t.kind == TokenKind.SlashEq {
+        .Some(BinOp.Div)
+    } else if t.kind == TokenKind.PercentEq {
+        .Some(BinOp.Rem)
+    } else {
+        .None
+    }
+    if t.kind == TokenKind.Assign {
+        let name = match p.exprs[lhs].kind {
+            .Var(n) => n.clone(),
+            _ => fail err_at("invalid assignment target", t.span),
+        }
+        let _ = p_bump(mut p)
+        p_skip_nl(mut p)
+        let rhs = parse_expr(mut p)?
+        return add_expr(mut p, ExprKind.Assign(name, rhs), t.span)
+    }
+    if compound is .Some(op) {
+        let name = match p.exprs[lhs].kind {
+            .Var(n) => n.clone(),
+            _ => fail err_at("invalid assignment target", t.span),
+        }
+        let _ = p_bump(mut p)
+        p_skip_nl(mut p)
+        let rhs = parse_expr(mut p)?
+        let bin = add_expr(mut p, ExprKind.Binary(op, lhs, rhs), t.span)
+        return add_expr(mut p, ExprKind.Assign(name, bin), t.span)
+    }
+    lhs
+}
+
+fn parse_or(mut p: Parser) -> u64 fails { ScriptError } {
+    parse_bin(mut p, 1)?
+}
+
+fn parse_bin(mut p: Parser, min_prec: u64) -> u64 fails { ScriptError } {
+    let lhs = parse_unary(mut p)?
+    loop {
+        let t = p_peek(p)
+        if bin_info(t.kind) is .Some((op, prec)) {
+            if prec < min_prec { break }
+            let _ = p_bump(mut p)
+            p_skip_nl(mut p)
+            let rhs = parse_bin(mut p, prec + 1)?
+            lhs = add_expr(mut p, ExprKind.Binary(op, lhs, rhs), t.span)
+        } else {
+            break
+        }
+    }
+    lhs
+}
+
+fn parse_unary(mut p: Parser) -> u64 fails { ScriptError } {
+    p_enter(mut p)?
+    let out = parse_unary_body(mut p)?
+    p_leave(mut p)
+    out
+}
+
+fn parse_unary_body(mut p: Parser) -> u64 fails { ScriptError } {
+    p_skip_nl(mut p)
+    let t = p_peek(p)
+    if t.kind == TokenKind.Minus {
+        let _ = p_bump(mut p)
+        p_skip_nl(mut p)
+        let nt = p_peek(p)
+        if nt.kind is .Int(u) {
+            let _ = p_bump(mut p)
+            if u > 9223372036854775808 {
+                fail err_at("integer literal out of range", nt.span)
+            }
+            let n: i64 = if u == 9223372036854775808 { std.i64.MIN } else { 0 - u.to_i64() }
+            return add_expr(mut p, ExprKind.Int(n), t.span)
+        }
+        let arg = parse_unary(mut p)?
+        return add_expr(mut p, ExprKind.Unary(UnOp.Neg, arg), t.span)
+    }
+    if t.kind == TokenKind.Bang {
+        let _ = p_bump(mut p)
+        p_skip_nl(mut p)
+        let arg = parse_unary(mut p)?
+        return add_expr(mut p, ExprKind.Unary(UnOp.Not, arg), t.span)
+    }
+    parse_primary(mut p)?
+}
+
+fn parse_call_args(mut p: Parser) -> Vec<u64> fails { ScriptError } {
+    let args: Vec<u64> = []
+    // Opening `(` already consumed.
+    p_skip_nl(mut p)
+    if p_is(p, TokenKind.RParen) {
+        let _ = p_bump(mut p)
+        return args
+    }
+    loop {
+        args.push(parse_expr(mut p)?)
+        p_skip_nl(mut p)
+        if p_is(p, TokenKind.Comma) {
+            let _ = p_bump(mut p)
+            p_skip_nl(mut p)
+            if p_is(p, TokenKind.RParen) { break }
+        } else {
+            break
+        }
+    }
+    let _ = p_expect(mut p, TokenKind.RParen, "')' after arguments")?
+    args
+}
+
+fn parse_block(mut p: Parser) -> (Vec<u64>, Span) fails { ScriptError } {
+    let open = p_expect(mut p, TokenKind.LBrace, "'{'")?
+    p_enter(mut p)?
+    let stmts: Vec<u64> = []
+    loop {
+        p_skip_nl(mut p)
+        let t = p_peek(p)
+        if t.kind == TokenKind.RBrace {
+            let _ = p_bump(mut p)
+            break
+        }
+        if t.kind == TokenKind.Eof {
+            fail err_at("unclosed block: expected '}'", open.span)
+        }
+        stmts.push(parse_stmt(mut p)?)
+        let sep = p_peek(p)
+        if sep.kind == TokenKind.Newline {
+            p_skip_nl(mut p)
+        } else if sep.kind != TokenKind.RBrace {
+            fail err_at("expected newline or '}' after statement", sep.span)
+        }
+    }
+    p_leave(mut p)
+    (stmts, open.span)
+}
+
+fn parse_if_body(mut p: Parser, sp: Span) -> u64 fails { ScriptError } {
+    let cond = parse_expr(mut p)?
+    let (then_b, _) = parse_block(mut p)?
+    let saved_pos = p.pos
+    p_skip_nl(mut p)
+    let else_b: Vec<u64> = []
+    if p_is(p, TokenKind.Else) {
+        let _ = p_bump(mut p)
+        p_skip_nl(mut p)
+        if p_is(p, TokenKind.If) {
+            let _ = p_bump(mut p)
+            let inner_if = parse_if_body(mut p, sp)?
+            let sid = add_stmt(mut p, StmtKind.Expr(inner_if), sp)
+            else_b.push(sid)
+        } else {
+            let (eb, _) = parse_block(mut p)?
+            else_b = eb
+        }
+    } else {
+        p.pos = saved_pos
+    }
+    add_expr(mut p, ExprKind.If(cond, then_b, else_b), sp)
+}
+
+fn parse_primary(mut p: Parser) -> u64 fails { ScriptError } {
+    p_skip_nl(mut p)
+    let t = p_bump(mut p)
+    if t.kind is .Int(u) {
+        if u > 9223372036854775807 {
+            fail err_at("integer literal out of range", t.span)
+        }
+        return add_expr(mut p, ExprKind.Int(u.to_i64()), t.span)
+    }
+    if t.kind is .Bool(b) { return add_expr(mut p, ExprKind.Bool(b), t.span) }
+    if t.kind is .Str(s) { return add_expr(mut p, ExprKind.Str(s.clone()), t.span) }
+    if t.kind is .Ident(name) {
+        if p_is(p, TokenKind.LParen) {
+            let _ = p_bump(mut p)
+            let args = parse_call_args(mut p)?
+            return add_expr(mut p, ExprKind.Call(name.clone(), args), t.span)
+        }
+        return add_expr(mut p, ExprKind.Var(name.clone()), t.span)
+    }
+    if t.kind == TokenKind.LParen {
+        p_skip_nl(mut p)
+        if p_is(p, TokenKind.RParen) {
+            let _ = p_bump(mut p)
+            return add_expr(mut p, ExprKind.Unit, t.span)
+        }
+        let inner = parse_expr(mut p)?
+        let _ = p_expect(mut p, TokenKind.RParen, "')'")?
+        return inner
+    }
+    if t.kind == TokenKind.If {
+        return parse_if_body(mut p, t.span)?
+    }
+    fail err_at("expected expression", t.span)
+}
+
+fn parse_stmt(mut p: Parser) -> u64 fails { ScriptError } {
+    p_skip_nl(mut p)
+    let t = p_peek(p)
+    if t.kind == TokenKind.Let {
+        let _ = p_bump(mut p)
+        let (name, _) = p_ident(mut p)?
+        let _ = p_expect(mut p, TokenKind.Assign, "'=' after variable name")?
+        let init = parse_expr(mut p)?
+        return add_stmt(mut p, StmtKind.Let(name, init), t.span)
+    }
+    if t.kind == TokenKind.Fn {
+        let _ = p_bump(mut p)
+        let (name, _) = p_ident(mut p)?
+        let _ = p_expect(mut p, TokenKind.LParen, "'(' after function name")?
+        let params: Vec<str> = []
+        p_skip_nl(mut p)
+        if !p_is(p, TokenKind.RParen) {
+            loop {
+                let (pname, _) = p_ident(mut p)?
+                params.push(pname)
+                p_skip_nl(mut p)
+                if p_is(p, TokenKind.Comma) {
+                    let _ = p_bump(mut p)
+                    p_skip_nl(mut p)
+                    if p_is(p, TokenKind.RParen) { break }
+                } else {
+                    break
+                }
+            }
+        }
+        let _ = p_expect(mut p, TokenKind.RParen, "')' after parameters")?
+        let (body, _) = parse_block(mut p)?
+        return add_stmt(mut p, StmtKind.Fn(name, params, body), t.span)
+    }
+    if t.kind == TokenKind.While {
+        let _ = p_bump(mut p)
+        let cond = parse_expr(mut p)?
+        let (body, _) = parse_block(mut p)?
+        return add_stmt(mut p, StmtKind.Expr(add_expr(mut p, ExprKind.While(cond, body), t.span)), t.span)
+    }
+    if t.kind == TokenKind.Return {
+        let _ = p_bump(mut p)
+        let nt = p_peek(p)
+        if nt.kind == TokenKind.Newline || nt.kind == TokenKind.RBrace || nt.kind == TokenKind.Eof {
+            let u = add_expr(mut p, ExprKind.Unit, t.span)
+            return add_stmt(mut p, StmtKind.Return(u), t.span)
+        }
+        let val = parse_expr(mut p)?
+        return add_stmt(mut p, StmtKind.Return(val), t.span)
+    }
+    let e = parse_expr(mut p)?
+    add_stmt(mut p, StmtKind.Expr(e), t.span)
+}
+
+pub fn parse_ast(src: str, max_parse_depth: u64) -> Ast fails { ScriptError } {
+    let tokens = lex(src)?
+    let p = Parser { tokens: tokens, pos: 0, exprs: [], stmts: [], depth: 0, max_depth: max_parse_depth }
+    let root: Vec<u64> = []
+    loop {
+        p_skip_nl(mut p)
+        let t = p_peek(p)
+        if t.kind == TokenKind.Eof { break }
+        root.push(parse_stmt(mut p)?)
+        let sep = p_peek(p)
+        if sep.kind == TokenKind.Newline {
+            p_skip_nl(mut p)
+        } else if sep.kind != TokenKind.Eof {
+            fail err_at("expected newline after statement", sep.span)
+        }
+    }
+    Ast { exprs: p.exprs, stmts: p.stmts, root: root }
+}

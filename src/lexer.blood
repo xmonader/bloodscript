@@ -6,6 +6,7 @@ pub struct Span {
     pub col: u64,
 }
 
+@derive(Eq)
 pub enum TokenKind {
     Int(u64),
     Str(str),
