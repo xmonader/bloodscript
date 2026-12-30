@@ -1,0 +1,45 @@
+namespace bloodscript
+
+pub struct Engine<C> {
+    natives: Vec<Native<C>>,
+    pub limits: Limits,
+}
+
+pub fn Engine.create<C>() -> Engine<C> {
+    Engine { natives: [], limits: Limits.default() }
+}
+
+pub fn Engine.register<C>(mut e: Engine<C>, name: str, arity: u64, run: fn(mut C, mut Call) -> ()) {
+    e.natives.push(Native { name: name.clone(), arity: arity, run: run })
+}
+
+pub fn Engine.compile<C>(e: Engine<C>, src: str) -> Script fails { ScriptError } {
+    let infos: Vec<NativeInfo> = []
+    for i in 0..e.natives.len() {
+        infos.push(NativeInfo { name: e.natives[i].name.clone(), arity: e.natives[i].arity })
+    }
+    compile_script(src, infos, e.limits)?
+}
+
+pub fn Engine.run<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val fails { ScriptError } {
+    let vm = Vm.create(e.limits, script)
+    loop {
+        match vm.run(script) {
+            .Done(v) => return v,
+            .Failed(err) => fail err,
+            .HostCall(ni, args, sp) => {
+                if ni >= e.natives.len() {
+                    fail ScriptError { msg: "native index out of range", line: sp.line, col: sp.col }
+                }
+                let run = e.natives[ni].run
+                let call = Call { args: args, ret: .Unit, err: .None }
+                run(mut ctx, mut call)
+                if call.err is .Some(msg) {
+                    fail ScriptError { msg: msg.clone(), line: sp.line, col: sp.col }
+                }
+                let ret = std.mem.replace(mut call.ret, .Unit)
+                vm.resume_host(move ret)
+            },
+        }
+    }
+}

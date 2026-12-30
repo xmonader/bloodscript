@@ -1,0 +1,276 @@
+namespace bloodscript
+
+pub enum VmExit {
+    Done(Val),
+    HostCall(u64, Vec<Val>, Span),
+    Failed(ScriptError),
+}
+
+struct Frame {
+    fn_index: u64,
+    ip: u64,
+    slots: Vec<Val>,
+    stack: Vec<Val>,
+}
+
+pub struct Vm {
+    frames: Vec<Frame>,
+    steps: u64,
+    max_steps: u64,
+    max_call_depth: u64,
+}
+
+fn vm_err(msg: str, sp: Span) -> ScriptError {
+    ScriptError { msg: msg.clone(), line: sp.line, col: sp.col }
+}
+
+pub fn Vm.create(limits: Limits, script: Script) -> Vm {
+    let slots: Vec<Val> = if script.fns.len() > 0 { Vec.filled<Val>(script.fns[0].n_slots, .Unit) } else { [] }
+    let start = if script.fns.len() > 0 { script.fns[0].start } else { 0 }
+    let frames: Vec<Frame> = [Frame { fn_index: 0, ip: start, slots: slots, stack: [] }]
+    Vm { frames: frames, steps: 0, max_steps: limits.max_steps, max_call_depth: limits.max_call_depth }
+}
+
+pub fn Vm.resume_host(mut vm: Vm, move v: Val) {
+    if vm.frames.len() > 0 {
+        let ti = vm.frames.len() - 1
+        vm.frames[ti].stack.push(move v)
+    }
+}
+
+fn push_val(mut vm: Vm, move v: Val, sp: Span) fails { ScriptError } {
+    if vm.frames.len() == 0 { fail vm_err("internal VM error: no frame", sp) }
+    let ti = vm.frames.len() - 1
+    vm.frames[ti].stack.push(move v)
+}
+
+fn pop_val(mut vm: Vm, sp: Span) -> Val fails { ScriptError } {
+    if vm.frames.len() == 0 { fail vm_err("internal VM error: no frame", sp) }
+    let ti = vm.frames.len() - 1
+    if vm.frames[ti].stack.len() == 0 { fail vm_err("operand stack underflow", sp) }
+    vm.frames[ti].stack.pop() ?? Val.Unit
+}
+
+fn bin_arith(op: BinOp, a: Val, b: Val, sp: Span) -> Val fails { ScriptError } {
+    if op == BinOp.Eq { return .Bool(val_eq(a, b)) }
+    if op == BinOp.Ne { return .Bool(!val_eq(a, b)) }
+    if a is .Int(x) && b is .Int(y) {
+        if op == BinOp.Add {
+            return .Int(x.checked_add(y) catch { std.Overflow {} => fail vm_err("integer overflow", sp) })
+        }
+        if op == BinOp.Sub {
+            return .Int(x.checked_sub(y) catch { std.Overflow {} => fail vm_err("integer overflow", sp) })
+        }
+        if op == BinOp.Mul {
+            return .Int(x.checked_mul(y) catch { std.Overflow {} => fail vm_err("integer overflow", sp) })
+        }
+        if op == BinOp.Div {
+            let q = x.checked_div(y) catch {
+                std.Overflow {} => fail vm_err("integer overflow", sp),
+                std.DivByZero {} => fail vm_err("division by zero", sp),
+            }
+            return .Int(q)
+        }
+        if op == BinOp.Rem {
+            let r = x.checked_rem(y) catch {
+                std.Overflow {} => fail vm_err("integer overflow", sp),
+                std.DivByZero {} => fail vm_err("division by zero", sp),
+            }
+            return .Int(r)
+        }
+        if op == BinOp.Lt { return .Bool(x < y) }
+        if op == BinOp.Le { return .Bool(x <= y) }
+        if op == BinOp.Gt { return .Bool(x > y) }
+        if op == BinOp.Ge { return .Bool(x >= y) }
+        fail vm_err("invalid integer operator", sp)
+    }
+    if op == BinOp.Add && a is .Text(s1) && b is .Text(s2) {
+        let out = s1.clone()
+        out.push(s2)
+        return .Text(out)
+    }
+    if op == BinOp.Lt || op == BinOp.Le || op == BinOp.Gt || op == BinOp.Ge {
+        fail vm_err("comparison requires two integers", sp)
+    }
+    fail vm_err("arithmetic requires two integers", sp)
+}
+
+fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
+    loop {
+        if vm.frames.len() == 0 { return .Done(.Unit) }
+        let ti = vm.frames.len() - 1
+        let ip = vm.frames[ti].ip
+        if ip >= script.code.len() {
+            fail vm_err("program counter out of range", Span { line: 1, col: 1 })
+        }
+        let sp = script.code[ip].span
+        if vm.steps >= vm.max_steps {
+            fail vm_err("step limit exceeded", sp)
+        }
+        vm.steps += 1
+        vm.frames[ti].ip = ip + 1
+        match script.code[ip].op {
+            .ConstInt(n) => push_val(mut vm, .Int(n), sp)?,
+            .ConstBool(b) => push_val(mut vm, .Bool(b), sp)?,
+            .ConstStr(s) => push_val(mut vm, .Text(s.clone()), sp)?,
+            .ConstUnit => push_val(mut vm, .Unit, sp)?,
+            .LoadLocal(slot) => {
+                if slot >= vm.frames[ti].slots.len() {
+                    fail vm_err("local slot out of range", sp)
+                }
+                let v = vm.frames[ti].slots[slot].clone()
+                push_val(mut vm, move v, sp)?
+            },
+            .StoreLocal(slot) => {
+                let v = pop_val(mut vm, sp)?
+                if slot >= vm.frames[ti].slots.len() {
+                    fail vm_err("local slot out of range", sp)
+                }
+                vm.frames[ti].slots[slot] = v
+            },
+            .Pop => { let _ = pop_val(mut vm, sp)? },
+            .Add => {
+                let b = pop_val(mut vm, sp)?
+                let a = pop_val(mut vm, sp)?
+                push_val(mut vm, move bin_arith(BinOp.Add, a, b, sp)?, sp)?
+            },
+            .Sub => {
+                let b = pop_val(mut vm, sp)?
+                let a = pop_val(mut vm, sp)?
+                push_val(mut vm, move bin_arith(BinOp.Sub, a, b, sp)?, sp)?
+            },
+            .Mul => {
+                let b = pop_val(mut vm, sp)?
+                let a = pop_val(mut vm, sp)?
+                push_val(mut vm, move bin_arith(BinOp.Mul, a, b, sp)?, sp)?
+            },
+            .Div => {
+                let b = pop_val(mut vm, sp)?
+                let a = pop_val(mut vm, sp)?
+                push_val(mut vm, move bin_arith(BinOp.Div, a, b, sp)?, sp)?
+            },
+            .Rem => {
+                let b = pop_val(mut vm, sp)?
+                let a = pop_val(mut vm, sp)?
+                push_val(mut vm, move bin_arith(BinOp.Rem, a, b, sp)?, sp)?
+            },
+            .Eq => {
+                let b = pop_val(mut vm, sp)?
+                let a = pop_val(mut vm, sp)?
+                push_val(mut vm, move bin_arith(BinOp.Eq, a, b, sp)?, sp)?
+            },
+            .Ne => {
+                let b = pop_val(mut vm, sp)?
+                let a = pop_val(mut vm, sp)?
+                push_val(mut vm, move bin_arith(BinOp.Ne, a, b, sp)?, sp)?
+            },
+            .Lt => {
+                let b = pop_val(mut vm, sp)?
+                let a = pop_val(mut vm, sp)?
+                push_val(mut vm, move bin_arith(BinOp.Lt, a, b, sp)?, sp)?
+            },
+            .Le => {
+                let b = pop_val(mut vm, sp)?
+                let a = pop_val(mut vm, sp)?
+                push_val(mut vm, move bin_arith(BinOp.Le, a, b, sp)?, sp)?
+            },
+            .Gt => {
+                let b = pop_val(mut vm, sp)?
+                let a = pop_val(mut vm, sp)?
+                push_val(mut vm, move bin_arith(BinOp.Gt, a, b, sp)?, sp)?
+            },
+            .Ge => {
+                let b = pop_val(mut vm, sp)?
+                let a = pop_val(mut vm, sp)?
+                push_val(mut vm, move bin_arith(BinOp.Ge, a, b, sp)?, sp)?
+            },
+            .Neg => {
+                let v = pop_val(mut vm, sp)?
+                if v is .Int(n) {
+                    let r = n.checked_neg() catch { std.Overflow {} => fail vm_err("integer overflow", sp) }
+                    push_val(mut vm, .Int(r), sp)?
+                } else {
+                    fail vm_err("unary '-' requires an integer", sp)
+                }
+            },
+            .Not => {
+                let v = pop_val(mut vm, sp)?
+                if v is .Bool(b) {
+                    push_val(mut vm, .Bool(!b), sp)?
+                } else {
+                    fail vm_err("'!' requires a boolean", sp)
+                }
+            },
+            .EnsureBool => {
+                if vm.frames[ti].stack.len() == 0 || !(vm.frames[ti].stack[vm.frames[ti].stack.len() - 1] is .Bool) {
+                    fail vm_err("logical operator requires a boolean", sp)
+                }
+            },
+            .Jump(target) => {
+                if target >= script.code.len() { fail vm_err("jump target out of range", sp) }
+                vm.frames[ti].ip = target
+            },
+            .JumpIfFalse(target) => {
+                let v = pop_val(mut vm, sp)?
+                if v is .Bool(b) {
+                    if !b {
+                        if target >= script.code.len() { fail vm_err("jump target out of range", sp) }
+                        vm.frames[ti].ip = target
+                    }
+                } else {
+                    fail vm_err("condition must be a boolean", sp)
+                }
+            },
+            .JumpIfTrue(target) => {
+                let v = pop_val(mut vm, sp)?
+                if v is .Bool(b) {
+                    if b {
+                        if target >= script.code.len() { fail vm_err("jump target out of range", sp) }
+                        vm.frames[ti].ip = target
+                    }
+                } else {
+                    fail vm_err("condition must be a boolean", sp)
+                }
+            },
+            .CallScript(fi) => {
+                if fi >= script.fns.len() { fail vm_err("function index out of range", sp) }
+                let arity = script.fns[fi].arity
+                let nslots = script.fns[fi].n_slots
+                let start = script.fns[fi].start
+                if vm.frames.len() >= vm.max_call_depth {
+                    fail vm_err("call depth limit exceeded", sp)
+                }
+                if vm.frames[ti].stack.len() < arity { fail vm_err("argument stack underflow", sp) }
+                let slots: Vec<Val> = Vec.filled<Val>(nslots, .Unit)
+                for k in 0..arity {
+                    let dst = arity - 1 - k
+                    let arg = pop_val(mut vm, sp)?
+                    if dst < slots.len() { slots[dst] = arg }
+                }
+                vm.frames.push(Frame { fn_index: fi, ip: start, slots: slots, stack: [] })
+            },
+            .CallNative(ni, argc) => {
+                if vm.frames[ti].stack.len() < argc { fail vm_err("argument stack underflow", sp) }
+                let args: Vec<Val> = Vec.filled<Val>(argc, .Unit)
+                for k in 0..argc {
+                    let dst = argc - 1 - k
+                    let arg = pop_val(mut vm, sp)?
+                    if dst < args.len() { args[dst] = arg }
+                }
+                return .HostCall(ni, args, sp)
+            },
+            .Return => {
+                let ret = if vm.frames[ti].stack.len() > 0 { pop_val(mut vm, sp)? } else { Val.Unit }
+                vm.frames.truncate(vm.frames.len() - 1)
+                if vm.frames.len() == 0 {
+                    return .Done(ret)
+                }
+                push_val(mut vm, move ret, sp)?
+            },
+        }
+    }
+}
+
+pub fn Vm.run(mut vm: Vm, script: Script) -> VmExit {
+    run_inner(mut vm, script) catch { e => VmExit.Failed(e) }
+}

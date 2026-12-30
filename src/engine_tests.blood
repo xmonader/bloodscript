@@ -1,0 +1,256 @@
+namespace bloodscript
+
+@derive(Copy)
+struct TestHost {
+    hits: u64,
+    acc: i64,
+}
+
+fn native_sum2(mut h: TestHost, mut c: Call) {
+    let .Some(a) = c.int(0) else { return }
+    let .Some(b) = c.int(1) else { return }
+    h.hits += 1
+    h.acc += a + b
+    c.ret = .Int(a + b)
+}
+
+fn native_ping(mut h: TestHost, mut c: Call) {
+    h.hits += 1
+    c.ret = .Int(h.hits.to_i64())
+}
+
+fn native_boom(mut _h: TestHost, mut c: Call) {
+    c.err = .Some("native exploded")
+}
+
+fn run_plain(src: str) -> Val fails { ScriptError } {
+    let e = Engine.create<TestHost>()
+    let s = e.compile(src)?
+    let h = TestHost { hits: 0, acc: 0 }
+    e.run(s, mut h)?
+}
+
+fn run_plain_int(src: str) -> i64 fails { ScriptError } {
+    let v = run_plain(src)?
+    if v is .Int(n) { return n }
+    fail ScriptError { msg: "expected int result, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+fn run_plain_bool(src: str) -> bool fails { ScriptError } {
+    let v = run_plain(src)?
+    if v is .Bool(b) { return b }
+    fail ScriptError { msg: "expected bool result", line: 0, col: 0 }
+}
+
+fn run_err_on(e: Engine<TestHost>, src: str) -> ScriptError {
+    let s = e.compile(src) catch { x => return x }
+    let h = TestHost { hits: 0, acc: 0 }
+    let v = e.run(s, mut h) catch { x => return x }
+    ScriptError { msg: "expected script error, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+priv fn run_plain_err(src: str) -> ScriptError {
+    run_err_on(Engine.create<TestHost>(), src)
+}
+
+fn compile_err_for(e: Engine<TestHost>, src: str) -> ScriptError {
+    let _ = e.compile(src) catch { err => return err }
+    ScriptError { msg: "expected compile error", line: 0, col: 0 }
+}
+
+test "integers, bools, unit and strings with escapes" {
+    assert run_plain_int("1 + 2 * 3")? == 7
+    assert run_plain_int("10 - 3 - 2")? == 5
+    assert run_plain_int("17 / 5")? == 3
+    assert run_plain_int("17 % 5")? == 2
+    assert run_plain_int("-5 + 3")? == -2
+    assert run_plain_int("let x = 10\nx = x * 2 + 1\nx")? == 21
+    assert run_plain("()")? is .Unit
+    assert run_plain("")? is .Unit
+    assert run_plain("let a = 1")? is .Unit
+    assert val_eq(run_plain("\"hi\\nthere\"")?, .Text("hi\nthere"))
+    assert val_eq(run_plain("\"a\\t\\\"\\\\b\" + \"!\"")?, .Text("a\t\"\\b!"))
+    assert run_plain_bool("!false")?
+    assert !run_plain_bool("true && false")?
+    assert run_plain_bool("true || false")?
+    assert run_plain_bool("3 < 4")?
+    assert run_plain_bool("3 <= 3")?
+    assert run_plain_bool("4 > 3")?
+    assert run_plain_bool("3 >= 4")? == false
+    assert run_plain_bool("3 != 4")?
+    assert run_plain_bool("\"abc\" == \"abc\"")?
+    assert run_plain_bool("1 == 1 && \"a\" != \"b\"")?
+}
+
+test "short circuit logic avoids evaluating right side" {
+    assert !run_plain_bool("false && (1 / 0 == 1)")?
+    assert run_plain_bool("true || (1 / 0 == 1)")?
+    assert !run_plain_bool("(1 > 2) && (2 > 3)")?
+    assert run_plain_bool("(1 > 2) || (3 > 2)")?
+}
+
+test "assignment and let copy strings by value" {
+    let v = run_plain("let a = \"hello\"\nlet b = a\nb = b + \" world\"\na")?
+    assert val_eq(v, .Text("hello"))
+    assert val_eq(run_plain("let b = \"hi\"\nb = b + \"!\"\nb")?, .Text("hi!"))
+}
+
+test "comments and line positions" {
+    let src = "// header comment\nlet a = 40 // inline\n// another\na + 2 // last"
+    assert run_plain_int(src)? == 42
+}
+
+test "if else is an expression and else if chains" {
+    assert run_plain_int("let x = if 3 > 2 { 10 } else { 20 }\nx")? == 10
+    assert run_plain_int("if 1 > 2 { 1 } else if 2 > 1 { 42 } else { 3 }")? == 42
+    assert run_plain("if false { 99 }")? is .Unit
+    assert run_plain_bool("if true { true } else { false }")?
+}
+
+test "if without else yields unit" {
+    assert run_plain("if 1 == 2 { 10 }")? is .Unit
+    assert run_plain_int("let x = if 1 == 1 { 5 }\nx")? == 5
+}
+
+test "while loops with local declarations and shadowing" {
+    let src = "let i = 0\nlet s = 0\nwhile i < 6 {\n let t = i * 2\n s += t\n i += 1\n}\ns"
+    assert run_plain_int(src)? == 30
+    assert run_plain_int("let x = 5\nif true { let x = 99 }\nx")? == 5
+}
+
+test "fn recursion and mutual calls use VM frames" {
+    let fact = "fn fact(n) { if n <= 1 { 1 } else { n * fact(n - 1) } }\nfact(8)"
+    assert run_plain_int(fact)? == 40320
+    let fib = "fn fib(n) {\n if n < 2 { n } else { fib(n - 1) + fib(n - 2) }\n}\nfib(12)"
+    assert run_plain_int(fib)? == 144
+    let parity = "fn even(n) { if n == 0 { true } else { odd(n - 1) } }\nfn odd(n) { if n == 0 { false } else { even(n - 1) } }\neven(20) && !odd(20)"
+    assert run_plain_bool(parity)?
+    let early = "fn find(n) { while n > 0 { if n == 3 { return 99 }\n n -= 1 }\n 0 }\nfind(5)"
+    assert run_plain_int(early)? == 99
+}
+
+test "bare return in fn yields unit" {
+    assert run_plain("fn f() { return }\nf()")? is .Unit
+}
+
+test "registered natives share host state and resolve to ids" {
+    let e = Engine.create<TestHost>()
+    e.register("sum2", 2, native_sum2)
+    e.register("ping", 0, native_ping)
+    let s = e.compile("let a = sum2(10, 20)\nlet b = ping()\nsum2(a, b)")?
+    let h = TestHost { hits: 0, acc: 0 }
+    let v = e.run(s, mut h)?
+    assert val_eq(v, .Int(32))
+    assert h.hits == 3
+    assert h.acc == 30 + 32
+    let s2 = e.compile("sum2(4, 5) * 2")?
+    let v2 = e.run(s2, mut h)?
+    assert val_eq(v2, .Int(18))
+}
+
+test "unknown functions and wrong arity are compile errors" {
+    let e = Engine.create<TestHost>()
+    e.register("sum2", 2, native_sum2)
+    let e1 = compile_err_for(e, "missing(1, 2)")
+    assert e1.msg == "unknown function 'missing'" && e1.line == 1 && e1.col == 1
+    let e2 = compile_err_for(e, "let a = 1\n  sum2(1)")
+    assert e2.msg == "wrong arity for 'sum2': expected 2, got 1" && e2.line == 2 && e2.col == 3
+    let e3 = compile_err_for(e, "fn local(a, b) { a }\nlocal(1)")
+    assert e3.msg == "wrong arity for 'local': expected 2, got 1" && e3.line == 2 && e3.col == 1
+}
+
+test "native errors and argument type errors carry call position" {
+    let e = Engine.create<TestHost>()
+    e.register("boom", 1, native_boom)
+    e.register("sum2", 2, native_sum2)
+    let err = run_err_on(e, "let x = 1\n   boom(x)")
+    assert err.msg == "native exploded" && err.line == 2 && err.col == 4
+}
+
+test "native argument type helper failure becomes script error" {
+    let e = Engine.create<TestHost>()
+    e.register("sum2", 2, native_sum2)
+    let err = run_err_on(e, "sum2(1, \"bad\")")
+    assert err.msg == "argument 1 must be an integer" && err.line == 1 && err.col == 1
+}
+
+test "step limit stops an infinite loop with position" {
+    let e = Engine.create<TestHost>()
+    e.limits.max_steps = 300
+    let err = run_err_on(e, "let i = 1\nwhile true {\n  i = i + 1\n}")
+    assert err.msg == "step limit exceeded"
+    assert err.line >= 1 && err.col >= 1
+}
+
+test "default step limit stops infinite loop without traps" {
+    let err = run_plain_err("while true { let x = 1 }")
+    assert err.msg == "step limit exceeded"
+    assert err.line == 1 && err.col >= 1
+}
+
+test "call depth limit stops infinite recursion without traps" {
+    let err = run_plain_err("fn f(n) { f(n + 1) }\nf(0)")
+    assert err.msg == "call depth limit exceeded"
+    assert err.line == 1 && err.col == 11
+    let e = Engine.create<TestHost>()
+    e.limits.max_call_depth = 5
+    let e2 = run_err_on(e, "fn r() { r() }\nr()")
+    assert e2.msg == "call depth limit exceeded"
+}
+
+test "checked arithmetic never traps and reports operator position" {
+    let e1 = run_plain_err("let x = 9223372036854775807\nx + 1")
+    assert e1.msg == "integer overflow" && e1.line == 2 && e1.col == 3
+    let e2 = run_plain_err("let a = 0\n10 / a")
+    assert e2.msg == "division by zero" && e2.line == 2 && e2.col == 4
+    let e3 = run_plain_err("let a = -9223372036854775808\nlet b = -1\na / b")
+    assert e3.msg == "integer overflow" && e3.line == 3 && e3.col == 3
+    let e4 = run_plain_err("let a = -9223372036854775808\nlet b = -1\na % b")
+    assert e4.msg == "integer overflow" && e4.line == 3 && e4.col == 3
+    let e5 = run_plain_err("let a = -9223372036854775808\n-a")
+    assert e5.msg == "integer overflow" && e5.line == 2 && e5.col == 1
+    let e6 = run_plain_err("let a = 4611686018427387904\na * 2")
+    assert e6.msg == "integer overflow" && e6.line == 2 && e6.col == 3
+    let e7 = run_plain_err("let a = 10\nlet b = 0\na % b")
+    assert e7.msg == "division by zero" && e7.line == 3 && e7.col == 3
+}
+
+test "type errors at runtime are script errors with positions" {
+    let e1 = run_plain_err("1 + true")
+    assert e1.msg.contains("integers") && e1.line == 1 && e1.col == 3
+    let e2 = run_plain_err("if 5 { 1 } else { 2 }")
+    assert e2.msg == "condition must be a boolean" && e2.line == 1 && e2.col == 1
+    let e3 = run_plain_err("let x = true\nx + 1")
+    assert e3.line == 2 && e3.col == 3
+    let e4 = run_plain_err("true && 5")
+    assert e4.msg == "logical operator requires a boolean" && e4.line == 1 && e4.col == 6
+}
+
+test "VM core is directly resumable across HostCall events" {
+    let e = Engine.create<TestHost>()
+    e.register("ping", 0, native_ping)
+    let s = e.compile("ping() * 10 + ping()")?
+    let vm = Vm.create(Limits.default(), s)
+    let resumes: Vec<Val> = [.Int(4), .Int(5)]
+    let ri: u64 = 0
+    let step_count: u64 = 0
+    loop {
+        if step_count > 20 { assert false; break }
+        step_count += 1
+        match vm.run(s) {
+            .Done(v) => {
+                assert val_eq(v, .Int(45))
+                break
+            },
+            .HostCall(ni, args, sp) => {
+                assert ni == 0 && args.len() == 0
+                assert sp.line == 1 && (sp.col == 1 || sp.col == 15)
+                let idx = if ri == 0 { 0 } else { 1 }
+                vm.resume_host(resumes[idx].clone())
+                ri += 1
+            },
+            .Failed(err) => fail err,
+        }
+    }
+    assert ri == 2
+}
