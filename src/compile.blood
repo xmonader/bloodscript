@@ -37,6 +37,7 @@ struct NameSets {
 }
 
 struct FnUnit {
+    file: str = "",
     name: str,
     name_span: Span,
     params: Vec<Param>,
@@ -1766,7 +1767,7 @@ fn compile_unit_into(u_idx: u64, ast: Ast, mut code: Vec<Instr>, mut places: Vec
     let ubody = tables.units[u_idx].body.clone()
     compile_stmt_list(ubody, true, ast, mut code, mut c, tables, mut places, true)?
     emit_c(mut code, Op.Return, tables.units[u_idx].span, mut c, tables, places)
-    FnInfo { name: tables.units[u_idx].name.clone(), arity: tables.units[u_idx].params.len(), n_slots: c.next_slot, n_captures: tables.units[u_idx].captures.len(), start: start_pc, end: code.len() }
+    FnInfo { name: tables.units[u_idx].name.clone(), arity: tables.units[u_idx].params.len(), n_slots: c.next_slot, n_captures: tables.units[u_idx].captures.len(), start: start_pc, end: code.len(), file: tables.units[u_idx].file.clone() }
 }
 
 fn unit_has_param(params: [Param], name: str) -> bool {
@@ -2094,7 +2095,12 @@ fn eval_const_expr(eid: u64, ast: Ast, const_index: std.SecureMap<str, u64>, con
     }
 }
 
-fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64, consts: [MapField], app: ScopeAppend) -> (Script, Vec<FnSig>) fails { ScriptError } {
+fn fn_file_lookup(nm: str, keys: [str], vals: [str]) -> str {
+    for i in 0..keys.len() { if keys[i] == nm && i < vals.len() { return vals[i].clone() } }
+    ""
+}
+
+fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64, consts: [MapField], app: ScopeAppend, main_file: str = "", fn_file_keys: [str] = [], fn_file_vals: [str] = []) -> (Script, Vec<FnSig>) fails { ScriptError } {
     let native_by_name = build_native_map(natives)
     let native_arities: Vec<u64> = []
     let native_name_set = new_str_u64_map()
@@ -2134,7 +2140,22 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
         }
     }
 
+    for ui_f in 0..units.len() { if units[ui_f].is_main { units[ui_f].file = main_file.clone() } }
+    for ui_f in 1..units.len() {
+        if units[ui_f].file.len() == 0 && units[ui_f].is_global {
+            units[ui_f].file = fn_file_lookup(units[ui_f].name, fn_file_keys, fn_file_vals)
+        }
+    }
     walk_units_in_stmts(ast.root, ast, 0, mut units, mut stmt_units, mut expr_units)
+    for ui_f in 1..units.len() {
+        if units[ui_f].file.len() == 0 {
+            let pu = units[ui_f].parent_unit
+            if pu < units.len() {
+                let pf = units[pu].file.clone()
+                units[ui_f].file = pf
+            }
+        }
+    }
     let nested_fn_set = new_str_u64_map()
     for ui in 1..units.len() {
         if !units[ui].is_closure && !units[ui].is_global { nested_fn_set.insert(units[ui].name.clone(), ui) }
@@ -2265,7 +2286,12 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
     let places: Vec<PlaceSpec> = app.places.clone()
     let fns: Vec<FnInfo> = app.fns.clone()
     for ui in 0..tables.units.len() {
-        fns.push(compile_unit_into(ui, ast, mut code, mut places, tables)?)
+        let fi_c = compile_unit_into(ui, ast, mut code, mut places, tables) catch { cie => {
+            let ce2 = cie.clone()
+            if ce2.file.len() == 0 { ce2.file = tables.units[ui].file.clone() }
+            fail ce2
+        } }
+        fns.push(fi_c)
     }
     for i in 0..fns.len() { fns[i].code_hash = fn_code_hash(code, fns[i]) }
     let entry = if app.active { base_fn } else { 0 }

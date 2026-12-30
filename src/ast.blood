@@ -120,4 +120,5 @@ pub struct Ast {
     pub exprs: Vec<Expr>,
     pub stmts: Vec<Stmt>,
     pub root: Vec<u64>,
+    pub imports: Vec<ImportDecl> = [],
 }

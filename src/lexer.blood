@@ -21,6 +21,7 @@ pub enum TokenKind {
     EqEq,
     FatArrow,
     BangEq,
+    Import,
     Lt,
     Le,
     Gt,
@@ -109,6 +110,7 @@ fn is_ident_char(b: u8) -> bool {
 fn keyword_kind(word: str) -> TokenKind {
     if word == "let" { return .Let }
     if word == "const" { return .Const }
+    if word == "import" { return .Import }
     if word == "if" { return .If }
     if word == "else" { return .Else }
     if word == "while" { return .While }

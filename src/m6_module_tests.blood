@@ -1,0 +1,126 @@
+namespace bloodscript
+
+fn mm_source_for(path: str) -> Option<str> {
+    if path == "mathlib" {
+        return .Some("let base = 10\nconst factor = 2\nfn double(x) { x * factor }\nfn plus_base(x) { x + base }\n")
+    }
+    if path == "A" {
+        return .Some("let base_val = 7\nfn get_base() { base_val }\n")
+    }
+    if path == "B" {
+        return .Some("import \"A\" as a\nfn via() { a.get_base() + 1 }\nlet init_v = via()\n")
+    }
+    if path == "C_once" {
+        return .Some("count_hit()\nlet value = 99\n")
+    }
+    if path == "A_d" {
+        return .Some("import \"C_once\" as c\nlet a_val = c.value + 1\n")
+    }
+    if path == "B_d" {
+        return .Some("import \"C_once\" as c\nlet b_val = c.value + 2\n")
+    }
+    if path == "badmod" {
+        return .Some("fn boom() {\n    1 / 0\n}\nlet v = 5\n")
+    }
+    if path == "badcompile" {
+        return .Some("let ok = 1\nmissing_name\n")
+    }
+    if path == "badsyntax" {
+        return .Some("let x = (\n")
+    }
+    if path == "cyc1" {
+        return .Some("import \"cyc2\" as two\nlet one = 1\n")
+    }
+    if path == "cyc2" {
+        return .Some("import \"cyc1\" as one\nlet two = 2\n")
+    }
+    .None
+}
+
+layer ModuleLoader.MemMods: ModuleLoader {
+    fn load(path: str, importer: str) -> ModuleFile fails { ScriptError } {
+        let _ = importer
+        if path == "missing" {
+            fail ScriptError { msg: "module not found", line: 0, col: 0 }
+        }
+        if mm_source_for(path) is .Some(s) {
+            return ModuleFile { path: path.clone(), source: s }
+        }
+        fail ScriptError { msg: "module not found", line: 0, col: 0 }
+    }
+}
+
+struct ModCountCtx {
+    hits: u64,
+}
+
+fn mm_count_hit(mut cx: ModCountCtx, mut call: Call) {
+    cx.hits += 1
+    call.ret = .Unit
+}
+
+fn run_mod(src: str) -> Val fails { ScriptError } {
+    let e = Engine.create<u64>()
+    let s = provide { ModuleLoader.MemMods } { e.compile_modules(src, "root.bs")? }
+    let h: u64 = 0
+    e.run(s, mut h)?
+}
+
+fn mod_err_of(src: str) -> ScriptError {
+    let e = Engine.create<u64>()
+    provide { ModuleLoader.MemMods } {
+        let r = try e.compile_modules(src, "root.bs")
+        match r {
+            .Ok(_) => ScriptError { msg: "compiled ok", line: 0, col: 0 },
+            .Err(se) => se,
+        }
+    }
+}
+
+test "m6 modules import functions and values with alias" {
+    assert val_eq(run_mod("import \"mathlib\" as math\nmath.base + math.double(5)")?, .Int(20))
+    assert val_eq(run_mod("import \"mathlib\" as m1\nimport \"mathlib\" as m2\nm1.plus_base(3) + m2.double(4)")?, .Int(21))
+    assert val_eq(run_mod("import \"B\" as b\nb.via() + b.init_v")?, .Int(16))
+}
+
+test "m6 modules run once even in diamond imports" {
+    let e = Engine.create<ModCountCtx>()
+    e.register("count_hit", 0, mm_count_hit)
+    let s = provide { ModuleLoader.MemMods } { e.compile_modules("import \"A_d\" as a\nimport \"B_d\" as b\nimport \"C_once\" as c\na.a_val + b.b_val + c.value", "root.bs")? }
+    let cx = ModCountCtx { hits: 0 }
+    let v = e.run(s, mut cx)?
+    assert val_eq(v, .Int(100 + 101 + 99))
+    assert cx.hits == 1
+}
+
+test "m6 module errors carry file name line and column" {
+    let e = Engine.create<u64>()
+    let s1 = provide { ModuleLoader.MemMods } { e.compile_modules("import \"badmod\" as m\nm.boom()", "app/main.bs")? }
+    let h: u64 = 0
+    let err = match try e.run(s1, mut h) {
+        .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 },
+        .Err(se) => se,
+    }
+    assert err.msg == "division by zero"
+    assert err.file == "badmod" && err.line == 2 && err.col == 7
+    assert err.source_text == "fn boom() {\n    1 / 0\n}\nlet v = 5\n"
+    assert err.display().contains("badmod:2:7")
+
+    let ec = mod_err_of("import \"badcompile\" as m\n1")
+    assert ec.file == "badcompile" && ec.line == 2 && ec.col == 1
+    assert ec.msg == "undefined variable 'missing_name'" && ec.source_text.len() > 0
+
+    let es = mod_err_of("import \"badsyntax\" as m\n1")
+    assert es.file == "badsyntax" && es.source_text.len() > 0
+
+    let miss = mod_err_of("let a = 1\nimport \"missing\" as m\n")
+    assert miss.file == "root.bs" && miss.line == 2 && miss.col == 8
+    assert miss.msg.contains("cannot load module 'missing'")
+
+    let cyc = mod_err_of("import \"cyc1\" as c\n1")
+    assert cyc.msg.contains("module import cycle") && cyc.msg.contains("cyc1") && cyc.msg.contains("cyc2")
+    assert cyc.file == "cyc2" && cyc.line == 1 && cyc.col == 8
+
+    let nested_imp = mod_err_of("fn f() {\n  import \"mathlib\" as m\n}\nf()")
+    assert nested_imp.msg == "import is only allowed at module top level" && nested_imp.line == 2 && nested_imp.col == 3 && nested_imp.file == "root.bs"
+}

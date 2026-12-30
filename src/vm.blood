@@ -1577,15 +1577,24 @@ fn attach_trace(move e: ScriptError, vm: Vm, script: Script) -> ScriptError {
         if vm.frames[idx].hof is .None {
             let fi = vm.frames[idx].fn_index
             let nm = if fi < script.fns.len() { script.fns[fi].name.clone() } else { "<unknown>" }
+            let tfile = if fi < script.fns.len() { script.fns[fi].file.clone() } else { "" }
             if tr.len() == 0 {
-                tr.push(TraceFrame { name: nm, line: e.line, col: e.col })
+                if e.file.len() == 0 && tfile.len() > 0 { e.file = tfile.clone() }
+                tr.push(TraceFrame { name: nm, line: e.line, col: e.col, file: tfile })
             } else {
                 let fip = vm.frames[idx].ip
                 if fip > 0 && fip - 1 < script.code.len() {
-                    tr.push(TraceFrame { name: nm, line: script.code[fip - 1].span.line, col: script.code[fip - 1].span.col })
+                    tr.push(TraceFrame { name: nm, line: script.code[fip - 1].span.line, col: script.code[fip - 1].span.col, file: tfile })
                 } else {
-                    tr.push(TraceFrame { name: nm, line: e.line, col: e.col })
+                    tr.push(TraceFrame { name: nm, line: e.line, col: e.col, file: tfile })
                 }
+            }
+        }
+    }
+    if e.source_text.len() == 0 && e.file.len() > 0 {
+        for si in 0..script.sources.len() {
+            if script.sources[si].name == e.file {
+                e.source_text = script.sources[si].text.clone()
             }
         }
     }

@@ -1,0 +1,395 @@
+namespace bloodscript
+
+pub struct ModuleFile {
+    pub path: str,
+    pub source: str,
+}
+
+pub service ModuleLoader {
+    fn load(path: str, importer: str) -> ModuleFile fails { ScriptError };
+}
+
+pub struct ImportDecl {
+    pub path: str,
+    pub alias: str,
+    pub span: Span,
+}
+
+struct ResImp {
+    dep_topo: u64,
+    alias: str,
+    span: Span,
+}
+
+fn remap_u64s(xs: [u64], off: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..xs.len() { out.push(xs[i] + off) }
+    out
+}
+
+fn remap_opt_u64(o: Option<u64>, off: u64) -> Option<u64> {
+    match o {
+        .Some(v) => .Some(v + off),
+        .None => .None,
+    }
+}
+
+fn remap_ek(k: ExprKind, eo: u64, so: u64) -> ExprKind {
+    match k {
+        .Int(n) => ExprKind.Int(n),
+        .Float(f) => ExprKind.Float(f),
+        .Bool(b) => ExprKind.Bool(b),
+        .Unit => ExprKind.Unit,
+        .Str(s) => ExprKind.Str(s.clone()),
+        .Var(nm) => ExprKind.Var(nm.clone()),
+        .Unary(op, a) => ExprKind.Unary(op, a + eo),
+        .Binary(op, l, r) => ExprKind.Binary(op, l + eo, r + eo),
+        .Assign(t, v, cop) => ExprKind.Assign(t + eo, v + eo, cop),
+        .Call(nm, args) => ExprKind.Call(nm.clone(), remap_u64s(args, eo)),
+        .If(c, tb, eb) => ExprKind.If(c + eo, remap_u64s(tb, so), remap_u64s(eb, so)),
+        .While(c, b) => ExprKind.While(c + eo, remap_u64s(b, so)),
+        .ArrayLit(es) => ExprKind.ArrayLit(remap_u64s(es, eo)),
+        .MapLit(es) => {
+            let out: Vec<MapLitEntry> = []
+            for i in 0..es.len() {
+                out.push(MapLitEntry { key: es[i].key.clone(), val: es[i].val + eo, span: es[i].span })
+            }
+            ExprKind.MapLit(out)
+        },
+        .Index(t, ix) => ExprKind.Index(t + eo, ix + eo),
+        .Field(t, f) => ExprKind.Field(t + eo, f.clone()),
+        .Interp(ps) => ExprKind.Interp(remap_u64s(ps, eo)),
+        .Method(t, m, args) => ExprKind.Method(t + eo, m.clone(), remap_u64s(args, eo)),
+        .Loop(b) => ExprKind.Loop(remap_u64s(b, so)),
+        .Closure(cps, b) => ExprKind.Closure(cps.clone(), remap_u64s(b, so)),
+        .CallExpr(c, args) => ExprKind.CallExpr(c + eo, remap_u64s(args, eo)),
+        .Match(scr, arms) => {
+            let out_arms: Vec<MatchArmAst> = []
+            for i in 0..arms.len() {
+                out_arms.push(MatchArmAst { patterns: arms[i].patterns.clone(), guard: remap_opt_u64(arms[i].guard, eo), body: remap_u64s(arms[i].body, so), span: arms[i].span })
+            }
+            ExprKind.Match(scr + eo, out_arms)
+        },
+        .TryCatch(tb, cn, cb) => ExprKind.TryCatch(remap_u64s(tb, so), cn.clone(), remap_u64s(cb, so)),
+        .Block(b) => ExprKind.Block(remap_u64s(b, so)),
+        .Slice(t, a, b) => ExprKind.Slice(t + eo, remap_opt_u64(a, eo), remap_opt_u64(b, eo)),
+        .Labeled(l, inner) => ExprKind.Labeled(l.clone(), inner + eo),
+    }
+}
+
+fn remap_sk(k: StmtKind, eo: u64, so: u64) -> StmtKind {
+    match k {
+        .Let(n, e) => StmtKind.Let(n.clone(), e + eo),
+        .Expr(e) => StmtKind.Expr(e + eo),
+        .Fn(n, nsp, ps, body) => StmtKind.Fn(n.clone(), nsp, ps.clone(), remap_u64s(body, so)),
+        .Return(e) => StmtKind.Return(e + eo),
+        .ForArr(v, it, b) => StmtKind.ForArr(v.clone(), it + eo, remap_u64s(b, so)),
+        .ForRange(v, s, e, incl, b) => StmtKind.ForRange(v.clone(), s + eo, e + eo, incl, remap_u64s(b, so)),
+        .Break(e) => StmtKind.Break(e + eo),
+        .Continue => StmtKind.Continue,
+        .Throw(e) => StmtKind.Throw(e + eo),
+        .Labeled(l, inner) => StmtKind.Labeled(l.clone(), inner + so),
+        .BreakLabel(l, e) => StmtKind.BreakLabel(l.clone(), e + eo),
+        .ContinueLabel(l) => StmtKind.ContinueLabel(l.clone()),
+        .Const(n, e) => StmtKind.Const(n.clone(), e + eo),
+        .ForEach(a, b, e, body) => StmtKind.ForEach(a.clone(), b.clone(), e + eo, remap_u64s(body, so)),
+    }
+}
+
+fn copy_remapped_ast(m_ast: Ast, mut into: Ast) -> Vec<u64> {
+    let eo = into.exprs.len()
+    let so = into.stmts.len()
+    for i in 0..m_ast.exprs.len() {
+        into.exprs.push(Expr { kind: remap_ek(m_ast.exprs[i].kind, eo, so), span: m_ast.exprs[i].span, height: m_ast.exprs[i].height })
+    }
+    for i in 0..m_ast.stmts.len() {
+        into.stmts.push(Stmt { kind: remap_sk(m_ast.stmts[i].kind, eo, so), span: m_ast.stmts[i].span, height: m_ast.stmts[i].height })
+    }
+    let roots: Vec<u64> = []
+    for i in 0..m_ast.root.len() { roots.push(m_ast.root[i] + so) }
+    roots
+}
+
+fn push_e(mut m: Ast, move kind: ExprKind, sp: Span, h: u64) -> u64 {
+    let id = m.exprs.len()
+    m.exprs.push(Expr { kind: kind, span: sp, height: h })
+    id
+}
+
+fn push_s(mut m: Ast, move kind: StmtKind, sp: Span, h: u64) -> u64 {
+    let id = m.stmts.len()
+    m.stmts.push(Stmt { kind: kind, span: sp, height: h })
+    id
+}
+
+struct ModGraph {
+    state: std.SecureMap<str, u64>,
+    topo_idx: std.SecureMap<str, u64>,
+    stack: Vec<str>,
+    sources: std.SecureMap<str, str>,
+    topo_paths: Vec<str>,
+    topo_asts: Vec<Ast>,
+    topo_imps: Vec<Vec<ResImp>>,
+}
+
+fn new_str_str_map() -> std.SecureMap<str, str> {
+    std.SecureMap.with_key(compile_sip_key())
+}
+
+fn new_mod_graph() -> ModGraph {
+    ModGraph { state: new_str_u64_map(), topo_idx: new_str_u64_map(), stack: [], sources: new_str_str_map(), topo_paths: [], topo_asts: [], topo_imps: [] }
+}
+
+fn load_mod_service(path: str, importer: str) -> ModuleFile needs { ModuleLoader } fails { ScriptError } {
+    ModuleLoader.load(path, importer)?
+}
+
+fn wrap_module_err(err: ScriptError, file: str, sp: Span, msg: str, sources: std.SecureMap<str, str>) -> ScriptError {
+    let e2 = err.clone()
+    e2.msg = msg.clone()
+    if e2.line == 0 { e2.line = sp.line }
+    if e2.col == 0 { e2.col = sp.col }
+    e2.file = file.clone()
+    if e2.source_text.len() == 0 { e2.source_text = sources.get_cloned(file) ?? "" }
+    e2
+}
+
+fn module_err(msg: str, file: str, sp: Span, sources: std.SecureMap<str, str>) -> ScriptError {
+    ScriptError { msg: msg.clone(), line: sp.line, col: sp.col, file: file.clone(), source_text: sources.get_cloned(file) ?? "" }
+}
+
+fn check_mod_names(ast: Ast, file: str, sources: std.SecureMap<str, str>, is_root: bool) fails { ScriptError } {
+    for i in 0..ast.imports.len() {
+        let al = ast.imports[i].alias
+        if al.starts_with("__bs_") {
+            fail module_err("identifier prefix '__bs_' is reserved for module internals", file, ast.imports[i].span, sources)
+        }
+    }
+    let seen_imp = new_str_u64_map()
+    for i in 0..ast.imports.len() {
+        let a = ast.imports[i].alias
+        if seen_imp.contains(a) {
+            fail module_err("duplicate import alias '${a}'", file, ast.imports[i].span, sources)
+        }
+        seen_imp.insert(a.clone(), 1)
+    }
+    for i in 0..ast.root.len() {
+        let sid = ast.root[i]
+        if sid >= ast.stmts.len() { continue }
+        match ast.stmts[sid].kind {
+            .Let(n, _) | .Const(n, _) => {
+                if n.starts_with("__bs_") { fail module_err("identifier prefix '__bs_' is reserved for module internals", file, ast.stmts[sid].span, sources) }
+            },
+            .Fn(n, _, _, _) => {
+                if n.starts_with("__bs_") { fail module_err("identifier prefix '__bs_' is reserved for module internals", file, ast.stmts[sid].span, sources) }
+            },
+            .Return(_) => {
+                if !is_root { fail module_err("top-level return is not allowed in an imported module", file, ast.stmts[sid].span, sources) }
+            },
+            _ => (),
+        }
+    }
+}
+
+fn visit_module(path: str, from_file: str, sp: Span, depth: u64, mut g: ModGraph, limits: Limits) -> u64 needs { ModuleLoader } fails { ScriptError } {
+    if depth > 64 { fail module_err("module dependency chain too deep (limit 64)", from_file, sp, g.sources) }
+    let mf = load_mod_service(path, from_file) catch { e => {
+        fail wrap_module_err(e, from_file, sp, "cannot load module '${path}' (imported by ${from_file}): ${e.msg}", g.sources)
+    } }
+    let cp = if mf.path.len() > 0 { mf.path.clone() } else { path }
+    let st = g.state.get_cloned(cp) ?? 0
+    if st == 1 {
+        let chain = ""
+        let started = false
+        for i in 0..g.stack.len() {
+            if g.stack[i] == cp { started = true }
+            if started {
+                if chain.len() > 0 { chain.push(" -> ") }
+                chain.push(g.stack[i])
+            }
+        }
+        if chain.len() > 0 { chain.push(" -> ") }
+        chain.push(cp)
+        fail module_err("module import cycle: ${chain}", from_file, sp, g.sources)
+    }
+    if st == 2 { return g.topo_idx.get_cloned(cp) ?? 0 }
+    if g.topo_paths.len() >= 256 { fail module_err("too many imported modules (limit 256)", from_file, sp, g.sources) }
+    if mf.source.len() > limits.max_source_len {
+        let le = limit_script_err("source length limit exceeded", sp.line, sp.col)
+        le.file = from_file.clone()
+        fail le
+    }
+    let m_ast = parse_ast(mf.source, limits.max_parse_depth) catch { pe => {
+        let perr = pe.clone()
+        perr.file = cp.clone()
+        perr.source_text = mf.source.clone()
+        fail perr
+    } }
+    g.sources.insert(cp.clone(), mf.source.clone())
+    check_mod_names(m_ast, cp, g.sources, false)?
+    g.state.insert(cp.clone(), 1)
+    g.stack.push(cp.clone())
+    let imps: Vec<ResImp> = []
+    for i in 0..m_ast.imports.len() {
+        let dep_ti = visit_module(m_ast.imports[i].path, cp, m_ast.imports[i].span, depth + 1, mut g, limits)?
+        imps.push(ResImp { dep_topo: dep_ti, alias: m_ast.imports[i].alias.clone(), span: m_ast.imports[i].span })
+    }
+    g.stack.truncate(g.stack.len() - 1)
+    g.state.insert(cp.clone(), 2)
+    let ti = g.topo_paths.len()
+    g.topo_paths.push(cp.clone())
+    g.topo_asts.push(m_ast)
+    g.topo_imps.push(imps)
+    g.topo_idx.insert(cp.clone(), ti)
+    ti
+}
+
+fn collect_export_names(m_ast: Ast) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen = new_str_u64_map()
+    for i in 0..m_ast.root.len() {
+        let sid = m_ast.root[i]
+        if sid >= m_ast.stmts.len() { continue }
+            match m_ast.stmts[sid].kind {
+            .Let(n, _) | .Const(n, _) => {
+                if !seen.contains(n) { seen.insert(n.clone(), 1); out.push(n.clone()) }
+            },
+            .Fn(n, _, _, _) => {
+                if !seen.contains(n) { seen.insert(n.clone(), 1); out.push(n.clone()) }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+fn assemble_modules_ast(root_ast: Ast, root_imps: [ResImp], mut g: ModGraph) -> Ast {
+    let m = Ast { exprs: [], stmts: [], root: [], imports: [] }
+    let wrapper_sids: Vec<u64> = []
+    let nm = g.topo_paths.len()
+    for ti in 0..nm {
+        let troot = copy_remapped_ast(g.topo_asts[ti], mut m)
+        let m_sp = g.topo_asts[ti].stmts.len()
+        let base_sp = if m_sp > 0 { g.topo_asts[ti].stmts[0].span } else { Span { line: 1, col: 1 } }
+        let wname = "__bs_mod_init_${ti}"
+        let params: Vec<Param> = []
+        let body_sids: Vec<u64> = []
+        let imp_list = g.topo_imps[ti]
+        for k in 0..imp_list.len() {
+            let pname = "__bs_dep_${k}"
+            params.push(Param { name: pname.clone(), span: imp_list[k].span })
+            let ve = push_e(mut m, ExprKind.Var(pname), imp_list[k].span, 1)
+            let ls = push_s(mut m, StmtKind.Let(imp_list[k].alias.clone(), ve), imp_list[k].span, 2)
+            body_sids.push(ls)
+        }
+        for j in 0..troot.len() { body_sids.push(troot[j]) }
+        let enames = collect_export_names(g.topo_asts[ti])
+        let entries: Vec<MapLitEntry> = []
+        for e in 0..enames.len() {
+            let ve2 = push_e(mut m, ExprKind.Var(enames[e].clone()), base_sp, 1)
+            entries.push(MapLitEntry { key: enames[e].clone(), val: ve2, span: base_sp })
+        }
+        let me = push_e(mut m, ExprKind.MapLit(entries), base_sp, 2)
+        let rs = push_s(mut m, StmtKind.Return(me), base_sp, 3)
+        body_sids.push(rs)
+        let wsh = stmts_max_height(m, body_sids) + 1
+        let wstmt = push_s(mut m, StmtKind.Fn(wname, base_sp, params, body_sids), base_sp, wsh)
+        wrapper_sids.push(wstmt)
+    }
+
+    let pre_sids: Vec<u64> = []
+    for ti in 0..nm {
+        let wname = "__bs_mod_init_${ti}"
+        let args_e: Vec<u64> = []
+        for k in 0..g.topo_imps[ti].len() {
+            let dt = g.topo_imps[ti][k].dep_topo
+            let ae = push_e(mut m, ExprKind.Var("__bs_mod_exp_${dt}"), Span { line: 1, col: 1 }, 1)
+            args_e.push(ae)
+        }
+        let ce = push_e(mut m, ExprKind.Call(wname, args_e), Span { line: 1, col: 1 }, 2)
+        let lnm = "__bs_mod_exp_${ti}"
+        let ls = push_s(mut m, StmtKind.Let(lnm, ce), Span { line: 1, col: 1 }, 3)
+        pre_sids.push(ls)
+    }
+    for r in 0..root_imps.len() {
+        let dt2 = root_imps[r].dep_topo
+        let ve = push_e(mut m, ExprKind.Var("__bs_mod_exp_${dt2}"), root_imps[r].span, 1)
+        let ls2 = push_s(mut m, StmtKind.Let(root_imps[r].alias.clone(), ve), root_imps[r].span, 2)
+        pre_sids.push(ls2)
+    }
+    let all_root: Vec<u64> = []
+    for w in 0..wrapper_sids.len() { all_root.push(wrapper_sids[w]) }
+    for ps in 0..pre_sids.len() { all_root.push(pre_sids[ps]) }
+    let rroots = copy_remapped_ast(root_ast, mut m)
+    for j in 0..rroots.len() { all_root.push(rroots[j]) }
+    m.root = all_root
+    m
+}
+
+fn stmts_max_height(m: Ast, sids: [u64]) -> u64 {
+    let mh: u64 = 0
+    for i in 0..sids.len() {
+        let sid = sids[i]
+        if sid < m.stmts.len() && m.stmts[sid].height > mh { mh = m.stmts[sid].height }
+    }
+    mh
+}
+
+pub fn Engine.compile_modules<C>(e: Engine<C>, src: str, importer_name: str) -> Script needs { ModuleLoader } fails { ScriptError } {
+    if src.len() > e.limits.max_source_len {
+        let le = limit_script_err("source length limit exceeded", 1, 1)
+        le.file = importer_name.clone()
+        le.source_text = src.clone()
+        fail le
+    }
+    let root_ast = parse_ast(src, e.limits.max_parse_depth) catch { pe => {
+        let perr = pe.clone()
+        perr.file = importer_name.clone()
+        perr.source_text = src.clone()
+        fail perr
+    } }
+    let g = new_mod_graph()
+    g.sources.insert(importer_name.clone(), src.clone())
+    g.state.insert(importer_name.clone(), 1)
+    g.stack.push(importer_name.clone())
+    check_mod_names(root_ast, importer_name, g.sources, true)?
+
+    let root_imps: Vec<ResImp> = []
+    for i in 0..root_ast.imports.len() {
+        let dep_ti = visit_module(root_ast.imports[i].path, importer_name, root_ast.imports[i].span, 1, mut g, e.limits)?
+        root_imps.push(ResImp { dep_topo: dep_ti, alias: root_ast.imports[i].alias.clone(), span: root_ast.imports[i].span })
+    }
+
+    let merged = assemble_modules_ast(root_ast, root_imps, mut g)
+    let wkeys: Vec<str> = []
+    let wvals: Vec<str> = []
+    for ti in 0..g.topo_paths.len() {
+        wkeys.push("__bs_mod_init_${ti}")
+        wvals.push(g.topo_paths[ti].clone())
+    }
+    let nts: Vec<NativeInfo> = []
+    for ni in 0..e.natives.len() { nts.push(NativeInfo { name: e.natives[ni].name.clone(), arity: e.natives[ni].arity }) }
+    let fp = native_registry_fp(e.natives)
+    let res = compile_full(merged, nts, e.limits, fp, e.consts, empty_scope_append(), importer_name, wkeys, wvals) catch { ce => {
+        let cerr2 = ce.clone()
+        if cerr2.source_text.len() == 0 {
+            cerr2.source_text = g.sources.get_cloned(cerr2.file) ?? src.clone()
+        }
+        fail cerr2
+    } }
+    let (script0, _) = res
+    let script = script0
+    let files_out: Vec<SourceFile> = []
+    files_out.push(SourceFile { name: importer_name.clone(), text: src.clone() })
+    for ti in 0..g.topo_paths.len() {
+        files_out.push(SourceFile { name: g.topo_paths[ti].clone(), text: g.sources.get_cloned(g.topo_paths[ti]) ?? "" })
+    }
+    script.sources = files_out
+    script
+}
+
+pub fn Engine.run_modules<C>(e: Engine<C>, src: str, importer_name: str, mut ctx: C) -> Val needs { ModuleLoader } fails { ScriptError } {
+    let s = e.compile_modules(src, importer_name)?
+    e.run(s, mut ctx)?
+}
+

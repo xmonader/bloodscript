@@ -7,6 +7,7 @@ struct Parser {
     stmts: Vec<Stmt>,
     depth: u64,
     max_depth: u64,
+    imports: Vec<ImportDecl> = [],
 }
 
 fn err_at(msg: str, sp: Span) -> ScriptError {
@@ -891,6 +892,7 @@ fn stmt_is_loop(p: Parser, sid: u64) -> bool {
 fn parse_stmt(mut p: Parser) -> u64 fails { ScriptError } {
     p_skip_nl(mut p)
     let t = p_peek(p)
+    if t.kind == TokenKind.Import { fail err_at("import is only allowed at module top level", t.span) }
     if t.kind == TokenKind.Const {
         let _ = p_bump(mut p)
         let (cname, _) = p_ident(mut p)?
@@ -1016,7 +1018,23 @@ pub fn parse_ast(src: str, max_parse_depth: u64) -> Ast fails { ScriptError } {
         p_skip_nl(mut p)
         let t = p_peek(p)
         if t.kind == TokenKind.Eof { break }
-        root.push(parse_stmt(mut p)?)
+        if t.kind == TokenKind.Import {
+            let _ = p_bump(mut p)
+            p_skip_nl(mut p)
+            let st = p_bump(mut p)
+            if !(st.kind is .Str) { fail err_at("expected module path string after 'import'", st.span) }
+            let mp = match st.kind { .Str(s) => s.clone(), _ => "" }
+            p_skip_nl(mut p)
+            let as_t = p_bump(mut p)
+            let is_as = false
+            if as_t.kind is .Ident(an) { if an == "as" { is_as = true } }
+            if !is_as { fail err_at("expected 'as' after module path", as_t.span) }
+            p_skip_nl(mut p)
+            let (alias, _) = p_ident(mut p)?
+            p.imports.push(ImportDecl { path: mp, alias: alias, span: st.span })
+        } else {
+            root.push(parse_stmt(mut p)?)
+        }
         let sep = p_peek(p)
         if sep.kind == TokenKind.Newline {
             p_skip_nl(mut p)
@@ -1024,5 +1042,5 @@ pub fn parse_ast(src: str, max_parse_depth: u64) -> Ast fails { ScriptError } {
             fail err_at("expected newline after statement", sep.span)
         }
     }
-    Ast { exprs: p.exprs, stmts: p.stmts, root: root }
+    Ast { exprs: p.exprs, stmts: p.stmts, root: root, imports: p.imports }
 }

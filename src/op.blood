@@ -102,6 +102,12 @@ pub struct FnInfo {
     pub start: u64,
     pub end: u64,
     pub code_hash: u64 = 0,
+    pub file: str = "",
+}
+
+pub struct SourceFile {
+    pub name: str,
+    pub text: str,
 }
 
 pub struct Script {
@@ -111,4 +117,5 @@ pub struct Script {
     pub native_fp: u64,
     pub consts: Vec<Val> = [],
     pub entry_fn: u64 = 0,
+    pub sources: Vec<SourceFile> = [],
 }

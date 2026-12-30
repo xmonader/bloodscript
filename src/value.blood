@@ -489,6 +489,7 @@ pub struct TraceFrame {
     pub name: str,
     pub line: u64,
     pub col: u64,
+    pub file: str = "",
 }
 
 pub struct ScriptError {
@@ -497,6 +498,9 @@ pub struct ScriptError {
     pub col: u64,
     pub limit_error: bool = false,
     pub trace: Vec<TraceFrame> = [],
+    pub file: str = "",
+    pub hint: str = "",
+    pub source_text: str = "",
 }
 
 pub fn limit_script_err(msg: str, line: u64, col: u64) -> ScriptError {
@@ -504,10 +508,15 @@ pub fn limit_script_err(msg: str, line: u64, col: u64) -> ScriptError {
 }
 
 pub fn ScriptError.display(e: ScriptError) -> str {
-    let out: str = "line ${e.line}, col ${e.col}: ${e.msg}"
+    let out: str = if e.file.len() > 0 { "${e.file}:${e.line}:${e.col}: ${e.msg}" } else { "line ${e.line}, col ${e.col}: ${e.msg}" }
     for i in 0..e.trace.len() {
         let t = e.trace[i]
-        out.push("\n  at ${t.name} (line ${t.line}, col ${t.col})")
+        if t.file.len() > 0 {
+            out.push("\n  at ${t.name} (${t.file}:${t.line}:${t.col})")
+        } else {
+            out.push("\n  at ${t.name} (line ${t.line}, col ${t.col})")
+        }
     }
+    if e.hint.len() > 0 { out.push("\n  ${e.hint}") }
     out
 }
