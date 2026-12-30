@@ -111,3 +111,13 @@ test "nested stores do not copy containers heap allocation check" {
     let delta = if h1 > h0 { h1 - h0 } else { 0 }
     assert delta < 16_000_000
 }
+
+test "plain place assignment evaluates index expression once" {
+    let e = Engine.create<TestHost>()
+    e.register("next_idx", 0, native_next_idx)
+    let s = e.compile("let a = [10, 20, 30]\na[next_idx()] = 99\na[1]")?
+    let h = TestHost { hits: 0, acc: 0 }
+    let v = e.run(s, mut h)?
+    assert h.hits == 1
+    assert val_eq(v, .Int(99))
+}
