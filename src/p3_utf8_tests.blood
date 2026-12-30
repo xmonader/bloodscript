@@ -1,0 +1,51 @@
+namespace bloodscript
+
+test "utf8 1 to 4 byte characters in plain strings and escapes" {
+    assert val_eq(run_plain("\"x\"")?, .Text("x"))
+    assert val_eq(run_plain("\"é\"")?, .Text("é"))
+    assert val_eq(run_plain("\"中\"")?, .Text("中"))
+    assert val_eq(run_plain("\"😀\"")?, .Text("😀"))
+    assert val_eq(run_plain("\"xé中😀\"")?, .Text("xé中😀"))
+    assert val_eq(run_plain(r#""😀\n中\t\"\\😀""#)?, .Text("😀\n中\t\"\\😀"))
+}
+
+test "utf8 characters around interpolation and inside braces" {
+    let a = run_plain(r#"let x = 5
+"a😀 ${x} 😀z""#)?
+    assert val_eq(a, .Text("a😀 5 😀z"))
+    let b = run_plain(r#""pre😀${ "中😀" }post😀""#)?
+    assert val_eq(b, .Text("pre😀中😀post😀"))
+    let scr = "\""
+    scr.push("$")
+    scr.push("{")
+    scr.push("\"")
+    scr.push("😀")
+    scr.push("\"")
+    scr.push("}")
+    scr.push("\"")
+    let c = run_plain(scr)?
+    assert val_eq(c, .Text("😀"))
+}
+
+test "utf8 map keys and comments" {
+    assert run_plain_int(r#"let m = #{ "😀": 7, "中😀": 8 }
+m["😀"] + m["中😀"]"#)? == 15
+    assert run_plain_int("// 😀😀 comment with emoji
+let x = 41 // trailing 😀
+x + 1")? == 42
+}
+
+test "error columns after utf8 chars are character columns" {
+    let e1 = run_plain_err(r#"let z = 0
+"😀 ${10 / z}""#)
+    assert e1.msg == "division by zero" && e1.line == 2
+    // line 2: " (1) 😀 (2) space (3) $ (4) { (5) space (6) 1 (7) 0 (8) space (9) / (10)
+    assert e1.col == 9
+
+    let e2 = compile_err_limits(r#"#{ "😀": 1, : 2 }"#, Limits.default())
+    assert e2.line == 1 && e2.col == 12
+
+    let e4 = compile_err_limits("// 😀😀😀
+let = 3", Limits.default())
+    assert e4.line == 2 && e4.col == 5
+}
