@@ -17,6 +17,7 @@ pub enum Op {
     ConstBool(bool),
     ConstStr(str),
     ConstUnit,
+    LoadConst(u64),
     LoadLocal(u64),
     MoveLocal(u64),
     ArrLenSlot(u64),
@@ -92,4 +93,5 @@ pub struct Script {
     pub fns: Vec<FnInfo>,
     pub places: Vec<PlaceSpec>,
     pub native_fp: u64,
+    pub consts: Vec<Val> = [],
 }

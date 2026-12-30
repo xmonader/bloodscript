@@ -67,6 +67,7 @@ struct LookupTables {
     stmt_units: std.SecureMap<u64, u64>,
     expr_units: std.SecureMap<u64, u64>,
     fn_arities: Vec<u64>,
+    const_index: std.SecureMap<str, u64>,
 }
 
 struct PlaceBuild {
@@ -362,6 +363,7 @@ fn op_stack_delta(op: Op, tables: LookupTables, places: [PlaceSpec]) -> i64 {
         .ConstBool(_) => 1,
         .ConstStr(_) => 1,
         .ConstUnit => 1,
+        .LoadConst(_) => 1,
         .LoadLocal(_) => 1,
         .MoveLocal(_) => 1,
         .ArrLenSlot(_) => 1,
@@ -941,6 +943,10 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         },
         .Var(name) => {
             let .Some(slot) = lookup_local(c, name) else {
+                if tables.const_index.get_cloned(name) is .Some(ci) {
+                    emit_c(mut code, Op.LoadConst(ci), sp, mut c, tables, places)
+                    return
+                }
                 if tables.sigs_by_name.get_cloned(name) is .Some(si) {
                     emit_c(mut code, Op.MakeFnRef(tables.sigs[si].fn_index), sp, mut c, tables, places)
                     return
@@ -1643,7 +1649,7 @@ fn propagate_unit_captures(mut units: Vec<FnUnit>, ast: Ast) {
     }
 }
 
-fn compile_ast_script(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64) -> Script fails { ScriptError } {
+fn compile_ast_script(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64, consts: [MapField] = []) -> Script fails { ScriptError } {
     let native_by_name = build_native_map(natives)
     let native_arities: Vec<u64> = []
     let native_name_set = new_str_u64_map()
@@ -1735,20 +1741,32 @@ fn compile_ast_script(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp
         }
     }
 
-    let tables = LookupTables { sigs: sigs, sigs_by_name: sigs_by_name, native_arities: native_arities, native_by_name: native_by_name, limits: limits, units: units, stmt_units: stmt_units, expr_units: expr_units, fn_arities: fn_arities }
+    let const_index = new_str_u64_map()
+    let const_vals: Vec<Val> = []
+    for i in 0..consts.len() {
+        if native_by_name.contains(consts[i].key) {
+            fail cerr("constant name '${consts[i].key}' conflicts with a native", Span { line: 1, col: 1 })
+        }
+        if !val_within_limits(consts[i].val, limits.max_string_len, limits.max_value_depth) {
+            fail limit_script_err("constant exceeds string or nesting limits", 1, 1)
+        }
+        const_index.insert(consts[i].key.clone(), i)
+        const_vals.push(consts[i].val.clone())
+    }
+    let tables = LookupTables { sigs: sigs, sigs_by_name: sigs_by_name, native_arities: native_arities, native_by_name: native_by_name, limits: limits, units: units, stmt_units: stmt_units, expr_units: expr_units, fn_arities: fn_arities, const_index: const_index }
     let code: Vec<Instr> = []
     let places: Vec<PlaceSpec> = []
     let fns: Vec<FnInfo> = []
     for ui in 0..tables.units.len() {
         fns.push(compile_unit_into(ui, ast, mut code, mut places, tables)?)
     }
-    Script { code: code, fns: fns, places: places, native_fp: native_fp }
+    Script { code: code, fns: fns, places: places, native_fp: native_fp, consts: const_vals }
 }
 
-fn compile_script(src: str, natives: [NativeInfo], limits: Limits, native_fp: u64) -> Script fails { ScriptError } {
+fn compile_script(src: str, natives: [NativeInfo], limits: Limits, native_fp: u64, consts: [MapField] = []) -> Script fails { ScriptError } {
     if src.len() > limits.max_source_len {
         fail limit_script_err("source length limit exceeded", 1, 1)
     }
     let ast = parse_ast(src, limits.max_parse_depth)?
-    compile_ast_script(ast, natives, limits, native_fp)?
+    compile_ast_script(ast, natives, limits, native_fp, consts)?
 }

@@ -1,0 +1,5 @@
+namespace bloodscript
+
+pub service Host {
+    fn call(name: str, args: [Val]) -> Val fails { ScriptError };
+}

@@ -450,7 +450,9 @@ pub fn Call.set<T: IntoVal>(mut c: Call, v: T) {
 pub struct Native<C> {
     pub name: str,
     pub arity: u64,
-    pub run: fn(mut C, mut Call) -> (),
+    pub run: Option<fn(mut C, mut Call) -> ()> = .None,
+    pub doc: str = "",
+    pub is_service: bool = false,
 }
 
 pub struct NativeInfo {

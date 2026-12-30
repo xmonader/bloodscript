@@ -1,0 +1,107 @@
+namespace bloodscript
+
+struct HostCtx {
+    count: u64,
+}
+
+fn hc_bump(mut h: HostCtx, mut c: Call) {
+    h.count += 1
+    if c.int(0) is .Some(n) { c.ret = .Int(n + 1) }
+}
+
+layer Host.Calc: Host {
+    fn call(name: str, args: [Val]) -> Val fails { ScriptError } {
+        if name == "io_double" {
+            if args.len() == 1 {
+                if args[0] is .Int(n) { return Val.Int(n * 2) }
+            }
+            fail ScriptError { msg: "io_double needs int", line: 0, col: 0 }
+        }
+        if name == "io_net" {
+            fail ScriptError { msg: "network offline", line: 0, col: 0 }
+        }
+        fail ScriptError { msg: "unknown host op $name", line: 0, col: 0 }
+    }
+}
+
+layer Host.IoEcho: Host needs { std.sys.Stdio } {
+    fn call(name: str, args: [Val]) -> Val fails { ScriptError } {
+        if name == "io_echo" {
+            let text = if args.len() > 0 && args[0] is .Text(s) { s } else { "" }
+            std.sys.Stdio.eprintln(text)
+            return Val.Int(text.len().to_i64())
+        }
+        fail ScriptError { msg: "bad io_echo", line: 0, col: 0 }
+    }
+}
+
+test "run_with_host mixes pure and Host-service natives and catches Host errors at call position" {
+    let e = Engine.create<HostCtx>()
+    e.register("bump", 1, hc_bump, "increments int")
+    e.register_host("io_double", 1, "host double")
+    e.register_host("io_net", 0, "fails net")
+    let s = e.compile("let a = bump(20)\nlet b = io_double(a)\nb + 1")?
+    let h = HostCtx { count: 0 }
+    provide { Host.Calc } {
+        assert val_eq(e.run_with_host(s, mut h)?, .Int(43))
+    }
+    assert h.count == 1
+
+    let s2 = e.compile("let x = 1\nlet r = try {\n  io_net()\n} catch (e) { [e.message, e.line, e.col] }\nr")?
+    let h2 = HostCtx { count: 0 }
+    provide { Host.Calc } {
+        let v = e.run_with_host(s2, mut h2)?
+        assert v is .Arr(xs) && xs.len() == 3
+        if v is .Arr(xs) {
+            assert xs[0] is .Text(m) && m == "network offline"
+            assert xs[1] is .Int(l) && l == 3
+            assert xs[2] is .Int(c) && c == 3
+        }
+    }
+
+    let s3 = e.compile("let x = try { io_double(5) } catch (e) { e.message }\nx")?
+    let h3 = HostCtx { count: 0 }
+    let v3 = e.run(s3, mut h3)?
+    assert v3 is .Text(m3) && m3 == "host function 'io_double' requires run_with_host"
+}
+
+test "Host service layer can perform Stdio I/O" {
+    let e = Engine.create<HostCtx>()
+    e.register_host("io_echo", 1)
+    let s = e.compile("io_echo(\"hello host\")")?
+    let h = HostCtx { count: 0 }
+    provide { std.sys.Stdio.Null, Host.IoEcho } {
+        assert val_eq(e.run_with_host(s, mut h)?, .Int(10))
+    }
+}
+
+test "host constants work at top level and inside functions and scripts embed them" {
+    let e = Engine.create<HostCtx>()
+    e.set_const("TAX", .Float(0.25))
+    e.set_const("MAX_ITEMS", .Int(7))
+    let s = e.compile("fn tax() { TAX }\nTAX * 4 + MAX_ITEMS + tax() * 0")?
+    let h = HostCtx { count: 0 }
+    assert val_eq(e.run(s, mut h)?, .Float(8.0))
+    assert val_eq(e.run(s, mut h)?, .Float(8.0))
+
+    e.set_const("MAX_ITEMS", .Int(99))
+    assert val_eq(e.run(s, mut h)?, .Float(8.0))
+    let s2 = e.compile("MAX_ITEMS")?
+    assert val_eq(e.run(s2, mut h)?, .Int(99))
+    assert val_eq(e.run(e.compile("let MAX_ITEMS = 3\nMAX_ITEMS + 1")?, mut h)?, .Int(4))
+}
+
+test "registered listing includes names arities docs and kinds and duplicate register replaces" {
+    let e = Engine.create<HostCtx>()
+    e.register("a", 1, hc_bump, "first doc")
+    e.register("b", 0, hc_bump)
+    e.register_host("io_net", 0, "net doc")
+    e.register("b", 2, hc_bump, "replaced doc")
+    e.set_const("K", .Int(1))
+    let items = e.registered()
+    assert items.len() == 4
+    assert items[0].name == "a" && items[0].arity == 1 && items[0].doc == "first doc" && items[0].kind == "native"
+    assert items[1].name == "b" && items[1].arity == 2 && items[1].doc == "replaced doc" && items[1].kind == "native"
+    assert items[2].name == "io_net" && items[2].kind == "host" && items[2].doc == "net doc"
+    assert items[3].name == "K" && items[3].kind == "const"
+}

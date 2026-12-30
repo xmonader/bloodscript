@@ -1,23 +1,62 @@
 namespace bloodscript
 
+pub struct RegisteredItem {
+    pub name: str,
+    pub arity: u64,
+    pub doc: str,
+    pub kind: str,
+}
+
 pub struct Engine<C> {
     natives: Vec<Native<C>>,
     pub limits: Limits,
+    pub consts: Vec<MapField>,
 }
 
 pub fn Engine.create<C>() -> Engine<C> {
-    Engine { natives: [], limits: Limits.default() }
+    Engine { natives: [], limits: Limits.default(), consts: [] }
 }
 
-pub fn Engine.register<C>(mut e: Engine<C>, name: str, arity: u64, run: fn(mut C, mut Call) -> ()) {
+pub fn Engine.register<C>(mut e: Engine<C>, name: str, arity: u64, run: fn(mut C, mut Call) -> (), doc: str = "") {
     for i in 0..e.natives.len() {
         if e.natives[i].name == name {
             e.natives[i].arity = arity
-            e.natives[i].run = run
+            e.natives[i].run = .Some(run)
+            e.natives[i].doc = doc.clone()
+            e.natives[i].is_service = false
             return
         }
     }
-    e.natives.push(Native { name: name.clone(), arity: arity, run: run })
+    e.natives.push(Native { name: name.clone(), arity: arity, run: .Some(run), doc: doc.clone(), is_service: false })
+}
+
+pub fn Engine.register_host<C>(mut e: Engine<C>, name: str, arity: u64, doc: str = "") {
+    for i in 0..e.natives.len() {
+        if e.natives[i].name == name {
+            e.natives[i].arity = arity
+            e.natives[i].run = .None
+            e.natives[i].doc = doc.clone()
+            e.natives[i].is_service = true
+            return
+        }
+    }
+    e.natives.push(Native { name: name.clone(), arity: arity, run: .None, doc: doc.clone(), is_service: true })
+}
+
+pub fn Engine.set_const<C>(mut e: Engine<C>, name: str, v: Val) {
+    let _ = map_set_in_place(mut e.consts, name, v.clone())
+}
+
+pub fn Engine.registered<C>(e: Engine<C>) -> Vec<RegisteredItem> {
+    let out: Vec<RegisteredItem> = []
+    for i in 0..e.natives.len() {
+        let kind = if e.natives[i].is_service { "host" } else { "native" }
+        out.push(RegisteredItem { name: e.natives[i].name.clone(), arity: e.natives[i].arity, doc: e.natives[i].doc.clone(), kind: kind })
+    }
+    for i in 0..e.consts.len() {
+        out.push(RegisteredItem { name: e.consts[i].key.clone(), arity: 0, doc: "constant", kind: "const" })
+    }
+    out
 }
 
 fn fnv_mix(h: u64, word: u64) -> u64 {
@@ -32,6 +71,7 @@ pub fn native_registry_fp<C>(natives: [Native<C>]) -> u64 {
             h = fnv_mix(h, natives[i].name.byte(j).to_u64())
         }
         h = fnv_mix(h, natives[i].arity)
+        h = fnv_mix(h, if natives[i].is_service { 7 } else { 3 })
         h = fnv_mix(h, 0xFF)
     }
     h = fnv_mix(h, natives.len())
@@ -44,7 +84,7 @@ pub fn Engine.compile<C>(e: Engine<C>, src: str) -> Script fails { ScriptError }
         infos.push(NativeInfo { name: e.natives[i].name.clone(), arity: e.natives[i].arity })
     }
     let fp = native_registry_fp(e.natives)
-    compile_script(src, infos, e.limits, fp)?
+    compile_script(src, infos, e.limits, fp, e.consts)?
 }
 
 fn first_native_span(script: Script) -> Span {
@@ -56,11 +96,66 @@ fn first_native_span(script: Script) -> Span {
     Span { line: 1, col: 1 }
 }
 
-pub fn Engine.run<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val fails { ScriptError } {
+fn check_native_fp<C>(e: Engine<C>, script: Script) fails { ScriptError } {
     if script.native_fp != native_registry_fp(e.natives) {
         let sp = first_native_span(script)
         fail ScriptError { msg: "native registry mismatch", line: sp.line, col: sp.col }
     }
+}
+
+fn invoke_pure_native<C>(n: Native<C>, move args: Vec<Val>, mut ctx: C) -> (Val, Option<str>) {
+    let call = Call { args: args, ret: .Unit, err: .None, fn_name: n.name.clone() }
+    if n.run is .Some(run) {
+        run(mut ctx, mut call)
+    }
+    (call.ret, call.err)
+}
+
+fn drive_pure<C>(e: Engine<C>, move vm: Vm, script: Script, mut ctx: C) -> (Val, Vm) fails { ScriptError } {
+    loop {
+        match vm.run(script) {
+            .Done(v) => return (v, vm),
+            .Failed(err) => fail err,
+            .HostCall(ni, args, sp) => {
+                if ni >= e.natives.len() {
+                    fail ScriptError { msg: "native index out of range", line: sp.line, col: sp.col }
+                }
+                if e.natives[ni].is_service {
+                    vm.resume_host_err("host function '${e.natives[ni].name}' requires run_with_host", sp)
+                } else {
+                    let (ret, cerr) = invoke_pure_native(e.natives[ni], move args, mut ctx)
+                    if cerr is .Some(msg) {
+                        vm.resume_host_err(msg, sp)
+                    } else {
+                        vm.resume_host(move ret, sp)
+                    }
+                }
+            },
+        }
+    }
+}
+
+pub fn Engine.run<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val fails { ScriptError } {
+    check_native_fp(e, script)?
+    let vm = Vm.create(e.limits, script)
+    let (v, _) = drive_pure(e, move vm, script, mut ctx)?
+    v
+}
+
+pub fn Engine.run_with_limits<C>(e: Engine<C>, script: Script, mut ctx: C, lim: Limits) -> Val fails { ScriptError } {
+    check_native_fp(e, script)?
+    let vm = Vm.create(lim, script)
+    let (v, _) = drive_pure(e, move vm, script, mut ctx)?
+    v
+}
+
+fn host_service_call(name: str, args: [Val]) -> Result<Val, ScriptError> needs { Host } {
+    let v = Host.call(name, args) catch { e => return .Err(e) }
+    .Ok(v)
+}
+
+pub fn Engine.run_with_host<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val needs { Host } fails { ScriptError } {
+    check_native_fp(e, script)?
     let vm = Vm.create(e.limits, script)
     loop {
         match vm.run(script) {
@@ -70,14 +165,18 @@ pub fn Engine.run<C>(e: Engine<C>, script: Script, mut ctx: C) -> Val fails { Sc
                 if ni >= e.natives.len() {
                     fail ScriptError { msg: "native index out of range", line: sp.line, col: sp.col }
                 }
-                let run = e.natives[ni].run
-                let call = Call { args: args, ret: .Unit, err: .None, fn_name: e.natives[ni].name.clone() }
-                run(mut ctx, mut call)
-                if call.err is .Some(msg) {
-                    vm.resume_host_err(msg, sp)
+                if e.natives[ni].is_service {
+                    match host_service_call(e.natives[ni].name, args) {
+                        .Ok(rv) => vm.resume_host(move rv, sp),
+                        .Err(herr) => vm.resume_host_err(herr.msg, sp),
+                    }
                 } else {
-                    let ret = std.mem.replace(mut call.ret, .Unit)
-                    vm.resume_host(move ret, sp)
+                    let (ret, cerr) = invoke_pure_native(e.natives[ni], move args, mut ctx)
+                    if cerr is .Some(msg) {
+                        vm.resume_host_err(msg, sp)
+                    } else {
+                        vm.resume_host(move ret, sp)
+                    }
                 }
             },
         }

@@ -1,1 +1,1 @@
-Package { name: "bloodscript", src: "src", caps: [] }
+Package { name: "bloodscript", src: "src", caps: [], test_caps: [.Stdio] }

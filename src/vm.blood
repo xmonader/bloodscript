@@ -347,6 +347,13 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 vm.mem_bytes += vmem
             },
             .ConstUnit => push_val(mut vm, .Unit, sp)?,
+            .LoadConst(ci) => {
+                if ci >= script.consts.len() { fail vm_err("constant index out of range", sp) }
+                let cmem = val_mem(script.consts[ci])
+                check_mem_fits(vm, cmem, sp)?
+                if cmem > 128 { charge_steps(mut vm, copy_extra_steps(cmem), sp)? }
+                push_val(mut vm, script.consts[ci].clone(), sp)?
+            },
             .LoadLocal(slot) => {
                 if slot >= vm.frames[ti].slots.len() {
                     fail vm_err("local slot out of range", sp)
