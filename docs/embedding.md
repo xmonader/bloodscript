@@ -25,13 +25,15 @@ Package {
 From the command line:
 
 ```sh
-blood pkg add github:xmonader
 blood pkg add github:xmonader/bloodscript --branch main   # or --tag v0.1.0 / --rev <40-hex sha>
 blood pkg lock
 ```
 
-`blood pkg add github:xmonader/bloodscript` writes the exact `Dep` shown above (`.Git` url ending in
-`.git`, `branch: "main"`) and adds `bloodscript` as a dependency. Then run `blood pkg lock`, `blood check`,
+`blood pkg add github:xmonader/bloodscript --branch main` writes the exact `Dep` shown above (`.Git` url
+ending in `.git`, `branch: "main"`) and adds `bloodscript` as a dependency. Blood's package manager
+requires a revision selector (`@tag`, `--tag`, `--branch` or `--rev`): bare
+`blood pkg add github:xmonader/bloodscript` without a selector is refused with
+`Git dependency 'bloodscript' requires a revision selector`. Then run `blood pkg lock`, `blood check`,
 and refer to public symbols with their full namespace (`bloodscript.Engine`, `bloodscript.Val`,
 `bloodscript.Call`, `bloodscript.ScriptError`, `bloodscript.Host`); Blood has no `import` statements.
 The repository root's `package.blood` is `Package { name: "bloodscript", src: "src", caps: [], test_caps: [.Stdio] }`:

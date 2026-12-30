@@ -454,10 +454,10 @@ every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_dep
      to `RunProgress.Paused`) without touching `max_steps` or raising any catchable error; genuine `max_steps`
      overruns still raise `limit_script_err("step limit exceeded")`. `Runner` drives pure natives inline
      across slices so native calls can interleave with paused computation.
-   - Git dependency layout verified for real: `blood pkg add github:xmonader/bloodscript --branch main`
+   - Git dependency layout verified for real (fresh GitHub fetch at `9609794`): `blood pkg add github:xmonader/bloodscript --branch main`
      writes `Dep { name: "bloodscript", source: .Git { url: "https://github.com/xmonader/bloodscript.git", branch: "main" } }`
      and after `blood pkg lock` passes `blood check` and `blood test` in an external package (`caps: []` for the
-     dep). Root `package.blood` has `src: "src"` so workspace membership of `cli`, `examples/embed`, etc. does
+     dep). Bare `blood pkg add github:xmonader/bloodscript` without `--branch`/`--tag`/`--rev` is refused by `blood pkg` (`requires a revision selector`). Root `package.blood` has `src: "src"` so workspace membership of `cli`, `examples/embed`, etc. does
      not pull examples or CLI into consumers. Doc code blocks in `docs/embedding.md` are verified verbatim by
      extracting all 8 `blood` blocks into standalone package files and running `blood check` and `blood test`.
 
@@ -607,7 +607,7 @@ What works now (173 workspace tests passing in `blood test`, plus 8 doc-block te
   exact results and preserving real step-limit errors.
 - `examples/embed/` order-rules engine uses every milestone 4 feature and is tested and runnable
   (`blood run example_orders.main`, exit 0). `docs/embedding.md` code blocks verified verbatim.
-- Library usable as Git dependency via `blood pkg add github:xmonader/bloodscript` (tested against GitHub
+- Library usable as Git dependency via `blood pkg add github:xmonader/bloodscript --branch main` (selector required by Blood; tested against GitHub
   `branch: "main"` and locally against a commit SHA `file://` URL with `blood pkg lock`/`check`/`test`).
 
 Known gaps (milestone 5 and milestone 6 NOT started):

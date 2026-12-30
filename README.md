@@ -73,7 +73,7 @@ never catchable.
 
 More embedding APIs (full guide in `docs/embedding.md`):
 
-- Install as a Git dependency: `blood pkg add github:xmonader/bloodscript` (or `Dep { name: "bloodscript", source: .Git { url: "https://github.com/xmonader/bloodscript.git", branch: "main" }, caps: [] }` in `package.blood`, then `blood pkg lock`).
+- Install as a Git dependency: `blood pkg add github:xmonader/bloodscript --branch main` (a revision selector `--branch`/`--tag`/`--rev` is required by `blood pkg`; this writes `Dep { name: "bloodscript", source: .Git { url: "https://github.com/xmonader/bloodscript.git", branch: "main" } }`, then run `blood pkg lock`).
 - Typed helpers on `Call`: `int`, `float`, `text`, `bool`, `array`, `map`, `function`, `handle`, `handle_id`,
   `check_handle` (handle table liveness/kind check) and generic `arg`/`set` with `FromVal`/`IntoVal` traits
   (`i64`, `f64`, `bool`, `str`, `Val`, `Vec`, `Option`, `Map<str, T>`). Errors name function and argument.
