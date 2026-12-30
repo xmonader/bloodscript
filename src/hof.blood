@@ -9,6 +9,8 @@ pub const H_ALL: u64 = 5
 pub const H_FIND: u64 = 6
 pub const H_SORT: u64 = 7
 pub const H_SORT_BY: u64 = 8
+pub const H_MAP_VALUES: u64 = 9
+pub const H_GROUP_BY: u64 = 10
 
 const HP_PUT: u64 = 0
 const HP_CALL: u64 = 1
@@ -35,6 +37,7 @@ pub struct HofState {
     pub width: u64 = 1,
     pub r: u64 = 0,
     pub k: u64 = 0,
+    pub out_keys: Vec<Val> = [],
 }
 
 pub struct HofPlan {
@@ -53,6 +56,8 @@ pub fn hof_by_name(name: str) -> Option<u64> {
     if name == "find" { return .Some(H_FIND) }
     if name == "sort" { return .Some(H_SORT) }
     if name == "sort_by" { return .Some(H_SORT_BY) }
+    if name == "map_values" { return .Some(H_MAP_VALUES) }
+    if name == "group_by" { return .Some(H_GROUP_BY) }
     .None
 }
 
@@ -81,9 +86,14 @@ fn sat_u64_add(a: u64, b: u64) -> u64 {
     if a > 18_446_744_073_709_551_615 - b { 18_446_744_073_709_551_615 } else { a + b }
 }
 
+fn sat_u64_mul(a: u64, b: u64) -> u64 {
+    a.checked_mul(b) catch { std.Overflow {} => return 4_000_000_000_000_000_000 }
+}
+
 fn hof_state_mem(mut vm: Vm, hs: HofState) -> u64 {
     vm.work_units += hs.items.len() + hs.out.len() + 1
-    let total = sat_u64_add(sat_u64_add(sat_u64_add(64, val_mem(hs.cb)), val_mem(hs.acc)), val_mem(hs.pivot))
+    let keys_sum = hof_vec_items_mem(hs.out_keys)
+    let total = sat_u64_add(sat_u64_add(sat_u64_add(64, val_mem(hs.cb)), val_mem(hs.acc)), sat_u64_add(val_mem(hs.pivot), keys_sum))
     let acc = total
     for i in 0..hs.items.len() { acc = sat_u64_add(acc, val_mem(hs.items[i])) }
     for i in 0..hs.out.len() { acc = sat_u64_add(acc, val_mem(hs.out[i])) }
@@ -102,8 +112,99 @@ fn take_array_items(move v: Val, sp: Span) -> Vec<Val> fails { ScriptError } {
     }
 }
 
+fn hof_src_key_clone(mut vm: Vm, hs: HofState, idx: u64, sp: Span) -> Val fails { ScriptError } {
+    if hs.pivot is .Arr(pks) {
+        if idx >= pks.len() { fail hof_err("higher-order key index error", sp) }
+        return clone_budget(mut vm, pks[idx], sp)?
+    }
+    fail hof_err("higher-order key source missing", sp)
+}
+
+struct HofInp { items: Vec<Val>, pivot: Val }
+
+fn prep_hof_input(kind: u64, move recv: Val, sp: Span) -> HofInp fails { ScriptError } {
+    if kind == H_MAP_VALUES {
+        if !(recv is .Obj(_)) { fail hof_err("map_values requires a map receiver", sp) }
+    }
+    if kind == H_MAP_VALUES || kind == H_FILTER {
+        if recv is .Obj(_) {
+            let fs = match move recv { .Obj(mfs) => mfs, _ => [] }
+            let items: Vec<Val> = []
+            let keys: Vec<Val> = []
+            for i in 0..fs.len() {
+                let v = std.mem.replace(mut fs[i].val, Val.Unit)
+                items.push(v)
+                keys.push(Val.Text(fs[i].key.clone()))
+            }
+            return HofInp { items: items, pivot: Val.Arr(keys) }
+        }
+    }
+    HofInp { items: take_array_items(move recv, sp)?, pivot: Val.Unit }
+}
+
+fn finish_map_kv(mut vm: Vm, mut hs: HofState, sp: Span) -> Val fails { ScriptError } {
+    let old_m = sat_u64_add(hof_vec_items_mem(hs.out), hof_vec_items_mem(hs.out_keys))
+    let ch = sat_u64_add(4, sat_u64_add(hs.out.len() * 4, old_m / 32))
+    charge_steps(mut vm, ch, sp)?
+    let vals = std.mem.replace(mut hs.out, [])
+    let keys = std.mem.replace(mut hs.out_keys, [])
+    let fields: Vec<MapField> = []
+    for i in 0..vals.len() {
+        if i >= keys.len() { break }
+        let k = match std.mem.replace(mut keys[i], Val.Unit) { .Text(ks) => ks, _ => "" }
+        let v = std.mem.replace(mut vals[i], Val.Unit)
+        fields.push(MapField { key: k, val: v })
+    }
+    release_mem(mut vm, old_m)
+    Val.Obj(fields)
+}
+
+struct GroupBox { key: str, items: Vec<Val> }
+
+fn finish_group_by(mut vm: Vm, mut hs: HofState, sp: Span) -> Val fails { ScriptError } {
+    let old_m = hof_vec_items_mem(hs.out)
+    let np = hs.out.len() / 2
+    let steps = sat_u64_add(8, sat_u64_add(hs.out.len() * 4, sat_u64_add(sat_u64_mul(np, np), np)))
+    charge_steps(mut vm, steps, sp)?
+    let fit_est = sat_u64_add(old_m, sat_u64_add(sat_u64_mul(hs.out.len(), 128), 2048))
+    check_mem_fits(vm, fit_est, sp)?
+    let pairs = std.mem.replace(mut hs.out, [])
+    let groups: Vec<GroupBox> = []
+    for i in 0..pairs.len() {
+        if i % 2 != 0 { continue }
+        let kv = std.mem.replace(mut pairs[i], Val.Unit)
+        let k = match move kv { .Text(ks) => ks, _ => "" }
+        if i + 1 >= pairs.len() { break }
+        let item = std.mem.replace(mut pairs[i + 1], Val.Unit)
+        let gi: u64 = 18_446_744_073_709_551_615
+        for j in 0..groups.len() {
+            if groups[j].key == k { gi = j }
+        }
+        if gi != 18_446_744_073_709_551_615 && gi < groups.len() {
+            let gitems = std.mem.replace(mut groups[gi].items, [])
+            gitems.push(item)
+            groups[gi].items = gitems
+        } else {
+            let ni: Vec<Val> = []
+            ni.push(item)
+            groups.push(GroupBox { key: k, items: ni })
+        }
+    }
+    let fields: Vec<MapField> = []
+    for g in 0..groups.len() {
+        let fitems = std.mem.replace(mut groups[g].items, [])
+        let fkey = std.mem.replace(mut groups[g].key, "")
+        fields.push(MapField { key: fkey, val: Val.Arr(fitems) })
+    }
+    fields.sort_by(|a, b| std.text.cmp(a.key, b.key))
+    release_mem(mut vm, old_m)
+    Val.Obj(fields)
+}
+
 fn build_hof_state(mut vm: Vm, kind: u64, move recv: Val, move args: Vec<Val>, script: Script, sp: Span) -> (HofState, u64) fails { ScriptError } {
-    let items = take_array_items(move recv, sp)?
+    let inp = prep_hof_input(kind, move recv, sp)?
+    let items = inp.items
+    let pivot_v = inp.pivot
     let a_vec = args
     let init_v = if kind == H_REDUCE { take_arg_owned(mut a_vec, 0, sp)? } else { Val.Unit }
     let cb_v = if kind == H_SORT { Val.Unit } else if kind == H_REDUCE { take_arg_owned(mut a_vec, 1, sp)? } else { take_arg_owned(mut a_vec, 0, sp)? }
@@ -123,7 +224,7 @@ fn build_hof_state(mut vm: Vm, kind: u64, move recv: Val, move args: Vec<Val>, s
     }
     let is_sort = kind == H_SORT || kind == H_SORT_BY
     let init_phase = if is_sort { PH_MERGE_PASS } else { PH_START }
-    let hs = HofState { kind: kind, cb: cb_v, items: items, out: [], acc: init_v, pivot: Val.Unit, idx: 0, j: 0, phase: init_phase, span: sp, width: 1, r: 0, k: 0 }
+    let hs = HofState { kind: kind, cb: cb_v, items: items, out: [], acc: init_v, pivot: pivot_v, idx: 0, j: 0, phase: init_phase, span: sp, width: 1, r: 0, k: 0, out_keys: [] }
     let m = hof_state_mem(mut vm, hs)
     (hs, m)
 }
@@ -259,11 +360,25 @@ fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPl
         let v = pop_val(mut vm, sp)?
         if kind == H_MAP {
             hof_push_out(mut vm, mut hs.out, move v, sp)?
+        } else if kind == H_MAP_VALUES {
+            let kc = hof_src_key_clone(mut vm, hs, hs.idx, sp)?
+            hof_push_out(mut vm, mut hs.out_keys, move kc, sp)?
+            hof_push_out(mut vm, mut hs.out, move v, sp)?
+        } else if kind == H_GROUP_BY {
+            if !(v is .Text) { fail hof_err("group_by callback must return a string key", sp) }
+            if hs.idx >= hs.items.len() { fail hof_err("higher-order index error", sp) }
+            let ic = clone_budget(mut vm, hs.items[hs.idx], sp)?
+            hof_push_out(mut vm, mut hs.out, move v, sp)?
+            hof_push_out(mut vm, mut hs.out, move ic, sp)?
         } else if kind == H_FILTER {
             if !(v is .Bool) { fail hof_err("filter callback must return a bool", sp) }
             let keep = if v is .Bool(b) { b } else { false }
             if keep {
                 if hs.idx >= hs.items.len() { fail hof_err("higher-order index error", sp) }
+                if hs.pivot is .Arr(_) {
+                    let kc = hof_src_key_clone(mut vm, hs, hs.idx, sp)?
+                    hof_push_out(mut vm, mut hs.out_keys, move kc, sp)?
+                }
                 let item_c = clone_budget(mut vm, hs.items[hs.idx], sp)?
                 hof_push_out(mut vm, mut hs.out, move item_c, sp)?
             }
@@ -377,9 +492,13 @@ fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPl
     // PH_START for element-callback kinds.
     if hs.phase == PH_START {
         if hs.idx >= hs.items.len() {
-            let fin: Val = if kind == H_MAP || kind == H_FILTER {
+            let fin: Val = if kind == H_MAP || (kind == H_FILTER && !(hs.pivot is .Arr(_))) {
                 release_mem(mut vm, hof_vec_items_mem(hs.out))
                 Val.Arr(std.mem.replace(mut hs.out, []))
+            } else if kind == H_MAP_VALUES || kind == H_FILTER {
+                finish_map_kv(mut vm, mut hs, sp)?
+            } else if kind == H_GROUP_BY {
+                finish_group_by(mut vm, mut hs, sp)?
             } else if kind == H_REDUCE {
                 release_mem(mut vm, val_mem(hs.acc))
                 std.mem.replace(mut hs.acc, Val.Unit)

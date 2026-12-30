@@ -1,0 +1,203 @@
+namespace bloodscript
+
+test "m6 string builtins exact values and positions" {
+    assert val_eq(run_plain(r#""a,b,,c".split(",")"#)?, .Arr([Val.Text("a"), Val.Text("b"), Val.Text(""), Val.Text("c")]))
+    assert val_eq(run_plain(r#""".split(",")"#)?, .Arr([Val.Text("")]))
+    assert val_eq(run_plain(r#""abc".split("")"#)?, .Arr([Val.Text("a"), Val.Text("b"), Val.Text("c")]))
+    assert val_eq(run_plain(r#"["a", "b", "c"].join("-")"#)?, .Text("a-b-c"))
+    assert val_eq(run_plain("[].join(\",\")")?, .Text(""))
+    assert val_eq(run_plain(r#"join(["x", "y"], "|")"#)?, .Text("x|y"))
+    assert val_eq(run_plain(r#""  hi \n".trim()"#)?, .Text("hi"))
+    assert val_eq(run_plain(r#""AbC".upper()"#)?, .Text("ABC"))
+    assert val_eq(run_plain(r#""AbC".lower()"#)?, .Text("abc"))
+    assert val_eq(run_plain(r#""hello world".replace("o", "0")"#)?, .Text("hell0 w0rld"))
+    assert run_plain_bool(r#""foobar".starts_with("foo")"#)?
+    assert run_plain_bool(r#""foobar".ends_with("bar")"#)?
+    assert !run_plain_bool(r#""foobar".starts_with("bar")"#)?
+    assert run_plain_int(r#""hello".find("ll")"#)? == 2
+    assert run_plain_int(r#""é😀a".find("a")"#)? == 2
+    assert run_plain_int(r#""abc".find("z")"#)? == -1
+    assert run_plain_int(r#""abc".find("")"#)? == 0
+    assert val_eq(run_plain(r#""ab".repeat(3)"#)?, .Text("ababab"))
+    assert val_eq(run_plain(r#""ab".repeat(0)"#)?, .Text(""))
+    assert val_eq(run_plain(r#""7".pad_left(3, "0")"#)?, .Text("007"))
+    assert val_eq(run_plain(r#""7".pad_right(3)"#)?, .Text("7  "))
+    assert val_eq(run_plain(r#""abc".pad_left(2)"#)?, .Text("abc"))
+    assert val_eq(run_plain(r#""ab".pad_left(5, "xy")"#)?, .Text("xyxab"))
+    assert val_eq(run_plain(r#""é😀".chars()"#)?, .Arr([Val.Text("é"), Val.Text("😀")]))
+    assert val_eq(run_plain(r#""a\nb\r\nc\n".lines()"#)?, .Arr([Val.Text("a"), Val.Text("b"), Val.Text("c")]))
+    assert val_eq(run_plain(r#""".lines()"#)?, .Arr([]))
+    assert run_plain_int(r#"" 42 ".parse_int()"#)? == 42
+    assert run_plain_int(r#""-7".parse_int()"#)? == -7
+    assert val_eq(run_plain(r#""3.25".parse_float()"#)?, .Float(3.25))
+    assert val_eq(run_plain(r#""aé😀".reverse()"#)?, .Text("😀éa"))
+    assert val_eq(run_plain("let a = [1,2,3]\nlet b = a.reverse()\na")?, .Arr([Val.Int(1), Val.Int(2), Val.Int(3)]))
+    assert val_eq(run_plain("[1,2,3].reverse()")?, .Arr([Val.Int(3), Val.Int(2), Val.Int(1)]))
+
+    let e1 = run_plain_err(r#""abc".replace("", "x")"#)
+    assert e1.msg == "replace pattern must not be empty" && e1.line == 1 && e1.col == 7
+    let e2 = run_plain_err("let s = \"abc\"\ns.replace(\"\", \"x\")")
+    assert e2.msg == "replace pattern must not be empty" && e2.line == 2 && e2.col == 3
+    let e3 = run_plain_err(r#""4x".parse_int()"#)
+    assert e3.msg == "cannot parse integer from string" && e3.line == 1 && e3.col == 6
+    let e4 = run_plain_err(r#""ab".repeat(-1)"#)
+    assert e4.msg == "repeat count must be a non-negative integer"
+    let e5 = run_plain_err(r#"[1, "a"].join(",")"#)
+    assert e5.msg == "join requires an array of strings"
+}
+
+test "m6 array and map builtins exact values" {
+    assert val_eq(run_plain("[1,2,3,4].slice(1, 3)")?, .Arr([Val.Int(2), Val.Int(3)]))
+    assert val_eq(run_plain("[1,2,3].slice(1)")?, .Arr([Val.Int(2), Val.Int(3)]))
+    assert val_eq(run_plain(r#""hello".slice(1, 3)"#)?, .Text("el"))
+    assert val_eq(run_plain("[1,2].concat([3])")?, .Arr([Val.Int(1), Val.Int(2), Val.Int(3)]))
+    assert run_plain_int("[4,5,6].index_of(5)")? == 1
+    assert run_plain_int("[4,5,6].index_of(9)")? == -1
+    assert val_eq(run_plain("[1,2,3].zip([\"a\",\"b\"])")?, .Arr([Val.Arr([Val.Int(1), Val.Text("a")]), Val.Arr([Val.Int(2), Val.Text("b")])]))
+    assert val_eq(run_plain(r#"["a","b"].enumerate()"#)?, .Arr([Val.Arr([Val.Int(0), Val.Text("a")]), Val.Arr([Val.Int(1), Val.Text("b")])]))
+    assert val_eq(run_plain("[1, [2,3], [], [4]].flatten()")?, .Arr([Val.Int(1), Val.Int(2), Val.Int(3), Val.Int(4)]))
+    assert val_eq(run_plain("[3,1,3,2,1].unique()")?, .Arr([Val.Int(3), Val.Int(1), Val.Int(2)]))
+    assert run_plain_int("[3,1,2].min()")? == 1
+    assert run_plain_int("[3,1,2].max()")? == 3
+    assert run_plain("[].min()")? is .Unit
+    assert run_plain_int("min(3, 4)")? == 3
+    assert val_eq(run_plain("max(2.5, 2)")?, .Float(2.5))
+    assert val_eq(run_plain(r#"["b","a"].min()"#)?, .Text("a"))
+    assert run_plain_int("[1,2,3].sum()")? == 6
+    assert val_eq(run_plain("[1.5, 2].sum()")?, .Float(3.5))
+    assert run_plain_int("[].sum()")? == 0
+    assert run_plain_int("[9,8].first()")? == 9
+    assert run_plain_int("[9,8].last()")? == 8
+    assert run_plain("[].first()")? is .Unit
+    assert run_plain("[].last()")? is .Unit
+    assert val_eq(run_plain("[3,1,4,1,5].sort_desc()")?, .Arr([Val.Int(5), Val.Int(4), Val.Int(3), Val.Int(1), Val.Int(1)]))
+    assert val_eq(run_plain(r#"["b","c","a"].sort_desc()"#)?, .Arr([Val.Text("c"), Val.Text("b"), Val.Text("a")]))
+    assert val_eq(run_plain("let a = [1,2,3]\nlet f = a.fill(9)\na[0]")?, .Int(1))
+    assert val_eq(run_plain("[1,2,3].fill(0)")?, .Arr([Val.Int(0), Val.Int(0), Val.Int(0)]))
+    assert val_eq(run_plain("let m = #{ b: 2, a: 1 }\nm.merge(#{ b: 20, c: 30 })")?,
+        .Obj([MapField { key: "a", val: Val.Int(1) }, MapField { key: "b", val: Val.Int(20) }, MapField { key: "c", val: Val.Int(30) }]))
+    assert val_eq(run_plain("#{ b: 2, a: 1 }.entries()")?, .Arr([Val.Arr([Val.Text("a"), Val.Int(1)]), Val.Arr([Val.Text("b"), Val.Int(2)])]))
+
+    let e1 = run_plain_err("min(\"b\", \"a\")")
+    assert e1.msg == "min/max with two arguments requires numbers" && e1.line == 1 && e1.col == 1
+    let e2 = run_plain_err("let a = [9223372036854775807, 1]\na.sum()")
+    assert e2.msg == "integer overflow" && e2.line == 2 && e2.col == 3
+}
+
+test "m6 map_values, map filter and group_by HOF methods" {
+    let mv = run_plain("let m = #{ a: 1, b: 2 }\nm.map_values({ v => v * 10 })")?
+    assert val_eq(mv, .Obj([MapField { key: "a", val: Val.Int(10) }, MapField { key: "b", val: Val.Int(20) }]))
+    assert val_eq(run_plain("#{ }.map_values({ v => v })")?, .Obj([]))
+    let mf = run_plain("#{ a: 1, b: 5, c: 8 }.filter({ v => v > 2 })")?
+    assert val_eq(mf, .Obj([MapField { key: "b", val: Val.Int(5) }, MapField { key: "c", val: Val.Int(8) }]))
+    assert val_eq(run_plain("#{ a: 1 }.filter({ v => v > 9 })")?, .Obj([]))
+    let gb = run_plain(r#"[1,2,3,4,5].group_by({ x => if x % 2 == 0 { "even" } else { "odd" } })"#)?
+    assert val_eq(gb, .Obj([MapField { key: "even", val: .Arr([Val.Int(2), Val.Int(4)]) }, MapField { key: "odd", val: .Arr([Val.Int(1), Val.Int(3), Val.Int(5)]) }]))
+
+    let e1 = run_plain_err(r#"[1,2].group_by({ x => 5 })"#)
+    assert e1.msg == "group_by callback must return a string key"
+    let e2 = run_plain_err("let n = 1\nn.map_values({ v => v })")
+    assert e2.msg == "map_values requires a map receiver"
+}
+
+test "m6 numeric and format builtins exact values" {
+    assert run_plain_int("(-5).abs()")? == 5
+    assert val_eq(run_plain("(-2.5).abs()")?, .Float(2.5))
+    assert run_plain_int("5.clamp(1, 3)")? == 3
+    assert run_plain_int("2.clamp(1, 3)")? == 2
+    assert val_eq(run_plain("clamp(5.5, 1, 3.0)")?, .Float(3.0))
+    assert val_eq(run_plain("(2.3).floor()")?, .Float(2.0))
+    assert val_eq(run_plain("(2.3).ceil()")?, .Float(3.0))
+    assert val_eq(run_plain("(2.5).round()")?, .Float(3.0))
+    assert val_eq(run_plain("(-2.5).round()")?, .Float(-3.0))
+    assert run_plain_int("7.floor()")? == 7
+    assert val_eq(run_plain("(16).sqrt()")?, .Float(4.0))
+    assert run_plain_bool("let r = (-1.0).sqrt()\nr != r")?
+    assert val_eq(run_plain("pow(2, 10)")?, .Float(1024.0))
+    assert val_eq(run_plain("sin(0)")?, .Float(0.0))
+    assert val_eq(run_plain("cos(0)")?, .Float(1.0))
+    assert val_eq(run_plain("tan(0)")?, .Float(0.0))
+    assert val_eq(run_plain("log(1)")?, .Float(0.0))
+
+    assert val_eq(run_plain(r#"format("{} + {} = {}", 2, 3, 5)"#)?, .Text("2 + 3 = 5"))
+    assert val_eq(run_plain(r#"format("a{{b}}c {} {}", "X", 9)"#)?, .Text("a{b}c X 9"))
+    assert val_eq(run_plain(r#""hi {}".format(5)"#)?, .Text("hi 5"))
+    assert val_eq(run_plain("format(3.14159, 2)")?, .Text("3.14"))
+    assert val_eq(run_plain("format(42, 3)")?, .Text("42.000"))
+    assert val_eq(run_plain("format(3.14159, 0)")?, .Text("3"))
+    assert val_eq(run_plain("let x = 3.14159\nx.format(2)")?, .Text("3.14"))
+
+    let e1 = run_plain_err("clamp(5, 9, 2)")
+    assert e1.msg == "clamp lower bound exceeds upper bound"
+    let e2 = run_plain_err("let x = (-9223372036854775808).abs()\nx")
+    assert e2.msg == "integer overflow"
+    let e3 = run_plain_err("let t = \"{}\"\nt.format(1, 2)")
+    assert e3.msg == "too many arguments for format string" && e3.line == 2 && e3.col == 3
+    let e4 = run_plain_err(r#"format("{}")"#)
+    assert e4.msg == "not enough arguments for format string" && e4.line == 1 && e4.col == 1
+}
+
+test "m6 JSON parse and stringify roundtrip and errors" {
+    let src = r#"json_parse("{\"b\":[1,2.5,true,null,\"x\\ny\",\"\\u00e9\",\"\\uD83D\\uDE00\"],\"a\":-3}")"#
+    let v = run_plain(src)?
+    let want = Val.Obj([
+        MapField { key: "a", val: Val.Int(-3) },
+        MapField { key: "b", val: Val.Arr([Val.Int(1), Val.Float(2.5), Val.Bool(true), Val.Unit, Val.Text("x\ny"), Val.Text("é"), Val.Text("😀")]) },
+    ])
+    assert val_eq(v, want)
+    assert val_eq(run_plain(r#"json_stringify(#{ b: [1, "x\"y"], a: true, c: () })"#)?, .Text("{\"a\":true,\"b\":[1,\"x\\\"y\"],\"c\":null}"))
+    assert val_eq(run_plain("json_stringify(1.0)")?, .Text("1.0"))
+    assert val_eq(run_plain("json_stringify(2)")?, .Text("2"))
+
+    let rt = run_plain("let m = #{ s: \"héllo\\\"\\n\", n: [1, -2.5, ()], b: false }\nlet s = json_stringify(m)\njson_stringify(json_parse(s)) == s")?
+    assert val_eq(rt, .Bool(true))
+    let e1 = run_plain_err(r#"json_parse("{\n  \"a\": 1,\n  \"b\": }\n}")"#)
+    assert e1.line == 3 && e1.col == 8
+    assert e1.msg.contains("json parse error")
+    let caught = run_plain(r#"try { json_parse("[1,") } catch (e) { [e.line, e.col] }"#)?
+    assert caught is .Arr
+    let ej = run_plain_err("json_stringify(0.0 / 0.0)")
+    assert ej.msg == "value cannot be represented as JSON (function, handle or excessive depth)" && ej.line == 1
+}
+
+test "m6 stdlib limits and memory accounting hold across failures" {
+    let e = Engine.create<u64>()
+    let s = e.compile("let m = #{ a: 1, b: 2, c: 3 }\nlet big = []\nfor i in 0..200 { big.push([i, \"abcdef\"]) }\nlet r = try { m.map_values({ v => v + 10 }) } catch (err) { err }\nlet f = big.map({ x => [x[0] * 2] })\nlet g = big.group_by({ x => \"g\" })\nlet j = json_stringify(f)\n[1,2,3]")?
+    let caps: [u64] = [20_000, 40_000, 80_000, 160_000, 900_000]
+    let done_n: u64 = 0
+    let failed_n: u64 = 0
+    for cap in caps {
+        let l = e.limits
+        l.max_memory = cap
+        let vm = Vm.create(l, s)
+        let out = vm.run(s)
+        assert vm.recount_mem() == vm.memory_used()
+        if out is .Done {
+            done_n += 1
+            assert vm.memory_used() == 0
+        } else if out is .Failed(_) {
+            failed_n += 1
+        }
+    }
+    assert done_n > 0 && failed_n > 0
+
+    // Hostile unique loop hits step limit promptly with a position.
+    let e2 = Engine.create<u64>()
+    let s2 = e2.compile("let a = []\nfor i in 0..2000 { a.push(i) }\nloop { a.unique() }")?
+    let h: u64 = 0
+    let err = match try e2.run(s2, mut h) {
+        .Ok(_) => ScriptError { msg: "completed", line: 0, col: 0 },
+        .Err(se) => se,
+    }
+    assert err.msg == "step limit exceeded" && err.line == 3
+
+    // Repeat string length limit is enforced before allocation and is not catchable.
+    let e3 = Engine.create<u64>()
+    e3.limits.max_string_len = 64
+    let s3 = e3.compile("try { \"abcd\".repeat(100) } catch (err) { 1 }")?
+    let err3 = match try e3.run(s3, mut h) {
+        .Ok(_) => ScriptError { msg: "completed", line: 0, col: 0 },
+        .Err(se) => se,
+    }
+    assert err3.msg == "string length limit exceeded" && err3.limit_error
+}

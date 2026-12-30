@@ -1,0 +1,397 @@
+namespace bloodscript
+
+const JSON_HARD_DEPTH: u64 = 128
+
+fn jbyte(s: str, pos: u64) -> u8 {
+    if pos < s.len() { return s.byte(pos) }
+    0
+}
+
+fn jhex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b.to_i64() - 48) }
+    if b >= 'a' && b <= 'f' { return (b.to_i64() - 97 + 10) }
+    if b >= 'A' && b <= 'F' { return (b.to_i64() - 65 + 10) }
+    -1
+}
+
+fn json_line_col(s: str, pos: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let col: u64 = 1
+    let end = if pos < s.len() { pos } else { s.len() }
+    let i: u64 = 0
+    while i < end {
+        if s.byte(i) == 10 {
+            line += 1
+            col = 1
+        } else {
+            col += 1
+        }
+        i += 1
+    }
+    (line, col)
+}
+
+struct JParser {
+    s: str,
+    pos: u64,
+    depth_cap: u64,
+}
+
+fn jfail(p: JParser, reason: str) -> ScriptError {
+    let lc = json_line_col(p.s, p.pos)
+    ScriptError { msg: "json parse error: ${reason} (at line ${lc.0}, col ${lc.1})", line: lc.0, col: lc.1 }
+}
+
+fn jskip_ws(mut p: JParser) {
+    while p.pos < p.s.len() {
+        let b = p.s.byte(p.pos)
+        if b != 32 && b != 9 && b != 10 && b != 13 { break }
+        p.pos += 1
+    }
+}
+
+fn jparse_string(mut p: JParser) -> str fails { ScriptError } {
+    if jbyte(p.s, p.pos) != '"' { fail jfail(p, "expected string") }
+    p.pos += 1
+    let out = ""
+    let seg_start = p.pos
+    while p.pos < p.s.len() {
+        let b = p.s.byte(p.pos)
+        if b == '"' {
+            if seg_start <= p.pos && p.s.is_char_boundary(seg_start) && p.s.is_char_boundary(p.pos) {
+                out.push(p.s[seg_start..p.pos])
+            }
+            p.pos += 1
+            return out
+        }
+        if b < 0x20 {
+            fail jfail(p, "unescaped control character in string")
+        }
+        if b == '\\' {
+            if seg_start <= p.pos && p.s.is_char_boundary(seg_start) && p.s.is_char_boundary(p.pos) {
+                out.push(p.s[seg_start..p.pos])
+            }
+            p.pos += 1
+            if p.pos >= p.s.len() { fail jfail(p, "unterminated escape sequence") }
+            let e = p.s.byte(p.pos)
+            p.pos += 1
+            if e == '"' { out.push("\"") }
+            else if e == '\\' { out.push("\\") }
+            else if e == '/' { out.push("/") }
+            else if e == 'b' { out.push(std.text.from_scalar(8)) }
+            else if e == 'f' { out.push(std.text.from_scalar(12)) }
+            else if e == 'n' { out.push("\n") }
+            else if e == 'r' { out.push("\r") }
+            else if e == 't' { out.push("\t") }
+            else if e == 'u' {
+                if p.pos + 4 > p.s.len() { fail jfail(p, "short \\u escape") }
+                let cp: u32 = 0
+                for k in 0..4 {
+                    let d = jhex_val(p.s.byte(p.pos + k))
+                    if d < 0 { fail jfail(p, "invalid hex digit in \\u escape") }
+                    cp = cp * 16 + d.to_u32()
+                }
+                p.pos += 4
+                if cp >= 0xD800 && cp <= 0xDBFF {
+                    if p.pos + 6 > p.s.len() || p.s.byte(p.pos) != '\\' || p.s.byte(p.pos + 1) != 'u' {
+                        fail jfail(p, "high surrogate not followed by low surrogate")
+                    }
+                    p.pos += 2
+                    let lo: u32 = 0
+                    for k in 0..4 {
+                        let d2 = jhex_val(p.s.byte(p.pos + k))
+                        if d2 < 0 { fail jfail(p, "invalid hex digit in low surrogate") }
+                        lo = lo * 16 + d2.to_u32()
+                    }
+                    p.pos += 4
+                    if lo < 0xDC00 || lo > 0xDFFF { fail jfail(p, "invalid low surrogate") }
+                    let full: u32 = 0x10000 + (cp - 0xD800) * 0x400 + (lo - 0xDC00)
+                    std.text.push_scalar(mut out, full)
+                } else if cp >= 0xDC00 && cp <= 0xDFFF {
+                    fail jfail(p, "unexpected low surrogate")
+                } else {
+                    std.text.push_scalar(mut out, cp)
+                }
+            } else {
+                fail jfail(p, "invalid escape character")
+            }
+            seg_start = p.pos
+        } else {
+            let wl = utf8_len(b)
+            let step = if wl >= 1 && p.pos + wl <= p.s.len() && p.s.is_char_boundary(p.pos + wl) { wl } else { 1 }
+            p.pos += step
+        }
+    }
+    fail jfail(p, "unterminated string")
+}
+
+fn jparse_number(mut p: JParser) -> Val fails { ScriptError } {
+    let start = p.pos
+    if jbyte(p.s, p.pos) == '-' { p.pos += 1 }
+    if p.pos >= p.s.len() { fail jfail(p, "incomplete number") }
+    let first = p.s.byte(p.pos)
+    if first == '0' {
+        p.pos += 1
+        if p.pos < p.s.len() {
+            let nb = p.s.byte(p.pos)
+            if nb >= '0' && nb <= '9' { fail jfail(p, "leading zero in number") }
+        }
+    } else if first >= '1' && first <= '9' {
+        while p.pos < p.s.len() {
+            let d = p.s.byte(p.pos)
+            if d < '0' || d > '9' { break }
+            p.pos += 1
+        }
+    } else {
+        fail jfail(p, "invalid number")
+    }
+    let is_float = false
+    if jbyte(p.s, p.pos) == '.' {
+        is_float = true
+        p.pos += 1
+        if p.pos >= p.s.len() || p.s.byte(p.pos) < '0' || p.s.byte(p.pos) > '9' {
+            fail jfail(p, "fraction requires digits")
+        }
+        while p.pos < p.s.len() {
+            let d = p.s.byte(p.pos)
+            if d < '0' || d > '9' { break }
+            p.pos += 1
+        }
+    }
+    let eb = jbyte(p.s, p.pos)
+    if eb == 'e' || eb == 'E' {
+        is_float = true
+        p.pos += 1
+        let sb = jbyte(p.s, p.pos)
+        if sb == '+' || sb == '-' { p.pos += 1 }
+        if p.pos >= p.s.len() || p.s.byte(p.pos) < '0' || p.s.byte(p.pos) > '9' {
+            fail jfail(p, "exponent requires digits")
+        }
+        while p.pos < p.s.len() {
+            let d = p.s.byte(p.pos)
+            if d < '0' || d > '9' { break }
+            p.pos += 1
+        }
+    }
+    if !p.s.is_char_boundary(start) || !p.s.is_char_boundary(p.pos) { fail jfail(p, "invalid number bytes") }
+    let tok = p.s[start..p.pos]
+    if !is_float {
+        let failed_i = false
+        let n = std.text.parse_i64(tok) catch { std.Malformed { .. } => { failed_i = true; 0 }, std.Overflow { .. } => { failed_i = true; 0 } }
+        if !failed_i { return Val.Int(n) }
+    }
+    let fv = try std.num.parse_f64(tok)
+    match fv {
+        .Ok(f) => {
+            if !f.is_finite() { fail jfail(p, "number out of float range") }
+            .Float(f)
+        },
+        .Err(_) => fail jfail(p, "invalid number"),
+    }
+}
+
+fn jexpect_lit(mut p: JParser, lit: str) fails { ScriptError } {
+    if p.pos + lit.len() > p.s.len() { fail jfail(p, "unexpected end of input") }
+    for i in 0..lit.len() {
+        if p.s.byte(p.pos + i) != lit.byte(i) { fail jfail(p, "unexpected token") }
+    }
+    p.pos += lit.len()
+}
+
+fn jparse_value(mut p: JParser, depth: u64) -> Val fails { ScriptError } {
+    if depth > p.depth_cap { fail jfail(p, "nesting depth limit exceeded") }
+    jskip_ws(mut p)
+    if p.pos >= p.s.len() { fail jfail(p, "unexpected end of input") }
+    let b = p.s.byte(p.pos)
+    if b == '"' { return Val.Text(jparse_string(mut p)?) }
+    if b == '{' {
+        p.pos += 1
+        let fs: Vec<MapField> = []
+        jskip_ws(mut p)
+        if jbyte(p.s, p.pos) == '}' {
+            p.pos += 1
+            return Val.Obj(fs)
+        }
+        loop {
+            jskip_ws(mut p)
+            if jbyte(p.s, p.pos) != '"' { fail jfail(p, "object key must be a string") }
+            let k = jparse_string(mut p)?
+            jskip_ws(mut p)
+            if jbyte(p.s, p.pos) != ':' { fail jfail(p, "expected ':' after object key") }
+            p.pos += 1
+            let v = jparse_value(mut p, depth + 1)?
+            map_set_in_place(mut fs, k, move v)
+            jskip_ws(mut p)
+            let sep = jbyte(p.s, p.pos)
+            if sep == ',' { p.pos += 1; continue }
+            if sep == '}' { p.pos += 1; break }
+            fail jfail(p, "expected ',' or '}' in object")
+        }
+        return Val.Obj(fs)
+    }
+    if b == '[' {
+        p.pos += 1
+        let xs: Vec<Val> = []
+        jskip_ws(mut p)
+        if jbyte(p.s, p.pos) == ']' {
+            p.pos += 1
+            return Val.Arr(xs)
+        }
+        loop {
+            let v = jparse_value(mut p, depth + 1)?
+            xs.push(v)
+            jskip_ws(mut p)
+            let sep = jbyte(p.s, p.pos)
+            if sep == ',' { p.pos += 1; continue }
+            if sep == ']' { p.pos += 1; break }
+            fail jfail(p, "expected ',' or ']' in array")
+        }
+        return Val.Arr(xs)
+    }
+    if b == 't' { jexpect_lit(mut p, "true")?; return Val.Bool(true) }
+    if b == 'f' { jexpect_lit(mut p, "false")?; return Val.Bool(false) }
+    if b == 'n' { jexpect_lit(mut p, "null")?; return Val.Unit }
+    jparse_number(mut p)?
+}
+
+pub fn json_parse_value(s: str, limits: Limits, headroom: u64) -> Val fails { ScriptError } {
+    if s.len() > limits.max_string_len { fail limit_script_err("string length limit exceeded", 1, 1) }
+    let est: u64 = sat_add_u64(sat_add_u64(s.len() * 64, s.len() / 2 * 32), 256)
+    if est > headroom { fail limit_script_err("memory limit exceeded", 1, 1) }
+    let cap = if limits.max_value_depth < JSON_HARD_DEPTH { limits.max_value_depth } else { JSON_HARD_DEPTH }
+    let p = JParser { s: s.clone(), pos: 0, depth_cap: cap }
+    let v = jparse_value(mut p, 0)?
+    jskip_ws(mut p)
+    if p.pos < p.s.len() { fail jfail(p, "trailing characters after JSON value") }
+    v
+}
+
+fn jpush_str_checked(mut out: str, part: str, budget: u64, sp: Span) fails { ScriptError } {
+    if out.len() > budget || part.len() > budget - out.len() { fail limit_script_err("string length limit exceeded", sp.line, sp.col) }
+    out.push(part)
+}
+
+fn hex_digit_str(h: u64) -> str {
+    if h == 0 { return "0" }
+    if h == 1 { return "1" }
+    if h == 2 { return "2" }
+    if h == 3 { return "3" }
+    if h == 4 { return "4" }
+    if h == 5 { return "5" }
+    if h == 6 { return "6" }
+    if h == 7 { return "7" }
+    if h == 8 { return "8" }
+    if h == 9 { return "9" }
+    if h == 10 { return "a" }
+    if h == 11 { return "b" }
+    if h == 12 { return "c" }
+    if h == 13 { return "d" }
+    if h == 14 { return "e" }
+    "f"
+}
+
+fn jpush_hex4(mut out: str, byte: u8, budget: u64, sp: Span) fails { ScriptError } {
+    let bv = byte.to_u64()
+    out.push("\\u00")
+    out.push(hex_digit_str(bv >> 4))
+    out.push(hex_digit_str(bv & 15))
+    if out.len() > budget { fail limit_script_err("string length limit exceeded", sp.line, sp.col) }
+}
+
+fn jescape_into(mut out: str, s: str, budget: u64, sp: Span) fails { ScriptError } {
+    if out.len() > budget || s.len() > budget - out.len() { fail limit_script_err("string length limit exceeded", sp.line, sp.col) }
+    out.push("\"")
+    let pos: u64 = 0
+    while pos < s.len() {
+        let b = s.byte(pos)
+        if out.len() > budget || budget - out.len() < 6 { fail limit_script_err("string length limit exceeded", sp.line, sp.col) }
+        if b == '"' { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b == 8 { out.push("\\b") }
+        else if b == 12 { out.push("\\f") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 9 { out.push("\\t") }
+        else if b < 0x20 { jpush_hex4(mut out, b, budget, sp)? }
+        else {
+            let wl = utf8_len(b)
+            let step = if wl >= 1 && pos + wl <= s.len() && s.is_char_boundary(pos + wl) { wl } else { 1 }
+            if pos + step <= s.len() && s.is_char_boundary(pos) && s.is_char_boundary(pos + step) {
+                out.push(s[pos..pos + step])
+            }
+        }
+        let step_all = if b >= 0x20 && b != '"' && b != 92 {
+            let wl2 = utf8_len(b)
+            if wl2 >= 1 && pos + wl2 <= s.len() && s.is_char_boundary(pos + wl2) { wl2 } else { 1 }
+        } else { 1 }
+        pos += step_all
+    }
+    if out.len() >= budget { fail limit_script_err("string length limit exceeded", sp.line, sp.col) }
+    out.push("\"")
+}
+
+fn jstringify_into(mut out: str, v: Val, depth: u64, cap: u64, budget: u64, sp: Span) fails { ScriptError } {
+    if depth > cap { fail limit_script_err("json nesting limit exceeded", sp.line, sp.col) }
+    match v {
+        .Unit => jpush_str_checked(mut out, "null", budget, sp)?,
+        .Bool(b) => jpush_str_checked(mut out, if b { "true" } else { "false" }, budget, sp)?,
+        .Int(n) => {
+            let s = "$n"
+            jpush_str_checked(mut out, s, budget, sp)?
+        },
+        .Float(f) => {
+            if !f.is_finite() { fail b_err("cannot stringify NaN or infinity to JSON", sp) }
+            let s = "$f"
+            if !s.contains(".") && !s.contains("e") && !s.contains("E") { s.push(".0") }
+            jpush_str_checked(mut out, s, budget, sp)?
+        },
+        .Text(s) => jescape_into(mut out, s, budget, sp)?,
+        .Arr(xs) => {
+            jpush_str_checked(mut out, "[", budget, sp)?
+            for i in 0..xs.len() {
+                if i > 0 { jpush_str_checked(mut out, ",", budget, sp)? }
+                jstringify_into(mut out, xs[i], depth + 1, cap, budget, sp)?
+            }
+            jpush_str_checked(mut out, "]", budget, sp)?
+        },
+        .Obj(fs) => {
+            jpush_str_checked(mut out, "{", budget, sp)?
+            for i in 0..fs.len() {
+                if i > 0 { jpush_str_checked(mut out, ",", budget, sp)? }
+                jescape_into(mut out, fs[i].key, budget, sp)?
+                jpush_str_checked(mut out, ":", budget, sp)?
+                jstringify_into(mut out, fs[i].val, depth + 1, cap, budget, sp)?
+            }
+            jpush_str_checked(mut out, "}", budget, sp)?
+        },
+        _ => fail b_err("cannot stringify function or handle to JSON", sp),
+    }
+}
+
+pub fn json_stringify_value(v: Val, limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    let budget = if limits.max_string_len < headroom { limits.max_string_len } else { headroom }
+    let cap = if limits.max_value_depth < JSON_HARD_DEPTH { limits.max_value_depth } else { JSON_HARD_DEPTH }
+    if !json_supported_type(v, cap, 0) {
+        fail b_err("value cannot be represented as JSON (function, handle or excessive depth)", sp)
+    }
+    let out = ""
+    jstringify_into(mut out, v, 0, cap, budget, sp)?
+    Val.Text(out)
+}
+
+fn json_supported_type(v: Val, cap: u64, depth: u64) -> bool {
+    if depth > cap { return false }
+    match v {
+        .Unit | .Int(_) | .Bool(_) | .Text(_) => true,
+        .Float(f) => f.is_finite(),
+        .Arr(xs) => {
+            for i in 0..xs.len() { if !json_supported_type(xs[i], cap, depth + 1) { return false } }
+            true
+        },
+        .Obj(fs) => {
+            for i in 0..fs.len() { if !json_supported_type(fs[i].val, cap, depth + 1) { return false } }
+            true
+        },
+        _ => false,
+    }
+}

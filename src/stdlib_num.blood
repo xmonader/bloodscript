@@ -1,0 +1,164 @@
+namespace bloodscript
+
+fn is_num_or_float(v: Val) -> bool {
+    v is .Int(_) || v is .Float(_)
+}
+
+fn num_as_f64(v: Val) -> f64 {
+    if v is .Int(n) { return n.to_f64() }
+    if v is .Float(f) { return f }
+    0.0
+}
+
+pub fn num_builtin_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
+    if id == B_FORMAT {
+        let tl = if recv is .Text(s) { s.len() } else { 0 }
+        let am: u64 = 0
+        for i in 0..args.len() { am += val_mem(args[i]) / 8 }
+        return cost_add(8, cost_add(tl / 2, am))
+    }
+    4
+}
+
+fn run_num_clamp(recv: Val, args: [Val], sp: Span) -> Val fails { ScriptError } {
+    let lo = sb_arg(args, 0, sp)?
+    let hi = sb_arg(args, 1, sp)?
+    if !is_num_or_float(recv) || !is_num_or_float(lo) || !is_num_or_float(hi) {
+        fail b_err("clamp requires numbers", sp)
+    }
+    if recv is .Int(x) && lo is .Int(loi) && hi is .Int(hii) {
+        if loi > hii { fail b_err("clamp lower bound exceeds upper bound", sp) }
+        if x < loi { return Val.Int(loi) }
+        if x > hii { return Val.Int(hii) }
+        return Val.Int(x)
+    }
+    let xf = num_as_f64(recv)
+    let lof = num_as_f64(lo)
+    let hif = num_as_f64(hi)
+    if lof.is_nan() || hif.is_nan() { fail b_err("clamp bounds must not be NaN", sp) }
+    if lof > hif { fail b_err("clamp lower bound exceeds upper bound", sp) }
+    if xf < lof { return Val.Float(lof) }
+    if xf > hif { return Val.Float(hif) }
+    Val.Float(xf)
+}
+
+fn sb_template_format(tpl: str, args: [Val], limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    let slack = if headroom > 64 { headroom - 64 } else { 0 }
+    let budget = min_u64(limits.max_string_len, slack)
+    let out = ""
+    let i: u64 = 0
+    let arg_idx: u64 = 0
+    while i < tpl.len() {
+        let b = tpl.byte(i)
+        if b == 123 {
+            let nb = if i + 1 < tpl.len() { tpl.byte(i + 1) } else { 0 }
+            if nb == 123 {
+                if out.len() >= budget { fail b_limit("string length limit exceeded", sp) }
+                out.push("{")
+                i += 2
+            } else if nb == 125 {
+                if arg_idx >= args.len() { fail b_err("not enough arguments for format string", sp) }
+                let piece = val_to_string_limited(args[arg_idx], limits.max_string_len, sp.line, sp.col)?
+                if out.len() > budget || piece.len() > budget - out.len() { fail b_limit("string length limit exceeded", sp) }
+                out.push(piece)
+                arg_idx += 1
+                i += 2
+            } else {
+                fail b_err("invalid format string: use '{}' or '{{' and '}}' escapes", sp)
+            }
+        } else if b == 125 {
+            let nb2 = if i + 1 < tpl.len() { tpl.byte(i + 1) } else { 0 }
+            if nb2 != 125 { fail b_err("unmatched '}' in format string", sp) }
+            if out.len() >= budget { fail b_limit("string length limit exceeded", sp) }
+            out.push("}")
+            i += 2
+        } else {
+            let wl = utf8_len(b)
+            let step = if wl >= 1 && i + wl <= tpl.len() && s_boundary(tpl, i + wl) { wl } else { 1 }
+            if out.len() > budget || step > budget - out.len() { fail b_limit("string length limit exceeded", sp) }
+            if i + step <= tpl.len() && s_boundary(tpl, i) && s_boundary(tpl, i + step) {
+                out.push(tpl[i..i + step])
+            }
+            i += step
+        }
+    }
+    if arg_idx != args.len() { fail b_err("too many arguments for format string", sp) }
+    Val.Text(out)
+}
+
+fn s_boundary(s: str, at: u64) -> bool {
+    s.is_char_boundary(at)
+}
+
+fn sb_number_format(recv: Val, args: [Val], limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    if args.len() != 1 { fail b_err("numeric format expects decimals argument", sp) }
+    let dv = expect_int(args[0], "format decimals must be an integer in 0..=18", sp)?
+    if dv < 0 || dv > 18 { fail b_err("format decimals must be an integer in 0..=18", sp) }
+    let d = dv.to_u64()
+    if recv is .Int(n) {
+        let out = "$n"
+        if d == 0 { return sb_num_text(out, limits, headroom, sp)? }
+        out.push(".")
+        for k in 0..d { out.push("0") }
+        return sb_num_text(out, limits, headroom, sp)?
+    }
+    if recv is .Float(f) {
+        if f.is_nan() { return sb_num_text("NaN", limits, headroom, sp)? }
+        if !f.is_finite() {
+            let txt = if f < 0.0 { "-inf" } else { "inf" }
+            return sb_num_text(txt, limits, headroom, sp)?
+        }
+        need_mem(512, headroom, sp)?
+        return sb_num_text(std.text.fmt_f64_fixed(f, d), limits, headroom, sp)?
+    }
+    fail b_err("format requires a format string or number", sp)
+}
+
+fn sb_num_text(move s: str, limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    if s.len() > limits.max_string_len { fail b_limit("string length limit exceeded", sp) }
+    need_mem(s.len() + 64, headroom, sp)?
+    Val.Text(s)
+}
+
+pub fn run_num_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    if id == B_ABS {
+        if recv is .Int(n) {
+            let r = n.checked_neg() catch { std.Overflow {} => fail b_err("integer overflow", sp) }
+            return Val.Int(if n >= 0 { n } else { r })
+        }
+        if recv is .Float(f) { return Val.Float(f.abs()) }
+        fail b_err("abs requires a number", sp)
+    }
+    if id == B_CLAMP { return run_num_clamp(recv, args, sp)? }
+    if id == B_FLOOR || id == B_CEIL || id == B_ROUND {
+        if recv is .Int(n) { return Val.Int(n) }
+        if recv is .Float(f) {
+            if id == B_FLOOR { return Val.Float(std.f64.floor(f)) }
+            if id == B_CEIL { return Val.Float(std.f64.ceil(f)) }
+            return Val.Float(std.f64.round(f))
+        }
+        fail b_err("floor/ceil/round requires a number", sp)
+    }
+    if id == B_SQRT {
+        if is_num_or_float(recv) { return Val.Float(std.f64.sqrt(num_as_f64(recv))) }
+        fail b_err("sqrt requires a number", sp)
+    }
+    if id == B_POW {
+        let b = sb_arg(args, 0, sp)?
+        if !is_num_or_float(recv) || !is_num_or_float(b) { fail b_err("pow requires two numbers", sp) }
+        return Val.Float(std.f64.pow(num_as_f64(recv), num_as_f64(b)))
+    }
+    if id == B_SIN || id == B_COS || id == B_TAN || id == B_LOG {
+        if !is_num_or_float(recv) { fail b_err("math function requires a number", sp) }
+        let f = num_as_f64(recv)
+        if id == B_SIN { return Val.Float(std.f64.sin(f)) }
+        if id == B_COS { return Val.Float(std.f64.cos(f)) }
+        if id == B_TAN { return Val.Float(std.f64.tan(f)) }
+        return Val.Float(std.f64.ln(f))
+    }
+    if id == B_FORMAT {
+        if recv is .Text(tpl) { return sb_template_format(tpl, args, limits, headroom, sp)? }
+        return sb_number_format(recv, args, limits, headroom, sp)?
+    }
+    fail b_err("unknown numeric builtin", sp)
+}

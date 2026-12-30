@@ -967,7 +967,7 @@ fn compile_free_call(name: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<I
         if !builtin_args_ok(bid, args.len()) {
             fail cerr(builtin_bad_arity_msg(bid, name, args.len()), sp)
         }
-        if args.len() > 0 {
+        if bid < B_STD_MIN && args.len() > 0 {
             if build_place(args[0], ast, c) is .Some(pb) {
                 compile_dyn_indices(pb, ast, mut code, mut c, tables, mut places)?
                 let pid = add_place_spec(move pb, mut places)
@@ -1026,16 +1026,18 @@ fn compile_method_call(target: u64, mname: str, args: [u64], sp: Span, ast: Ast,
         if !builtin_args_ok(bid, args.len() + 1) {
             fail cerr(builtin_bad_arity_msg(bid, mname, args.len() + 1), sp)
         }
-        if build_place(target, ast, c) is .Some(pb) {
-            compile_dyn_indices(pb, ast, mut code, mut c, tables, mut places)?
-            let pid = add_place_spec(move pb, mut places)
-            for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
-            emit_c(mut code, Op.CallBuiltinPlace(bid, pid, args.len()), sp, mut c, tables, places)
-        } else {
-            compile_expr(target, ast, mut code, mut c, tables, mut places)?
-            for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
-            emit_c(mut code, Op.CallBuiltinValue(bid, args.len()), sp, mut c, tables, places)
+        if bid < B_STD_MIN {
+            if build_place(target, ast, c) is .Some(pb) {
+                compile_dyn_indices(pb, ast, mut code, mut c, tables, mut places)?
+                let pid = add_place_spec(move pb, mut places)
+                for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
+                emit_c(mut code, Op.CallBuiltinPlace(bid, pid, args.len()), sp, mut c, tables, places)
+                return
+            }
         }
+        compile_expr(target, ast, mut code, mut c, tables, mut places)?
+        for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
+        emit_c(mut code, Op.CallBuiltinValue(bid, args.len()), sp, mut c, tables, places)
         return
     }
     if tables.sigs_by_name.contains(mname) || tables.native_by_name.contains(mname) {

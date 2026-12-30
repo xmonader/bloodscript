@@ -1119,12 +1119,21 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 }
                 let hargs = pop_vec_in_order(mut vm, argc, sp)?
                 let recv = pop_val(mut vm, sp)?
-                let (hs, smem) = build_hof_state(mut vm, hid, move recv, move hargs, script, sp)?
-                if vm.frames.len() >= vm.max_call_depth {
-                    fail fail_limit_call(sp)
+                if hid == H_FIND && recv is .Text(_) {
+                    let sbc = builtin_step_cost(B_STR_FIND, recv, hargs)
+                    charge_steps(mut vm, sbc, sp)?
+                    let shead = if vm.max_memory > vm.mem_bytes { vm.max_memory - vm.mem_bytes } else { 0 }
+                    let slim = vm.limits
+                    let (sret, _, _) = run_builtin(B_STR_FIND, move recv, mut hargs, slim, shead, sp)?
+                    push_val(mut vm, move sret, sp)?
+                } else {
+                    let (hs, smem) = build_hof_state(mut vm, hid, move recv, move hargs, script, sp)?
+                    if vm.frames.len() >= vm.max_call_depth {
+                        fail fail_limit_call(sp)
+                    }
+                    charge_mem(mut vm, smem, sp)?
+                    vm.frames.push(Frame { fn_index: 0, ip: 0, slots: [], slot_bytes: [], stack: [], stack_bytes: [], hof: .Some(move hs) })
                 }
-                charge_mem(mut vm, smem, sp)?
-                vm.frames.push(Frame { fn_index: 0, ip: 0, slots: [], slot_bytes: [], stack: [], stack_bytes: [], hof: .Some(move hs) })
             },
             .CallScript(fi) => {
                 if fi >= script.fns.len() { fail vm_err("function index out of range", sp) }

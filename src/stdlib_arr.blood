@@ -1,0 +1,276 @@
+namespace bloodscript
+
+pub fn array_builtin_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
+    if id == B_SORT_DESC {
+        let n = if recv is .Arr(xs) { xs.len() } else { 0 }
+        let probes: u64 = 1
+        let span: u64 = 2
+        while span < n && probes < 64 {
+            span *= 2
+            probes += 1
+        }
+        let vm = val_mem(recv)
+        return cost_add(12, cost_add(smul_sat(n, probes + 4) * 2, smul_sat(vm / 16, probes + 2)))
+    }
+    if id == B_UNIQUE {
+        let n = if recv is .Arr(xs) { xs.len() } else { 0 }
+        let vm = val_mem(recv)
+        return cost_add(8, cost_add(smul_sat(n, n) * 4, smul_sat(vm / 16, n)))
+    }
+    if id == B_MERGE {
+        let n1 = if recv is .Obj(fs) { fs.len() } else { 0 }
+        let n2 = if args.len() > 0 && args[0] is .Obj(fs) { fs.len() } else { 0 }
+        let tot = n1 + n2 + 1
+        return cost_add(8, cost_add(tot * 8, smul_sat(tot, tot) / 16))
+    }
+    if id == B_MIN || id == B_MAX {
+        if args.len() > 0 { return 4 }
+        let vm = val_mem(recv)
+        let n = if recv is .Arr(xs) { xs.len() } else { 0 }
+        return cost_add(6, cost_add(vm / 16, n * 6))
+    }
+    let vm = val_mem(recv)
+    let n = if recv is .Arr(xs) { xs.len() } else if recv is .Obj(fs) { fs.len() } else { 0 }
+    cost_add(6, cost_add(vm / 16, n * 4))
+}
+
+fn merge_sort_desc(src: [Val], sp: Span) -> Vec<Val> fails { ScriptError } {
+    let n = src.len()
+    let cur: Vec<Val> = []
+    for i in 0..n { cur.push(src[i].clone()) }
+    let w: u64 = 1
+    while w < n {
+        let next: Vec<Val> = []
+        let lo: u64 = 0
+        while lo < n {
+            let mid = min_u64(lo + w, n)
+            let hi = min_u64(lo + w * 2, n)
+            let l = lo
+            let r = mid
+            while l < mid && r < hi {
+                let c = sort_val_cmp(cur[l], cur[r], sp)?
+                if c >= 0 {
+                    next.push(cur[l].clone())
+                    l += 1
+                } else {
+                    next.push(cur[r].clone())
+                    r += 1
+                }
+            }
+            while l < mid {
+                next.push(cur[l].clone())
+                l += 1
+            }
+            while r < hi {
+                next.push(cur[r].clone())
+                r += 1
+            }
+            lo = hi
+        }
+        cur = next
+        w *= 2
+    }
+    cur
+}
+
+fn min_max_two(recv: Val, other: Val, want_min: bool, sp: Span) -> Val fails { ScriptError } {
+    if !is_num_val(recv) || !is_num_val(other) {
+        fail b_err("min/max with two arguments requires numbers", sp)
+    }
+    let c = sort_val_cmp(recv, other, sp)?
+    if want_min {
+        if c <= 0 { return recv.clone() }
+        return other.clone()
+    }
+    if c >= 0 { return recv.clone() }
+    other.clone()
+}
+
+fn run_min_max(id: u64, recv: Val, args: [Val], sp: Span) -> Val fails { ScriptError } {
+    let want_min = id == B_MIN
+    if args.len() > 0 { return min_max_two(recv, args[0], want_min, sp)? }
+    if !(recv is .Arr(_)) { fail b_err("min/max requires an array or two numbers", sp) }
+    if recv is .Arr(xs) {
+        if xs.len() == 0 { return Val.Unit }
+        let best: u64 = 0
+        for i in 1..xs.len() {
+            let c = sort_val_cmp(xs[i], xs[best], sp)?
+            if (want_min && c < 0) || (!want_min && c > 0) { best = i }
+        }
+        return xs[best].clone()
+    }
+    Val.Unit
+}
+
+fn run_array_sum(xs: [Val], sp: Span) -> Val fails { ScriptError } {
+    let is_f = false
+    let ai: i64 = 0
+    let af: f64 = 0.0
+    for i in 0..xs.len() {
+        if xs[i] is .Int(n) {
+            if is_f {
+                af += n.to_f64()
+            } else {
+                ai = ai.checked_add(n) catch { std.Overflow {} => fail b_err("integer overflow", sp) }
+            }
+        } else if xs[i] is .Float(f) {
+            if !is_f {
+                af = ai.to_f64()
+                is_f = true
+            }
+            af += f
+        } else {
+            fail b_err("sum requires an array of numbers", sp)
+        }
+    }
+    if is_f { Val.Float(af) } else { Val.Int(ai) }
+}
+
+pub fn run_array_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    if id == B_ARR_SLICE {
+        let a0 = sb_arg(args, 0, sp)?
+        let has_b = args.len() > 1
+        let b0 = if has_b { sb_arg(args, 1, sp)? } else { Val.Int(0) }
+        need_mem(sat_add_u64(val_mem(recv), 64), headroom, sp)?
+        let smask: u64 = if has_b { 3 } else { 1 }
+        return slice_value(recv, a0, b0, smask, sp)?
+    }
+    if id == B_CONCAT {
+        if !(recv is .Arr(_)) || !(args.len() > 0 && args[0] is .Arr(_)) {
+            fail b_err("concat requires two arrays", sp)
+        }
+        if recv is .Arr(xs) {
+            if args[0] is .Arr(ys) {
+                need_mem(sat_add_u64(val_mem(recv), val_mem(args[0])) + 64, headroom, sp)?
+                let out: Vec<Val> = []
+                for i in 0..xs.len() { out.push(xs[i].clone()) }
+                for i in 0..ys.len() { out.push(ys[i].clone()) }
+                return Val.Arr(out)
+            }
+        }
+    }
+    if id == B_INDEX_OF {
+        if !(recv is .Arr(_)) { fail b_err("index_of requires an array", sp) }
+        let target = sb_arg(args, 0, sp)?
+        if recv is .Arr(xs) {
+            for i in 0..xs.len() {
+                if val_eq(xs[i], target) { return Val.Int(i.to_i64()) }
+            }
+            return Val.Int(-1)
+        }
+    }
+    if id == B_ZIP {
+        if !(recv is .Arr(_)) || !(args.len() > 0 && args[0] is .Arr(_)) { fail b_err("zip requires two arrays", sp) }
+        if recv is .Arr(xs) && args[0] is .Arr(ys) {
+            let n = min_u64(xs.len(), ys.len())
+            need_mem(sat_add_u64(val_mem(recv), sat_add_u64(val_mem(args[0]), n * 64)), headroom, sp)?
+            let out: Vec<Val> = []
+            for i in 0..n { out.push(Val.Arr([xs[i].clone(), ys[i].clone()])) }
+            return Val.Arr(out)
+        }
+    }
+    if id == B_ENUMERATE {
+        if !(recv is .Arr(_)) { fail b_err("enumerate requires an array", sp) }
+        if recv is .Arr(xs) {
+            let vm = val_mem(recv)
+            need_mem(sat_add_u64(vm, xs.len() * 96), headroom, sp)?
+            let out: Vec<Val> = []
+            for i in 0..xs.len() { out.push(Val.Arr([Val.Int(i.to_i64()), xs[i].clone()])) }
+            return Val.Arr(out)
+        }
+    }
+    if id == B_FLATTEN {
+        if !(recv is .Arr(_)) { fail b_err("flatten requires an array", sp) }
+        if recv is .Arr(xs) {
+            need_mem(sat_add_u64(val_mem(recv) * 2, 128), headroom, sp)?
+            let out: Vec<Val> = []
+            for i in 0..xs.len() {
+                if xs[i] is .Arr(inner) {
+                    for j in 0..inner.len() { out.push(inner[j].clone()) }
+                } else {
+                    out.push(xs[i].clone())
+                }
+            }
+            return Val.Arr(out)
+        }
+    }
+    if id == B_UNIQUE {
+        if !(recv is .Arr(_)) { fail b_err("unique requires an array", sp) }
+        if recv is .Arr(xs) {
+            need_mem(sat_add_u64(val_mem(recv), xs.len() * 64), headroom, sp)?
+            let out: Vec<Val> = []
+            for i in 0..xs.len() {
+                let dup = false
+                for j in 0..out.len() {
+                    if val_eq(out[j], xs[i]) { dup = true }
+                }
+                if !dup { out.push(xs[i].clone()) }
+            }
+            return Val.Arr(out)
+        }
+    }
+    if id == B_MIN || id == B_MAX { return run_min_max(id, recv, args, sp)? }
+    if id == B_SUM {
+        if !(recv is .Arr(_)) { fail b_err("sum requires an array", sp) }
+        if recv is .Arr(xs) { return run_array_sum(xs, sp)? }
+    }
+    if id == B_FIRST {
+        if !(recv is .Arr(_)) { fail b_err("first requires an array", sp) }
+        if recv is .Arr(xs) {
+            need_mem(val_mem(recv) + 32, headroom, sp)?
+            if xs.len() == 0 { return Val.Unit }
+            return xs[0].clone()
+        }
+    }
+    if id == B_LAST {
+        if !(recv is .Arr(_)) { fail b_err("last requires an array", sp) }
+        if recv is .Arr(xs) {
+            need_mem(val_mem(recv) + 32, headroom, sp)?
+            if xs.len() == 0 { return Val.Unit }
+            return xs[xs.len() - 1].clone()
+        }
+    }
+    if id == B_FILL {
+        if !(recv is .Arr(_)) { fail b_err("fill requires an array", sp) }
+        let item = sb_arg(args, 0, sp)?
+        if recv is .Arr(xs) {
+            let n = xs.len()
+            let est = sat_add_u64(smul_sat(n, sat_add_u64(val_mem(item), 32)), 128)
+            need_mem(est, headroom, sp)?
+            let out: Vec<Val> = []
+            for i in 0..n { out.push(item.clone()) }
+            let res = Val.Arr(out)
+            if !val_within_limits(res, limits.max_string_len, limits.max_value_depth) {
+                fail b_limit("value exceeds string or nesting limits", sp)
+            }
+            return res
+        }
+    }
+    if id == B_SORT_DESC {
+        if !(recv is .Arr(_)) { fail b_err("sort_desc requires an array", sp) }
+        if recv is .Arr(xs) {
+            need_mem(sat_add_u64(val_mem(recv) * 3, 128), headroom, sp)?
+            return Val.Arr(merge_sort_desc(xs, sp)?)
+        }
+    }
+    if id == B_MERGE {
+        if !(recv is .Obj(_)) || !(args.len() > 0 && args[0] is .Obj(_)) { fail b_err("merge requires two maps", sp) }
+        if recv is .Obj(fs) && args[0] is .Obj(os) {
+            need_mem(sat_add_u64(val_mem(recv), sat_add_u64(val_mem(args[0]), 128)), headroom, sp)?
+            let out_fs: Vec<MapField> = []
+            for i in 0..fs.len() { out_fs.push(MapField { key: fs[i].key.clone(), val: fs[i].val.clone() }) }
+            for j in 0..os.len() { map_set_in_place(mut out_fs, os[j].key.clone(), os[j].val.clone()) }
+            return Val.Obj(out_fs)
+        }
+    }
+    if id == B_ENTRIES {
+        if !(recv is .Obj(_)) { fail b_err("entries requires a map", sp) }
+        if recv is .Obj(fs) {
+            need_mem(sat_add_u64(val_mem(recv) * 2, fs.len() * 96 + 128), headroom, sp)?
+            let out: Vec<Val> = []
+            for i in 0..fs.len() { out.push(Val.Arr([Val.Text(fs[i].key.clone()), fs[i].val.clone()])) }
+            return Val.Arr(out)
+        }
+    }
+    fail b_err("unknown array or map builtin", sp)
+}

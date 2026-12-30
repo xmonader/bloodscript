@@ -1,0 +1,271 @@
+namespace bloodscript
+
+fn str_char_pieces(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < s.len() {
+        let wl = utf8_len(s.byte(pos))
+        let step = if wl >= 1 && pos + wl <= s.len() && s.is_char_boundary(pos + wl) { wl } else { 1 }
+        let nxt = pos + step
+        if nxt <= s.len() && s.is_char_boundary(pos) && s.is_char_boundary(nxt) {
+            out.push(s[pos..nxt].clone())
+        }
+        pos = nxt
+    }
+    out
+}
+
+pub fn string_builtin_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
+    if id == B_STR_FIND {
+        let sl = if recv is .Text(s) { s.len() } else { 0 }
+        return cost_add(4, sl / 8)
+    }
+    let sl = if recv is .Text(s) { s.len() } else { 0 }
+    if id == B_SPLIT {
+        let sepl = if args.len() > 0 && args[0] is .Text(s) { max_u64(s.len(), 1) } else { 1 }
+        return cost_add(6, cost_add(sl / 8, smul_sat(sl / sepl, 4)))
+    }
+    if id == B_REPLACE {
+        let fl = if args.len() > 0 && args[0] is .Text(s) { max_u64(s.len(), 1) } else { 1 }
+        let tl = if args.len() > 1 && args[1] is .Text(s) { s.len() } else { 0 }
+        let max_out = cost_add(sl, smul_sat(sl / fl, tl))
+        return cost_add(6, cost_add(sl / 8, max_out / 16))
+    }
+    if id == B_REPEAT {
+        let n = if args.len() > 0 && args[0] is .Int(nv) && nv >= 0 { nv.to_u64() } else { 0 }
+        return cost_add(6, smul_sat(sl, n) / 16)
+    }
+    if id == B_PAD_LEFT || id == B_PAD_RIGHT {
+        let w = if args.len() > 0 && args[0] is .Int(nv) && nv >= 0 { nv.to_u64() } else { 0 }
+        return cost_add(6, cost_add(sl / 8, smul_sat(w, 4) / 16))
+    }
+    if id == B_JOIN {
+        if recv is .Arr(xs) {
+            let byt: u64 = 64
+            for i in 0..xs.len() {
+                if xs[i] is .Text(s) { byt += s.len() }
+            }
+            return cost_add(6, cost_add(xs.len() * 3, byt / 16))
+        }
+        return 4
+    }
+    cost_add(6, sl / 8)
+}
+
+fn sb_text_result(move s: str, limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    if s.len() > limits.max_string_len { fail b_limit("string length limit exceeded", sp) }
+    need_mem(s.len() + 64, headroom, sp)?
+    Val.Text(s)
+}
+
+fn sb_char_array(s: str, limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    let est = sat_add_u64(smul_sat(s.len(), 40), 128)
+    need_mem(est, headroom, sp)?
+    let out: Vec<Val> = []
+    for c in str_char_pieces(s) { out.push(Val.Text(c.clone())) }
+    Val.Arr(out)
+}
+
+fn sb_reverse_text(s: str, limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    let pieces = str_char_pieces(s)
+    need_mem(s.len() + 64, headroom, sp)?
+    let out = ""
+    for k in 0..pieces.len() {
+        let idx = pieces.len() - 1 - k
+        out.push(pieces[idx])
+    }
+    if out.len() > limits.max_string_len { fail b_limit("string length limit exceeded", sp) }
+    Val.Text(out)
+}
+
+fn sb_pad_text(s: str, width_v: Val, args: [Val], left: bool, limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    let wv = expect_int(width_v, "pad width must be a non-negative integer", sp)?
+    if wv < 0 { fail b_err("pad width must be a non-negative integer", sp) }
+    let w = wv.to_u64()
+    let p: str = if args.len() > 1 { expect_text(args[1], "pad string must be a string", sp)? } else { " " }
+    let p_pieces = str_char_pieces(p)
+    if p_pieces.len() == 0 { fail b_err("pad string must not be empty", sp) }
+    let s_pieces = str_char_pieces(s)
+    if s_pieces.len() >= w { return Val.Text(s.clone()) }
+    let need = w - s_pieces.len()
+    let pb: u64 = 0
+    for i in 0..need {
+        pb += p_pieces[i % p_pieces.len()].len()
+    }
+    let total_len = sat_add_u64(s.len(), pb)
+    if total_len > limits.max_string_len { fail b_limit("string length limit exceeded", sp) }
+    need_mem(total_len + 128, headroom, sp)?
+    let out = ""
+    if left {
+        for i in 0..need { out.push(p_pieces[i % p_pieces.len()]) }
+        out.push(s)
+    } else {
+        out.push(s)
+        for i in 0..need { out.push(p_pieces[i % p_pieces.len()]) }
+    }
+    Val.Text(out)
+}
+
+pub fn run_string_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    if id == B_SPLIT {
+        if !(recv is .Text(_)) { fail b_err("split requires a string receiver", sp) }
+        let s = if recv is .Text(sv) { sv } else { "" }
+        let sep = expect_text(sb_arg(args, 0, sp)?, "split separator must be a string", sp)?
+        if sep.len() == 0 { return sb_char_array(s, limits, headroom, sp)? }
+        need_mem(sat_add_u64(smul_sat(s.len(), 40), 128), headroom, sp)?
+        let parts = std.text.split(s, sep)
+        let out: Vec<Val> = []
+        for i in 0..parts.len() { out.push(Val.Text(parts[i].clone())) }
+        return Val.Arr(out)
+    }
+    if id == B_JOIN {
+        if !(recv is .Arr(_)) { fail b_err("join requires an array receiver", sp) }
+        let sep = expect_text(sb_arg(args, 0, sp)?, "join separator must be a string", sp)?
+        if recv is .Arr(xs) {
+            let parts: Vec<str> = []
+            let total: u64 = 0
+            for i in 0..xs.len() {
+                if !(xs[i] is .Text) { fail b_err("join requires an array of strings", sp) }
+                if xs[i] is .Text(ps) {
+                    parts.push(ps.clone())
+                    total += ps.len()
+                }
+            }
+            if parts.len() > 1 {
+                let extra = smul_sat(parts.len() - 1, sep.len())
+                total = total.checked_add(extra) catch { std.Overflow {} => fail b_limit("string length limit exceeded", sp) }
+            }
+            if total > limits.max_string_len { fail b_limit("string length limit exceeded", sp) }
+            need_mem(total + 64, headroom, sp)?
+            return Val.Text(std.text.join(parts, sep))
+        }
+    }
+    if id == B_TRIM {
+        if !(recv is .Text(_)) { fail b_err("trim requires a string", sp) }
+        if recv is .Text(s) { return sb_text_result(std.text.trim(s), limits, headroom, sp)? }
+    }
+    if id == B_UPPER {
+        if !(recv is .Text(_)) { fail b_err("upper requires a string", sp) }
+        if recv is .Text(s) {
+            need_mem(sat_add_u64(smul_sat(s.len(), 4), 64), headroom, sp)?
+            let u = std.text.upper(s)
+            return sb_text_result(u, limits, headroom, sp)?
+        }
+    }
+    if id == B_LOWER {
+        if !(recv is .Text(_)) { fail b_err("lower requires a string", sp) }
+        if recv is .Text(s) {
+            need_mem(sat_add_u64(smul_sat(s.len(), 4), 64), headroom, sp)?
+            let l = std.text.lower(s)
+            return sb_text_result(l, limits, headroom, sp)?
+        }
+    }
+    if id == B_REPLACE {
+        if !(recv is .Text(_)) { fail b_err("replace requires a string receiver", sp) }
+        let from = expect_text(sb_arg(args, 0, sp)?, "replace pattern must be a string", sp)?
+        let to = expect_text(sb_arg(args, 1, sp)?, "replace replacement must be a string", sp)?
+        if from.len() == 0 { fail b_err("replace pattern must not be empty", sp) }
+        if recv is .Text(s) {
+            let cnt = std.text.count(s, from)
+            let removed = smul_sat(cnt, from.len())
+            let added = smul_sat(cnt, to.len())
+            let kept = s.len() - removed
+            let out_len = kept.checked_add(added) catch { std.Overflow {} => fail b_limit("string length limit exceeded", sp) }
+            if out_len > limits.max_string_len { fail b_limit("string length limit exceeded", sp) }
+            need_mem(out_len + 64, headroom, sp)?
+            return sb_text_result(std.text.replace(s, from, to), limits, headroom, sp)?
+        }
+    }
+    if id == B_STARTS_WITH {
+        if !(recv is .Text(_)) { fail b_err("starts_with requires a string receiver", sp) }
+        let p = expect_text(sb_arg(args, 0, sp)?, "starts_with prefix must be a string", sp)?
+        if recv is .Text(s) { return Val.Bool(std.text.starts_with(s, p)) }
+    }
+    if id == B_ENDS_WITH {
+        if !(recv is .Text(_)) { fail b_err("ends_with requires a string receiver", sp) }
+        let sfx = expect_text(sb_arg(args, 0, sp)?, "ends_with suffix must be a string", sp)?
+        if recv is .Text(s) { return Val.Bool(std.text.ends_with(s, sfx)) }
+    }
+    if id == B_STR_FIND {
+        if !(recv is .Text(_)) { fail b_err("string find expects a string receiver", sp) }
+        let sub = expect_text(sb_arg(args, 0, sp)?, "string find expects a string", sp)?
+        if recv is .Text(s) {
+            let nf = false
+            let bpos = std.text.find(s, sub) catch { std.NotFound { .. } => { nf = true; 0u64 } }
+            if nf || bpos > s.len() || !s.is_char_boundary(bpos) { return Val.Int(-1) }
+            let prefix = s[0..bpos]
+            return Val.Int(std.text.char_count(prefix).to_i64())
+        }
+    }
+    if id == B_REPEAT {
+        if !(recv is .Text(_)) { fail b_err("repeat requires a string receiver", sp) }
+        let nv = expect_int(sb_arg(args, 0, sp)?, "repeat count must be a non-negative integer", sp)?
+        if nv < 0 { fail b_err("repeat count must be a non-negative integer", sp) }
+        if recv is .Text(s) {
+            let out_len = s.len().checked_mul(nv.to_u64()) catch { std.Overflow {} => fail b_limit("string length limit exceeded", sp) }
+            if out_len > limits.max_string_len { fail b_limit("string length limit exceeded", sp) }
+            need_mem(out_len + 64, headroom, sp)?
+            return Val.Text(std.text.repeat(s, nv.to_u64()))
+        }
+    }
+    if id == B_PAD_LEFT || id == B_PAD_RIGHT {
+        if !(recv is .Text(_)) { fail b_err("pad requires a string receiver", sp) }
+        let wv = sb_arg(args, 0, sp)?
+        if recv is .Text(s) {
+            return sb_pad_text(s, wv, args, id == B_PAD_LEFT, limits, headroom, sp)?
+        }
+    }
+    if id == B_CHARS {
+        if !(recv is .Text(_)) { fail b_err("chars requires a string", sp) }
+        if recv is .Text(s) { return sb_char_array(s, limits, headroom, sp)? }
+    }
+    if id == B_LINES {
+        if !(recv is .Text(_)) { fail b_err("lines requires a string", sp) }
+        if recv is .Text(s) {
+            need_mem(sat_add_u64(smul_sat(s.len(), 40), 128), headroom, sp)?
+            let ls = std.text.lines(s)
+            let out: Vec<Val> = []
+            for i in 0..ls.len() { out.push(Val.Text(ls[i].clone())) }
+            return Val.Arr(out)
+        }
+    }
+    if id == B_PARSE_INT {
+        if !(recv is .Text(_)) { fail b_err("parse_int requires a string", sp) }
+        if recv is .Text(s) {
+            let t = std.text.trim(s)
+            let bad = false
+            let n = std.text.parse_i64(t) catch { std.Malformed { .. } => { bad = true; 0 }, std.Overflow { .. } => { bad = true; 0 } }
+            if bad { fail b_err("cannot parse integer from string", sp) }
+            return Val.Int(n)
+        }
+    }
+    if id == B_PARSE_FLOAT {
+        if !(recv is .Text(_)) { fail b_err("parse_float requires a string", sp) }
+        if recv is .Text(s) {
+            let t = std.text.trim(s)
+            let r = try std.num.parse_f64(t)
+            match r {
+                .Ok(f) => {
+                    if !f.is_finite() { fail b_err("float value out of range", sp) }
+                    return Val.Float(f)
+                },
+                .Err(_) => fail b_err("cannot parse float from string", sp),
+            }
+        }
+    }
+    if id == B_REVERSE {
+        if recv is .Text(s) { return sb_reverse_text(s, limits, headroom, sp)? }
+        if recv is .Arr(xs) {
+            let vm = val_mem(recv)
+            need_mem(vm + 64, headroom, sp)?
+            let out: Vec<Val> = []
+            for k in 0..xs.len() {
+                let idx = xs.len() - 1 - k
+                out.push(xs[idx].clone())
+            }
+            return Val.Arr(out)
+        }
+        fail b_err("reverse requires a string or array", sp)
+    }
+    fail b_err("unknown string builtin", sp)
+}
