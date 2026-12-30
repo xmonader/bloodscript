@@ -1007,19 +1007,19 @@ Historical gaps recorded at milestone 5 completion (milestone 6 delivered below)
   tested with piped stdin both in unit tests and subprocess integration tests.
 - Teaching errors: source line with caret (`format_error_with_source`) and did-you-mean hints for variables,
   functions, methods and map fields, printed by the CLI and unit-tested with exact strings.
-- **30 example programs** under `examples/scripts/` (exceeds the minimum 25) covering text processing, CSV and
+- **33 example programs** under `examples/scripts/` (exceeds the minimum 25) covering text processing, CSV and
   JSON reports, business rules, civil date math, expression and CSV parsers, Monte Carlo and Game of Life
   simulations, BFS and Dijkstra graph algorithms, knapsack and edit-distance/LCS dynamic programming, a
   bytecode interpreter, two text games driven by scripted stdin, modules, files and processes, closures,
   `match`, bit operations, JSON config merge, RPN calculator, Hanoi recursion and error recovery.
   **Expected outputs were derived independently in Python** (`scripts/derive_examples.py`: Python `datetime`,
   `csv`, `json`, `heapq`, `ast`, `subprocess`, `Decimal` and pure Python reference algorithms — never calling
-  bloodscript). `scripts/verify_examples.py` runs all 30 via the built CLI and asserts exact byte-for-byte
+  bloodscript). `scripts/verify_examples.py` runs all 33 via the built CLI and asserts exact byte-for-byte
   stdout equality and exit code 0 inside `make check`.
 - Docs delivered: one-screen `README.md` with Apache-2.0 license note, install/embed/run steps; `docs/tutorial.md`,
   `docs/language.md` (complete reference with EBNF grammar), `docs/stdlib.md`, updated `docs/security.md` and
   `docs/embedding.md` (including exact Git `Dep` manifest and `blood pkg add` command). `scripts/check_docs.py`
-  compiles and tests all **10** `blood` blocks (`docs/embedding.md` + `README.md`) and executes all **17** `bs`
+  compiles and tests all **11** `blood` blocks (`docs/embedding.md` + `README.md`) and executes all **18** `bs`
   blocks paired with `out` blocks asserting exact stdout and exit code 0, and runs in `make check`.
 - **License: Apache-2.0** — decided and committed in `LICENSE`. No open license question remains.
 - `make install` builds release CLI and installs `~/.local/bin/bloodscript`; tested `bloodscript --version` and
@@ -1116,3 +1116,13 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
   `method_type_label`) with `hint` suggestion (`did_you_mean_for` over method names, or map keys then
   method names). Plain field access errors are unchanged. `display()` and `format_error_with_source`
   now print `hint` before stack trace frames.
+
+- Round-7 docs & examples: `docs/stdlib.md` gained a full table for every CLI host native (exact arity
+  range, result shape, error strings and catchability). `docs/tutorial.md` reviewed for beginners:
+  `push` returns unit warning, map insert/missing rules, closure capture-by-value limitation, user `sum`
+  shadowing, bare labels, `??` and expression control keywords, `\u{...}` escapes, CLI native `run` 2-arg
+  no-shell form, and a runnable `sh`+`out` multi-file module example (extensionless import). Added three
+  new examples (`31_closure_factories.bs`, `32_user_defined_sum.bs`, `33_labelled_loops.bs`) with `.out`
+  files derived independently in Python, bringing total golden examples to 33. `check_docs.py` now also
+  runs every `sh`+`out` shell block via `bash -c` with built CLI on PATH (`sh` tag reserved for tested
+  runnable blocks; non-run prose commands tagged `text`).

@@ -89,10 +89,10 @@ test "embedding example in README" {
 
 - `package.blood`, `src/`: library `bloodscript` (`src: "src"`, `caps: []`, pure). `cli/`: `bloodscript_cli`
   package with host natives and filesystem module loader. `bench/`: `blood bench` vs `pkg/lua`.
-  `examples/embed/`: order-rules host embedding example. `examples/scripts/`: **30** runnable scripts
+  `examples/embed/`: order-rules host embedding example. `examples/scripts/`: **33** runnable scripts
   with expected outputs computed independently in Python (`scripts/derive_examples.py`).
 - Checks: `make check` runs `blood check`, `blood lint`, `blood test`, fuzz/seed sweeps, hostile-input
-  smoke tests, CLI integration tests, all 30 golden examples, and every `blood`, `bs` and `sh` block in docs
+  smoke tests, CLI integration tests, all 33 golden examples, and every `blood`, `bs` and `sh` block in docs
   in parallel waves. `make fuzz` runs larger fuzz/seed sweeps.
 - Docs: [Tutorial](docs/tutorial.md) · [Language reference & grammar](docs/language.md) ·
   [Standard library](docs/stdlib.md) · [Embedding guide](docs/embedding.md) ·

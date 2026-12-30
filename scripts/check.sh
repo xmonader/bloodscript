@@ -30,7 +30,7 @@ run_job() {
     return 0
 }
 
-echo "== wave 1: parallel check, lint, tests, fuzz and seed sweeps, hostile smoke, CLI integration, 30 golden examples =="
+echo "== wave 1: parallel check, lint, tests, fuzz and seed sweeps, hostile smoke, CLI integration, 33 golden examples =="
 run_job check blood check &
 P1=$!
 run_job lint blood lint &

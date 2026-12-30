@@ -1,0 +1,31 @@
+// Bare labels on for, while and loop with continue and value break.
+let total = 0
+outer: for i in 0..4 {
+    for j in 0..4 {
+        if j == 1 { continue outer }
+        total += 1
+    }
+}
+print("for continue outer -> ${total}")
+
+let c = 0
+loop_label: while true {
+    c += 1
+    if c < 5 { continue loop_label }
+    break loop_label
+}
+print("while break -> ${c}")
+
+let val = outer_loop: loop {
+    loop { break outer_loop 99 }
+    break -1
+}
+print("loop value break -> ${val}")
+
+let found = ""
+grid: for r in 0..4 {
+    for col in 0..4 {
+        if r * 4 + col == 11 { found = "r${r}c${col}"; break grid }
+    }
+}
+print("grid search -> ${found}")

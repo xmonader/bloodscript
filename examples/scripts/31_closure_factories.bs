@@ -1,0 +1,24 @@
+// Closures as factories: functions returning configured closures and pipelines.
+fn make_adder(base) { { x => x + base } }
+fn make_scaler(factor) { { x => x * factor } }
+fn make_discount(rate) { { price => price * (1.0 - rate) } }
+fn make_tagger(prefix) { { s => prefix + s.upper() } }
+
+let add5 = make_adder(5)
+let double_it = make_scaler(2)
+let half_off = make_discount(0.5)
+let tag = make_tagger("item:")
+
+print(add5(3))
+print(double_it(6))
+print([1, 2, 3].map(make_adder(100)))
+let fns = [make_adder(1), make_adder(10), make_adder(100)]
+let out = []
+for i in 0..fns.len() { out.push(fns[i](i)) }
+print(out)
+fn make_pipeline(step_a, step_b) { { x => step_b(step_a(x)) } }
+let plus_then_double = make_pipeline(make_adder(3), make_scaler(10))
+print(plus_then_double(4))
+let prices = [10.0, 20.0, 40.0].map(half_off)
+for p in prices { print(format(p, 1)) }
+print(tag("pen") + " / " + tag("cup"))

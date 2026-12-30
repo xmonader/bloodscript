@@ -487,6 +487,69 @@ def derive():
     out30 = [f"div0@{ln}:{col}", "oob", "nokey", "caught-int:42", "caught-map:7:bad-input", "text-error"]
     res["30_error_recovery"] = "\n".join(out30) + "\n"
 
+    # 31 - Python closures as independent reference
+    make_adder = lambda base: (lambda x: x + base)
+    make_scaler = lambda factor: (lambda x: x * factor)
+    make_discount = lambda rate: (lambda price: price * (1.0 - rate))
+    make_tagger = lambda prefix: (lambda s: prefix + s.upper())
+    add5, double_it, half_off, tag = make_adder(5), make_scaler(2), make_discount(0.5), make_tagger("item:")
+    out31 = [str(add5(3)), str(double_it(6)), bs_display([make_adder(100)(x) for x in [1, 2, 3]])]
+    fns = [make_adder(1), make_adder(10), make_adder(100)]
+    out31.append(bs_display([fns[i](i) for i in range(len(fns))]))
+    make_pipeline = lambda a, b: (lambda x: b(a(x)))
+    ptd = make_pipeline(make_adder(3), make_scaler(10))
+    out31.append(str(ptd(4)))
+    for p in [make_discount(0.5)(x) for x in [10.0, 20.0, 40.0]]:
+        out31.append(fmt_fixed(p, 1))
+    out31.append(tag("pen") + " / " + tag("cup"))
+    res["31_closure_factories"] = "\n".join(out31) + "\n"
+
+    # 32 - independent Python user sum with weighted rule and scopes
+    def user_sum(xs):
+        return sum((i + 1) * x for i, x in enumerate(xs))
+    out32 = [str(user_sum([2, 3, 5])), str(sum([2, 3, 5]))]
+    out32.append(str(len([9, 8, 7, 6])))
+    out32.append(str(user_sum([1, 1, 1])))
+    res["32_user_defined_sum"] = "\n".join(out32) + "\n"
+
+    # 33 - independent Python loop simulation
+    total = 0
+    for i in range(4):
+        for j in range(4):
+            if j == 1:
+                break  # continue outer skips remainder of inner row after j==1
+            total += 1
+    out33 = [f"for continue outer -> {total}"]
+    c = 0
+    while True:
+        c += 1
+        if c < 5:
+            continue
+        break
+    out33.append(f"while break -> {c}")
+    outer_val = -1
+    done_outer = False
+    for _ in range(1):
+        for _inner in range(1):
+            outer_val = 99
+            done_outer = True
+            break
+        if done_outer:
+            break
+    out33.append(f"loop value break -> {outer_val}")
+    found = ""
+    stop_grid = False
+    for r in range(4):
+        for col in range(4):
+            if r * 4 + col == 11:
+                found = f"r{r}c{col}"
+                stop_grid = True
+                break
+        if stop_grid:
+            break
+    out33.append(f"grid search -> {found}")
+    res["33_labelled_loops"] = "\n".join(out33) + "\n"
+
     EXP.mkdir(parents=True, exist_ok=True)
     bs_names = {p.stem for p in EX.glob("*.bs")}
     assert set(res.keys()) == bs_names, f"mismatch: missing={bs_names - set(res)} extra={set(res) - bs_names}"
