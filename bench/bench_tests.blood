@@ -1,0 +1,14 @@
+namespace bloodscript_bench
+
+test "benchmark workloads produce expected matching results" {
+    assert run_bs_for_test(fib_bs_src())? == 144
+    assert run_lua_for_test(fib_lua_src())? == 144
+    assert run_bs_for_test(loop_bs_src())? == run_lua_for_test(loop_lua_src())?
+    assert run_bs_for_test(loop_bs_src())? == 199_990_000
+    assert run_bs_for_test(arr_bs_src())? == 3000
+    assert run_lua_for_test(arr_lua_src())? == 3000
+    assert run_bs_for_test(store_bs_src())? == 313
+    assert run_lua_for_test(store_lua_src())? == 313
+    assert run_bs_for_test(iter_arr_bs_src())? == run_lua_for_test(iter_arr_lua_src())?
+    assert run_bs_for_test(handoff_bs_src())? == 1000
+}

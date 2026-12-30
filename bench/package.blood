@@ -1,0 +1,5 @@
+Package {
+    name: "bloodscript_bench"
+    caps: []
+    deps: [Dep { name: "bloodscript", source: .Path { path: ".." }, caps: [] }, Dep { name: "lua", source: .Blood }]
+}

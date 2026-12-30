@@ -145,6 +145,7 @@ pub fn val_display(v: Val) -> str {
     val_to_string_limited(v, 1_073_741_824, 1, 1) ?? "..."
 }
 
+@inline
 pub fn val_mem(v: Val) -> u64 {
     val_mem_depth(v, 0)
 }
@@ -153,6 +154,7 @@ fn sat_add(a: u64, b: u64) -> u64 {
     a.checked_add(b) catch { std.Overflow {} => return 4_000_000_000_000_000_000 }
 }
 
+@inline
 fn val_mem_depth(v: Val, depth: u64) -> u64 {
     if depth > 256 { return 4_000_000_000_000_000_000 }
     match v {

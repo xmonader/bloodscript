@@ -1,0 +1,38 @@
+namespace bloodscript
+
+test "move on last use emits MoveLocal only when slot never read again" {
+    let e = Engine.create<TestHost>()
+    let s1 = e.compile("let a = [1, 2, 3]\nlet b = a\nb[0]")?
+    let mv_count: u64 = 0
+    for i in 0..s1.code.len() {
+        if s1.code[i].op is .MoveLocal(_) { mv_count += 1 }
+    }
+    assert mv_count >= 1
+    assert run_plain_int("let a = [1, 2, 3]\nlet b = a\nb[0]")? == 1
+
+    // `a` read again later: must NOT move
+    let s2 = e.compile("let a = [7, 8]\nlet b = a\na[0] + b[0]")?
+    for i in 0..s2.code.len() {
+        if s2.code[i].op is .MoveLocal(_) { mv_count += 0 }
+    }
+    let has_move_a = script_has_move(s2, 0)
+    assert !has_move_a
+    assert run_plain_int("let a = [7, 8]\nlet b = a\na[0] + b[0]")? == 14
+}
+
+fn script_has_move(s: Script, slot: u64) -> bool {
+    for i in 0..s.code.len() {
+        if s.code[i].op is .MoveLocal(sl) && sl == slot { return true }
+    }
+    false
+}
+
+test "move on last use preserves semantics in branches loops and reassignments" {
+    assert run_plain_int("let a = [7, 8]\nlet b = if true { a } else { [0] }\na[1] + b[0]")? == 15 // a read later -> copied, not moved
+    assert run_plain_int("fn f(c) {\n let a = [5]\n let b = if c { a } else { [0] }\n b[0]\n}\nf(true) + f(false)")? == 5
+    assert run_plain_int("let a = [5, 6, 7]\nlet s = 0\nfor i in 0..3 { s += a[i] }\ns + a[0]")? == 23
+    assert run_plain_int("let a = [3]\nlet b = a\nlet c = a[0] + b[0]\na[0] * 10 + b[0]")? == 33
+    assert val_eq(run_plain("let a = \"hello\"\nlet b = a\nb + \"!\"")?, .Text("hello!"))
+    // assignment target of same name later blocks move conservatively and stays correct
+    assert run_plain_int("let a = [1]\nlet b = a\na = [9]\na[0] + b[0]")? == 10
+}

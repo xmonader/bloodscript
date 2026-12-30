@@ -30,6 +30,8 @@ struct CState {
     next_slot: u64,
     stack_depth: u64,
     loops: Vec<LoopCtx>,
+    var_remaining: std.SecureMap<str, u64>,
+    move_stmt_ok: bool,
 }
 
 struct LookupTables {
@@ -164,6 +166,7 @@ fn op_stack_delta(op: Op, tables: LookupTables, places: [PlaceSpec]) -> i64 {
             if pid < places.len() { 1 - places[pid].n_indices.to_i64() - argc.to_i64() } else { 0 }
         },
         .CallBuiltinValue(_, argc) => 0 - argc.to_i64(),
+        .SlotIndexGet(_, _) => 1,
         .LoadPlace(pid) => {
             if pid < places.len() { 1 - places[pid].n_indices.to_i64() } else { 0 }
         },
@@ -323,7 +326,7 @@ fn compile_while(cond: u64, body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr
     let jf = code.len()
     emit_c(mut code, Op.JumpIfFalse(0), cond_sp, mut c, tables, places)
     c.loops.push(LoopCtx { base_stack: loop_base, breaks: [], continues: [] })
-    compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places)?
+    compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     c.stack_depth = loop_base
     emit_c(mut code, Op.Jump(start), sp, mut c, tables, places)
     let end_lbl = code.len()
@@ -350,7 +353,7 @@ fn compile_for_range(vname: str, start_e: u64, end_e: u64, inclusive: bool, body
     emit_c(mut code, Op.JumpIfFalse(0), sp, mut c, tables, places)
     c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [] })
     declare_local(mut c, vname, var_slot, tables.limits, sp)?
-    compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places)?
+    compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     leave_scope(mut c, saved_outer)
     let inc_target = code.len()
     c.stack_depth = base_stack
@@ -377,19 +380,16 @@ fn compile_for_arr(vname: str, arr_e: u64, body: [u64], sp: Span, ast: Ast, mut 
     let var_slot = alloc_slot(mut c, tables.limits, sp)?
     let loop_start = code.len()
     emit_c(mut code, Op.LoadLocal(idx_slot), sp, mut c, tables, places)
-    emit_c(mut code, Op.LoadLocal(arr_slot), sp, mut c, tables, places)
-    emit_c(mut code, Op.ArrLen, sp, mut c, tables, places)
+    emit_c(mut code, Op.ArrLenSlot(arr_slot), sp, mut c, tables, places)
     emit_c(mut code, Op.Lt, sp, mut c, tables, places)
     let jf = code.len()
     emit_c(mut code, Op.JumpIfFalse(0), sp, mut c, tables, places)
     c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [] })
     declare_local(mut c, vname, var_slot, tables.limits, sp)?
     // Bind loop variable for this iteration: x = arr[idx]
-    emit_c(mut code, Op.LoadLocal(arr_slot), sp, mut c, tables, places)
-    emit_c(mut code, Op.LoadLocal(idx_slot), sp, mut c, tables, places)
-    emit_c(mut code, Op.IndexGet, sp, mut c, tables, places)
+    emit_c(mut code, Op.SlotIndexGet(arr_slot, idx_slot), sp, mut c, tables, places)
     emit_c(mut code, Op.StoreLocal(var_slot), sp, mut c, tables, places)
-    compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places)?
+    compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     leave_scope(mut c, saved_outer)
     let inc_target = code.len()
     c.stack_depth = base_stack
@@ -408,7 +408,7 @@ fn compile_loop_stmt(body: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut 
     let base_stack = c.stack_depth
     let loop_start = code.len()
     c.loops.push(LoopCtx { base_stack: base_stack, breaks: [], continues: [] })
-    compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places)?
+    compile_stmt_list(body, false, ast, mut code, mut c, tables, mut places, false)?
     c.stack_depth = base_stack
     emit_c(mut code, Op.Jump(loop_start), sp, mut c, tables, places)
     let end_lbl = code.len()
@@ -430,6 +430,40 @@ fn compile_jump_stmt(is_break: bool, sp: Span, mut code: Vec<Instr>, mut c: CSta
     c.stack_depth = saved_sd
 }
 
+
+fn compile_assign_inner(target: u64, val: u64, cop: Option<BinOp>, want_val: bool, sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+    if ast.exprs[target].kind is .Var(vname) {
+        let .Some(slot) = lookup_local(c, vname) else {
+            fail cerr("assignment to undeclared variable '${vname}'", sp)
+        }
+        if cop is .Some(_) {
+            emit_c(mut code, Op.LoadLocal(slot), sp, mut c, tables, places)
+        }
+        compile_expr(val, ast, mut code, mut c, tables, mut places)?
+        if cop is .Some(cop_op) {
+            let bop = bin_op_instr(cop_op)
+            emit_c(mut code, move bop, sp, mut c, tables, places)
+        }
+        emit_c(mut code, Op.StoreLocal(slot), sp, mut c, tables, places)
+        if want_val { emit_c(mut code, Op.ConstUnit, sp, mut c, tables, places) }
+        return
+    }
+    let .Some(pb) = build_place(target, ast, c) else {
+        fail cerr("assignment target must be a variable, map field or array index place", ast.exprs[target].span)
+    }
+    compile_dyn_indices(pb, ast, mut code, mut c, tables, mut places)?
+    let pid = add_place_spec(move pb, mut places)
+    if cop is .Some(_) {
+        emit_c(mut code, Op.LoadPlaceKeep(pid), sp, mut c, tables, places)
+    }
+    compile_expr(val, ast, mut code, mut c, tables, mut places)?
+    if cop is .Some(cop_op2) {
+        let bop2 = bin_op_instr(cop_op2)
+        emit_c(mut code, move bop2, sp, mut c, tables, places)
+    }
+    emit_c(mut code, Op.StorePlace(pid), sp, mut c, tables, places)
+    if want_val { emit_c(mut code, Op.ConstUnit, sp, mut c, tables, places) }
+}
 
 fn compile_user_or_native_call(name: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
     if args.len() > tables.limits.max_args {
@@ -518,7 +552,13 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
             let .Some(slot) = lookup_local(c, name) else {
                 fail cerr("undefined variable '${name}'", sp)
             }
-            emit_c(mut code, Op.LoadLocal(slot), sp, mut c, tables, places)
+            let do_move = false
+            if c.move_stmt_ok && c.loops.len() == 0 {
+                if c.var_remaining.get_cloned(name) is .Some(cnt) {
+                    if cnt == 1 { do_move = true }
+                }
+            }
+            if do_move { emit_c(mut code, Op.MoveLocal(slot), sp, mut c, tables, places) } else { emit_c(mut code, Op.LoadLocal(slot), sp, mut c, tables, places) }
         },
         .Unary(op, a) => {
             compile_expr(a, ast, mut code, mut c, tables, mut places)?
@@ -560,37 +600,7 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
             }
         },
         .Assign(target, val, cop) => {
-            if ast.exprs[target].kind is .Var(vname) {
-                let .Some(slot) = lookup_local(c, vname) else {
-                    fail cerr("assignment to undeclared variable '${vname}'", sp)
-                }
-                if cop is .Some(_) {
-                    emit_c(mut code, Op.LoadLocal(slot), sp, mut c, tables, places)
-                }
-                compile_expr(val, ast, mut code, mut c, tables, mut places)?
-                if cop is .Some(cop_op) {
-                    let bop = bin_op_instr(cop_op)
-                    emit_c(mut code, move bop, sp, mut c, tables, places)
-                }
-                emit_c(mut code, Op.StoreLocal(slot), sp, mut c, tables, places)
-                emit_c(mut code, Op.ConstUnit, sp, mut c, tables, places)
-                return
-            }
-            let .Some(pb) = build_place(target, ast, c) else {
-                fail cerr("assignment target must be a variable, map field or array index place", ast.exprs[target].span)
-            }
-            compile_dyn_indices(pb, ast, mut code, mut c, tables, mut places)?
-            let pid = add_place_spec(move pb, mut places)
-            if cop is .Some(_) {
-                emit_c(mut code, Op.LoadPlaceKeep(pid), sp, mut c, tables, places)
-            }
-            compile_expr(val, ast, mut code, mut c, tables, mut places)?
-            if cop is .Some(cop_op2) {
-                let bop2 = bin_op_instr(cop_op2)
-                emit_c(mut code, move bop2, sp, mut c, tables, places)
-            }
-            emit_c(mut code, Op.StorePlace(pid), sp, mut c, tables, places)
-            emit_c(mut code, Op.ConstUnit, sp, mut c, tables, places)
+            compile_assign_inner(target, val, cop, true, sp, ast, mut code, mut c, tables, mut places)?
         },
         .ArrayLit(elems) => {
             for i in 0..elems.len() {
@@ -656,13 +666,13 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
             compile_expr(cond, ast, mut code, mut c, tables, mut places)?
             let jf = code.len()
             emit_c(mut code, Op.JumpIfFalse(0), cond_sp, mut c, tables, places)
-            compile_stmt_list(tb, true, ast, mut code, mut c, tables, mut places)?
+            compile_stmt_list(tb, true, ast, mut code, mut c, tables, mut places, false)?
             c.stack_depth = base_d + 1
             let jend = code.len()
             emit_c(mut code, Op.Jump(0), sp, mut c, tables, places)
             patch_target(mut code, jf, code.len())
             c.stack_depth = base_d
-            compile_stmt_list(eb, true, ast, mut code, mut c, tables, mut places)?
+            compile_stmt_list(eb, true, ast, mut code, mut c, tables, mut places, false)?
             c.stack_depth = base_d + 1
             patch_target(mut code, jend, code.len())
         },
@@ -672,33 +682,47 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
     }
 }
 
-fn compile_stmt_list(stmts: [u64], want_value: bool, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
+fn compile_stmt_list(stmts: [u64], want_value: bool, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>, top_list: bool) fails { ScriptError } {
     let saved_locals = c.locals.len()
     let entry_sd = c.stack_depth
+    let saved_move = c.move_stmt_ok
     if want_value {
         if stmts.len() == 0 {
+            c.move_stmt_ok = false
             emit_c(mut code, Op.ConstUnit, Span { line: 1, col: 1 }, mut c, tables, places)
             leave_scope(mut c, saved_locals)
             c.stack_depth = entry_sd + 1
             return
         }
         for i in 0..stmts.len() - 1 {
-            compile_stmt(stmts[i], ast, mut code, mut c, tables, mut places)?
+            let sid = stmts[i]
+            c.move_stmt_ok = top_list && !stmt_has_loop(sid, ast)
+            compile_stmt(sid, ast, mut code, mut c, tables, mut places)?
+            c.move_stmt_ok = false
+            if top_list { subtract_vars_in_stmt(sid, ast, mut c.var_remaining) }
         }
         let last = stmts[stmts.len() - 1]
         if last >= ast.stmts.len() { fail cerr("internal AST error", Span { line: 1, col: 1 }) }
+        c.move_stmt_ok = top_list && !stmt_has_loop(last, ast)
         if ast.stmts[last].kind is .Expr(e) {
             compile_expr(e, ast, mut code, mut c, tables, mut places)?
         } else {
             compile_stmt(last, ast, mut code, mut c, tables, mut places)?
             emit_c(mut code, Op.ConstUnit, ast.stmts[last].span, mut c, tables, places)
         }
+        c.move_stmt_ok = false
+        if top_list { subtract_vars_in_stmt(last, ast, mut c.var_remaining) }
     } else {
         for i in 0..stmts.len() {
-            compile_stmt(stmts[i], ast, mut code, mut c, tables, mut places)?
+            let sid = stmts[i]
+            c.move_stmt_ok = top_list && !stmt_has_loop(sid, ast)
+            compile_stmt(sid, ast, mut code, mut c, tables, mut places)?
+            c.move_stmt_ok = false
+            if top_list { subtract_vars_in_stmt(sid, ast, mut c.var_remaining) }
         }
     }
     leave_scope(mut c, saved_locals)
+    c.move_stmt_ok = saved_move
     if want_value { c.stack_depth = entry_sd + 1 } else { c.stack_depth = entry_sd }
 }
 
@@ -713,6 +737,12 @@ fn compile_stmt(sid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
             declare_local(mut c, name, slot, tables.limits, sp)?
         },
         .Expr(e) => {
+            if e < ast.exprs.len() {
+                if ast.exprs[e].kind is .Assign(t_id, v_id, cop_opt) {
+                    compile_assign_inner(t_id, v_id, cop_opt, false, sp, ast, mut code, mut c, tables, mut places)?
+                    return
+                }
+            }
             compile_expr(e, ast, mut code, mut c, tables, mut places)?
             emit_c(mut code, Op.Pop, sp, mut c, tables, places)
         },
@@ -730,6 +760,134 @@ fn compile_stmt(sid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         .Loop(body) => compile_loop_stmt(body, sp, ast, mut code, mut c, tables, mut places)?,
         .Break => compile_jump_stmt(true, sp, mut code, mut c, tables, places)?,
         .Continue => compile_jump_stmt(false, sp, mut code, mut c, tables, places)?,
+    }
+}
+
+
+fn count_var_names_expr(eid: u64, ast: Ast, mut map: std.SecureMap<str, u64>, add: bool) {
+    if eid >= ast.exprs.len() { return }
+    match ast.exprs[eid].kind {
+        .Var(name) => {
+            if add {
+                let cur = map.get_cloned(name) ?? 0
+                map.insert(name.clone(), cur + 1)
+            } else {
+                let cur = map.get_cloned(name) ?? 0
+                if cur <= 1 { let _ = map.remove(name); } else { map.insert(name.clone(), cur - 1) }
+            }
+        },
+        .Unary(_, a) => count_var_names_expr(a, ast, mut map, add),
+        .Binary(_, l, r) => {
+            count_var_names_expr(l, ast, mut map, add)
+            count_var_names_expr(r, ast, mut map, add)
+        },
+        .Assign(t, v, _) => {
+            count_var_names_expr(t, ast, mut map, add)
+            count_var_names_expr(v, ast, mut map, add)
+        },
+        .Call(_, args) => { for i in 0..args.len() { count_var_names_expr(args[i], ast, mut map, add) } },
+        .Interp(parts) => { for i in 0..parts.len() { count_var_names_expr(parts[i], ast, mut map, add) } },
+        .ArrayLit(elems) => { for i in 0..elems.len() { count_var_names_expr(elems[i], ast, mut map, add) } },
+        .MapLit(entries) => { for i in 0..entries.len() { count_var_names_expr(entries[i].val, ast, mut map, add) } },
+        .Index(t, ix) => {
+            count_var_names_expr(t, ast, mut map, add)
+            count_var_names_expr(ix, ast, mut map, add)
+        },
+        .Field(t, _) => count_var_names_expr(t, ast, mut map, add),
+        .Method(r, _, args) => {
+            count_var_names_expr(r, ast, mut map, add)
+            for i in 0..args.len() { count_var_names_expr(args[i], ast, mut map, add) }
+        },
+        .If(cond, tb, eb) => {
+            count_var_names_expr(cond, ast, mut map, add)
+            count_var_names_in_stmts(tb, ast, mut map, add)
+            count_var_names_in_stmts(eb, ast, mut map, add)
+        },
+        .While(cond, body) => {
+            count_var_names_expr(cond, ast, mut map, add)
+            count_var_names_in_stmts(body, ast, mut map, add)
+        },
+        _ => (),
+    }
+}
+
+fn count_var_names_in_stmts(stmts: [u64], ast: Ast, mut map: std.SecureMap<str, u64>, add: bool) {
+    for i in 0..stmts.len() {
+        let sid = stmts[i]
+        if sid >= ast.stmts.len() { return }
+        match ast.stmts[sid].kind {
+            .Let(_, init) => count_var_names_expr(init, ast, mut map, add),
+            .Expr(e) => count_var_names_expr(e, ast, mut map, add),
+            .Return(e) => count_var_names_expr(e, ast, mut map, add),
+            .Fn => (),
+            .ForArr(_, it, body) => {
+                count_var_names_expr(it, ast, mut map, add)
+                count_var_names_in_stmts(body, ast, mut map, add)
+            },
+            .ForRange(_, s, e, _, body) => {
+                count_var_names_expr(s, ast, mut map, add)
+                count_var_names_expr(e, ast, mut map, add)
+                count_var_names_in_stmts(body, ast, mut map, add)
+            },
+            .Loop(body) => count_var_names_in_stmts(body, ast, mut map, add),
+            .Break => (),
+            .Continue => (),
+        }
+    }
+}
+
+fn subtract_vars_in_stmt(sid: u64, ast: Ast, mut map: std.SecureMap<str, u64>) {
+    count_var_names_in_stmts([sid], ast, mut map, false)
+}
+
+fn prepare_var_remaining(stmts: [u64], ast: Ast, mut map: std.SecureMap<str, u64>) {
+    count_var_names_in_stmts(stmts, ast, mut map, true)
+}
+
+fn expr_has_loop(eid: u64, ast: Ast) -> bool {
+    if eid >= ast.exprs.len() { return false }
+    match ast.exprs[eid].kind {
+        .While(_, _) => true,
+        .Unary(_, a) => expr_has_loop(a, ast),
+        .Binary(_, l, r) => expr_has_loop(l, ast) || expr_has_loop(r, ast),
+        .Assign(t, v, _) => expr_has_loop(t, ast) || expr_has_loop(v, ast),
+        .Call(_, args) => exprs_have_loop(args, ast),
+        .Interp(parts) => exprs_have_loop(parts, ast),
+        .ArrayLit(elems) => exprs_have_loop(elems, ast),
+        .MapLit(entries) => {
+            for i in 0..entries.len() { if expr_has_loop(entries[i].val, ast) { return true } }
+            false
+        },
+        .Index(t, ix) => expr_has_loop(t, ast) || expr_has_loop(ix, ast),
+        .Field(t, _) => expr_has_loop(t, ast),
+        .Method(r, _, args) => expr_has_loop(r, ast) || exprs_have_loop(args, ast),
+        .If(cond, tb, eb) => expr_has_loop(cond, ast) || stmts_have_loop(tb, ast) || stmts_have_loop(eb, ast),
+        _ => false,
+    }
+}
+
+fn exprs_have_loop(ids: [u64], ast: Ast) -> bool {
+    for i in 0..ids.len() { if expr_has_loop(ids[i], ast) { return true } }
+    false
+}
+
+fn stmts_have_loop(stmts: [u64], ast: Ast) -> bool {
+    for i in 0..stmts.len() { if stmt_has_loop(stmts[i], ast) { return true } }
+    false
+}
+
+fn stmt_has_loop(sid: u64, ast: Ast) -> bool {
+    if sid >= ast.stmts.len() { return true }
+    match ast.stmts[sid].kind {
+        .ForArr(_, _, _) => true,
+        .ForRange(_, _, _, _, _) => true,
+        .Loop(_) => true,
+        .Let(_, e) => expr_has_loop(e, ast),
+        .Expr(e) => expr_has_loop(e, ast),
+        .Return(e) => expr_has_loop(e, ast),
+        .Fn(_, _, _, _) => false,
+        .Break => false,
+        .Continue => false,
     }
 }
 
@@ -775,18 +933,20 @@ fn compile_ast_script(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp
     let tables = LookupTables { sigs: sigs, sigs_by_name: sigs_by_name, native_arities: native_arities, native_by_name: native_by_name, limits: limits }
     let code: Vec<Instr> = []
     let places: Vec<PlaceSpec> = []
-    let mc = CState { locals: [], by_name: new_str_u64_map(), next_slot: 0, stack_depth: 0, loops: [] }
-    compile_stmt_list(ast.root, true, ast, mut code, mut mc, tables, mut places)?
+    let mc = CState { locals: [], by_name: new_str_u64_map(), next_slot: 0, stack_depth: 0, loops: [], var_remaining: new_str_u64_map(), move_stmt_ok: false }
+    prepare_var_remaining(ast.root, ast, mut mc.var_remaining)
+    compile_stmt_list(ast.root, true, ast, mut code, mut mc, tables, mut places, true)?
     emit_c(mut code, Op.Return, Span { line: 1, col: 1 }, mut mc, tables, places)
     let fns: Vec<FnInfo> = [FnInfo { name: "<main>", arity: 0, n_slots: mc.next_slot, start: 0, end: code.len() }]
     for i in 0..defs.len() {
-        let fc = CState { locals: [], by_name: new_str_u64_map(), next_slot: 0, stack_depth: 0, loops: [] }
+        let fc = CState { locals: [], by_name: new_str_u64_map(), next_slot: 0, stack_depth: 0, loops: [], var_remaining: new_str_u64_map(), move_stmt_ok: false }
         for p in 0..defs[i].params.len() {
             declare_local(mut fc, defs[i].params[p].name, p, limits, defs[i].params[p].span)?
             fc.next_slot = p + 1
         }
         let start = code.len()
-        compile_stmt_list(defs[i].body, true, ast, mut code, mut fc, tables, mut places)?
+        prepare_var_remaining(defs[i].body, ast, mut fc.var_remaining)
+        compile_stmt_list(defs[i].body, true, ast, mut code, mut fc, tables, mut places, true)?
         emit_c(mut code, Op.Return, defs[i].span, mut fc, tables, places)
         fns.push(FnInfo { name: defs[i].name.clone(), arity: defs[i].params.len(), n_slots: fc.next_slot, start: start, end: code.len() })
     }

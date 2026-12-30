@@ -76,7 +76,7 @@ fn take_arg(mut args: Vec<Val>, i: u64, sp: Span) -> Val fails { ScriptError } {
     fail b_err("builtin argument missing", sp)
 }
 
-pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, headroom: u64, sp: Span) -> (Val, Val) fails { ScriptError } {
+pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, headroom: u64, sp: Span) -> (Val, Val, i64) fails { ScriptError } {
     if id == B_LEN {
         let n: i64 = if recv is .Arr(xs) {
             xs.len().to_i64()
@@ -87,23 +87,23 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
         } else {
             fail b_err("len() requires a string, array or map", sp)
         }
-        return (Val.Int(n), recv)
+        return (Val.Int(n), recv, 0)
     }
     if id == B_TYPE_OF {
         let tname = if recv is .Unit { "unit" } else if recv is .Int(_) { "int" } else if recv is .Float(_) { "float" } else if recv is .Bool(_) { "bool" } else if recv is .Text(_) { "string" } else if recv is .Arr(_) { "array" } else { "map" }
-        return (Val.Text(tname), recv)
+        return (Val.Text(tname), recv, 0)
     }
     if id == B_TO_STRING {
         let s = val_to_string_limited(recv, limits.max_string_len, sp.line, sp.col)?
-        return (Val.Text(s), recv)
+        return (Val.Text(s), recv, 0)
     }
     if id == B_TO_INT {
         let n: i64 = if recv is .Int(n) { n } else if recv is .Float(f) { f.to_i64() } else { fail b_err("to_int requires a number", sp) }
-        return (Val.Int(n), recv)
+        return (Val.Int(n), recv, 0)
     }
     if id == B_TO_FLOAT {
         let f: f64 = if recv is .Int(n) { n.to_f64() } else if recv is .Float(f) { f } else { fail b_err("to_float requires a number", sp) }
-        return (Val.Float(f), recv)
+        return (Val.Float(f), recv, 0)
     }
     if id == B_CONTAINS {
         let item = take_arg(mut args, 0, sp)?
@@ -125,7 +125,7 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
         } else {
             fail b_err("contains() requires an array, map or string", sp)
         }
-        return (Val.Bool(found), recv)
+        return (Val.Bool(found), recv, 0)
     }
     if id == B_KEYS {
         let arr: Vec<Val> = if recv is .Obj(fs) {
@@ -138,7 +138,7 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
         } else {
             fail b_err("keys() requires a map", sp)
         }
-        return (Val.Arr(arr), recv)
+        return (Val.Arr(arr), recv, 0)
     }
     if id == B_VALUES {
         let arr: Vec<Val> = if recv is .Obj(fs) {
@@ -151,15 +151,16 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
         } else {
             fail b_err("values() requires a map", sp)
         }
-        return (Val.Arr(arr), recv)
+        return (Val.Arr(arr), recv, 0)
     }
     if id == B_PUSH {
         let item = take_arg(mut args, 0, sp)?
         match move recv {
             .Arr(xs) => {
                 check_new_item(item, limits, headroom, 64, sp)?
+                let added = val_mem(item).to_i64()
                 xs.push(item)
-                return (Val.Unit, Val.Arr(xs))
+                return (Val.Unit, Val.Arr(xs), added)
             },
             .Text(s) => {
                 if item is .Text(add_s) {
@@ -167,8 +168,9 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
                     if add_s.len() > limits.max_string_len - s.len() { fail b_err("string length limit exceeded", sp) }
                     let new_len = s.len() + add_s.len()
                     need_mem(new_len + 32, headroom, sp)?
+                    let add_len = add_s.len().to_i64()
                     let joined = std.text.concat(s, add_s)
-                    return (Val.Unit, Val.Text(joined))
+                    return (Val.Unit, Val.Text(joined), add_len)
                 }
                 fail b_err("string push expects a string", sp)
             },
@@ -180,7 +182,8 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
             .Arr(xs) => {
                 if xs.is_empty() { fail b_err("pop on empty array", sp) }
                 let v = xs.pop() catch { std.NotFound {} => fail b_err("pop on empty array", sp) }
-                return (v, Val.Arr(xs))
+                let removed_m = val_mem(v).to_i64()
+                return (v, Val.Arr(xs), 0 - removed_m)
             },
             _ => fail b_err("pop() requires an array", sp),
         }
@@ -193,15 +196,19 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
                 let u = array_index_arg(a0, sp)?
                 if u > xs.len() { fail b_err("insert index out of range", sp) }
                 check_new_item(a1, limits, headroom, 96, sp)?
+                let added_i = val_mem(a1).to_i64()
                 xs.insert(u, a1) catch { std.NotFound {} => fail b_err("insert index out of range", sp) }
-                return (Val.Unit, Val.Arr(xs))
+                return (Val.Unit, Val.Arr(xs), added_i)
             },
             .Obj(fs) => {
                 let k = string_key_arg(a0, sp)?
                 if k.len() > limits.max_string_len { fail b_err("string length limit exceeded", sp) }
                 check_new_item(a1, limits, headroom, 160, sp)?
+                let (midx, mfound) = map_search(fs, k)
+                let new_vm = val_mem(a1).to_i64()
+                let delta: i64 = if mfound && midx < fs.len() { new_vm - val_mem(fs[midx].val).to_i64() } else { new_vm + k.len().to_i64() + 24 }
                 map_set_in_place(mut fs, k, a1)
-                return (Val.Unit, Val.Obj(fs))
+                return (Val.Unit, Val.Obj(fs), delta)
             },
             _ => fail b_err("insert() requires an array or map", sp),
         }
@@ -212,15 +219,17 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
             .Arr(xs) => {
                 let u = array_index_arg(a0, sp)?
                 if u >= xs.len() { fail b_err("index out of range", sp) }
+                let rmem = val_mem(xs[u]).to_i64()
                 let v = xs.remove(u) catch { std.NotFound {} => fail b_err("index out of range", sp) }
-                return (v, Val.Arr(xs))
+                return (v, Val.Arr(xs), 0 - rmem)
             },
             .Obj(fs) => {
                 let k = string_key_arg(a0, sp)?
                 let (idx, found) = map_search(fs, k)
                 if !found || idx >= fs.len() { fail b_err("missing key '$k'", sp) }
                 let f = fs.remove(idx) catch { std.NotFound {} => fail b_err("missing key '$k'", sp) }
-                return (f.val, Val.Obj(fs))
+                let fm = val_mem(f.val) + f.key.len() + 24
+                return (f.val, Val.Obj(fs), 0 - fm.to_i64())
             },
             _ => fail b_err("remove() requires an array or map", sp),
         }
