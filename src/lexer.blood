@@ -22,6 +22,9 @@ pub enum TokenKind {
     FatArrow,
     BangEq,
     Import,
+    AmpEq,
+    PipeEq,
+    CaretEq,
     Lt,
     Le,
     Gt,
@@ -567,6 +570,12 @@ fn lex_at_depth(src: str, start_line: u64, start_col: u64, str_depth: u64) -> Ve
             .SlashEq
         } else if b == '%' && b2 == '=' {
             .PercentEq
+        } else if b == '&' && b2 == '=' {
+            .AmpEq
+        } else if b == '|' && b2 == '=' {
+            .PipeEq
+        } else if b == '^' && b2 == '=' {
+            .CaretEq
         } else if b == '<' && b2 == '<' {
             .Shl
         } else if b == '>' && b2 == '>' {

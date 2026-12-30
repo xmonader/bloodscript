@@ -79,6 +79,11 @@ test "m6 map get with default and has" {
     assert e2.msg == "wrong arity for 'get': expected 2 or 3, got 4" && e2.line == 2 && e2.col == 3
 }
 
+test "m6 compound bit assignments on locals and map fields" {
+    assert run_plain_int("let x = 0x3c\nx &= 0x0f\nx |= 0x40\nx ^= 0x05\nx")? == 73
+    assert run_plain_int("let m = #{ v: 12 }\nm.v ^= 0b1110\nm.v")? == 2
+}
+
 test "m6 bitwise operators and shift range errors" {
     assert run_plain_int("6 & 3")? == 2
     assert run_plain_int("6 | 1")? == 7

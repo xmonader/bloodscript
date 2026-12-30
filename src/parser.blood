@@ -226,6 +226,12 @@ fn parse_assign(mut p: Parser) -> u64 fails { ScriptError } {
         .Some(BinOp.Div)
     } else if t.kind == TokenKind.PercentEq {
         .Some(BinOp.Rem)
+    } else if t.kind == TokenKind.AmpEq {
+        .Some(BinOp.BAnd)
+    } else if t.kind == TokenKind.PipeEq {
+        .Some(BinOp.BOr)
+    } else if t.kind == TokenKind.CaretEq {
+        .Some(BinOp.BXor)
     } else {
         .None
     }
