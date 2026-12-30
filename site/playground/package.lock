@@ -1,0 +1,11 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "bloodscript"
+      url: "https://github.com/xmonader/bloodscript.git"
+      version: "0.1.0"
+      commit: "0bfa4e95b9f634d4f2ff5be3554a6a49eac184a5"
+      hash: "blake3:2af6693ba1d6aaa0a5102cc30a093d57ea2e25d743d081858972aae4aa86d888"
+    }
+  ]
+}

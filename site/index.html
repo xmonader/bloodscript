@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bloodscript: a scripting language for Blood programs</title>
+<meta name="description" content="Let people script your Blood program without letting them break it. An embeddable, sandboxed scripting language written in pure Blood. Try it in your browser.">
+<meta name="theme-color" content="#f6cfdc">
+<meta property="og:title" content="bloodscript">
+<meta property="og:description" content="A sandboxed scripting language you embed in Blood programs. Try it in your browser.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://xmonader.github.io/bloodscript/">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="preload" href="fonts/recursive-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top wrap">
+  <a class="name" href="./"><img src="icon.svg" alt="" width="28" height="28">bloodscript</a>
+  <nav aria-label="Main">
+    <a href="#embed">Embed</a>
+    <a href="#language">Language</a>
+    <a href="#limits">Limits</a>
+    <a href="https://github.com/xmonader/bloodscript">GitHub</a>
+  </nav>
+</header>
+
+<main id="main">
+  <section class="hero wrap">
+    <h1>Let people script your Blood program without letting them break it.</h1>
+    <p class="lede">bloodscript is a small scripting language you embed in programs written in <a href="https://blood-lang.org">Blood</a>. Scripts can only call the functions you hand them, and they stop when they reach the limits you set.</p>
+  </section>
+
+  <section class="lab" id="try" aria-label="Playground">
+    <div class="wrap">
+      <div class="picker" role="group" aria-label="Example scripts"></div>
+      <div class="bench">
+        <div class="pane editor">
+          <pre aria-hidden="true"><code id="paint"></code></pre>
+          <textarea id="source" aria-label="Script" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+        </div>
+        <div class="pane output">
+          <div id="output" role="status" aria-live="polite"></div>
+          <button id="run" type="button">Run script</button>
+        </div>
+      </div>
+    </div>
+    <div class="vessel">
+      <canvas id="cells" aria-hidden="true"></canvas>
+    </div>
+    <p class="gauge wrap"><strong id="steps">0 of 1,000,000 steps</strong> <span>The vessel fills as a script uses its step limit (log scale). This is the real interpreter, compiled to WebAssembly.</span></p>
+  </section>
+
+  <section class="wrap split" id="embed">
+    <div class="say">
+      <h2>Your program stays in charge</h2>
+      <p>Register the functions you want scripts to have. Each one gets your own state to work on, so there are no globals and nothing is shared by accident.</p>
+      <p>Misspelled function names and wrong argument counts are refused when the script is compiled, before any of it runs.</p>
+      <p>Functions that do I/O go through a separate <code>Host</code> service, so a program that never provides one can't be made to touch the disk or the network.</p>
+      <p><a href="https://github.com/xmonader/bloodscript/blob/main/docs/embedding.md">Read the embedding guide</a></p>
+    </div>
+    <div class="show">
+      <pre class="code"><code data-lang="blood">struct Shop {
+    charged: i64,
+}
+
+fn charge(mut shop: Shop, mut c: bloodscript.Call) {
+    let .Some(amount) = c.int(0) else { return }
+    shop.charged += amount
+}
+
+pub fn main() needs { std.sys.Stdio } fails { bloodscript.ScriptError } {
+    let e = bloodscript.Engine.create&lt;Shop>()
+    e.register("charge", 1, charge)
+
+    let script = e.compile("for item in [40, 75] { charge(item) }")?
+    let shop = Shop { charged: 0 }
+    let _ = e.run(script, mut shop)?
+
+    std.sys.Stdio.eprintln("charged ${shop.charged}")
+}</code></pre>
+      <p class="prints">Prints <code>charged 115</code></p>
+    </div>
+  </section>
+
+  <section class="language" id="language">
+    <div class="wrap">
+      <h2>If you write Blood, you can already read it</h2>
+      <div class="notes">
+        <div>
+          <h3>Values, not references</h3>
+          <p>Assigning or passing an array gives you a copy. No script value changes behind your back, and there is no garbage collector to pause your program.</p>
+          <pre class="code"><code data-lang="bs">let a = [1, 2]
+let b = a
+b.push(3)
+a    // [1, 2]</code></pre>
+        </div>
+        <div>
+          <h3>Closures and collections</h3>
+          <p>Functions are values. <code>map</code>, <code>filter</code>, <code>reduce</code> and <code>sort_by</code> take them the way you would expect.</p>
+          <pre class="code"><code data-lang="bs">let k = 2
+[3, 1, 2]
+    .map({ x => x * k }).sort()
+// [2, 4, 6]</code></pre>
+        </div>
+        <div>
+          <h3>Match on what you have</h3>
+          <p>Literals, ranges, alternatives and guards. Forget a case and the script gets an error with a line and a column.</p>
+          <pre class="code"><code data-lang="bs">match 4 {
+    1 | 2 => "few",
+    3..=9 => "some",
+    n if n > 9 => "many",
+    _ => "none"
+}    // some</code></pre>
+        </div>
+        <div>
+          <h3>Errors you can catch</h3>
+          <p>Throw any value. Runtime errors arrive with a message and a position, and uncaught ones come with a stack trace.</p>
+          <pre class="code"><code data-lang="bs">try {
+    [1, 2][9]
+} catch (e) {
+    e.message
+}    // index out of range</code></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="wrap" id="limits">
+    <div class="say wide">
+      <h2>Try to break it</h2>
+      <p>Every script runs under limits for steps, memory, string size and call depth. Reaching one ends the script and hands your program an ordinary error. Scripts can't catch it and carry on.</p>
+    </div>
+    <ul class="attacks"></ul>
+    <p><a href="https://github.com/xmonader/bloodscript/blob/main/docs/security.md">Read what the sandbox does and doesn't promise</a></p>
+  </section>
+
+  <section class="start" id="start">
+    <div class="wrap split">
+      <div class="say">
+        <h2>Add it to your program</h2>
+        <p>bloodscript is pure Blood, with no C code and no other packages. It needs Blood 0.0.25.</p>
+        <p>It is young, and so is Blood: expect changes before 1.0, and pin a commit if you depend on it.</p>
+      </div>
+      <div class="show">
+        <div class="install">
+          <pre><code id="install">blood pkg add github:xmonader/bloodscript --branch main
+blood pkg lock</code></pre>
+          <button type="button" id="copy">Copy commands</button>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer class="wrap">
+  <p>Licensed under <a href="https://github.com/xmonader/bloodscript/blob/main/LICENSE">Apache 2.0</a>. Set in <a href="https://www.recursive.design">Recursive</a>.</p>
+  <p><a href="https://github.com/xmonader/bloodscript">Source on GitHub</a></p>
+</footer>
+<script type="module" src="app.js"></script>
+</body>
+</html>

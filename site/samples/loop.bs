@@ -1,0 +1,5 @@
+// Never ends, so the host stops it.
+let beats = 0
+loop {
+    beats += 1
+}

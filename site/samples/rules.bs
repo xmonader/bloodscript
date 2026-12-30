@@ -1,0 +1,15 @@
+const FREE_SHIPPING = 100
+
+fn price(order) {
+    let total = 0
+    for l in order.lines { total += l.qty * l.each }
+    if total < FREE_SHIPPING { total + 8 } else { total }
+}
+
+let order = #{ customer: "Mona", lines: [] }
+order.lines.push(#{ qty: 2, each: 35 })
+print("${order.customer} pays ${price(order)}")
+
+order.lines.push(#{ qty: 1, each: 45 })
+print("${order.customer} pays ${price(order)}")
+order.lines.len()

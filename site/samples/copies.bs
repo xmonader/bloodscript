@@ -1,0 +1,8 @@
+// Assigning copies. Changing one value never changes another.
+let monday = #{ staff: ["Ada", "Lin"] }
+let tuesday = monday
+tuesday.staff.push("Sam")
+
+print(monday)
+print(tuesday)
+monday == tuesday

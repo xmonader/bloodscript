@@ -1,0 +1,6 @@
+// A limit cannot be caught.
+try {
+    loop { }
+} catch (e) {
+    "still running"
+}

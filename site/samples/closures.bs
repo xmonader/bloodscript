@@ -1,0 +1,13 @@
+let words = ["vein", "artery", "cell", "plasma", "heart"]
+
+let longer_than = { n => { w => w.len() > n } }
+let long = words.filter(longer_than(4))
+print(long.sort())
+
+let sizes = #{}
+for w in words {
+    let n = w.len()
+    if !sizes.contains("$n") { sizes["$n"] = [] }
+    sizes["$n"].push(w)
+}
+sizes

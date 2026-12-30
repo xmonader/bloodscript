@@ -1,0 +1,69 @@
+namespace playground
+
+// The website's playground: reads a script on stdin, runs it under the library's
+// default limits, and writes one JSON object to stdout. Compiled to wasm32-wasip1.
+
+struct Out {
+    lines: Vec<str>,
+}
+
+fn print(mut o: Out, mut c: bloodscript.Call) {
+    if c.args.len() == 1 { o.lines.push(bloodscript.val_display(c.args[0])) }
+}
+
+fn quote(mut b: std.bytes.Bytes, s: str) {
+    std.json.push_str_with(mut b, s, std.json.PutStrOptions {})
+}
+
+fn finish(mut b: std.bytes.Bytes, o: Out, steps: u64) {
+    b.push_str(",\"steps\":")
+    b.push_u64(steps)
+    b.push_str(",\"out\":[")
+    for i in 0..o.lines.len() {
+        if i > 0 { b.push_str(",") }
+        quote(mut b, o.lines[i])
+    }
+    b.push_str("]}")
+}
+
+fn push_error(mut b: std.bytes.Bytes, e: bloodscript.ScriptError) {
+    b.push_str("{\"error\":")
+    quote(mut b, e.msg)
+    b.push_str(",\"line\":")
+    b.push_u64(e.line)
+    b.push_str(",\"col\":")
+    b.push_u64(e.col)
+    b.push_str(",\"limit\":")
+    b.push_str(if e.limit_error { "true" } else { "false" })
+}
+
+fn evaluate(src: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let e = bloodscript.Engine.create<Out>()
+    e.register("print", 1, print)
+    let script = e.compile(src) catch { err => {
+        push_error(mut b, err)
+        finish(mut b, Out { lines: [] }, 0)
+        return b
+    } }
+    let r = e.runner(script, Out { lines: [] })
+    loop {
+        let p = r.run_for(e, 1_000_000) catch { err => {
+            push_error(mut b, err)
+            finish(mut b, r.ctx, r.vm.steps_used())
+            return b
+        } }
+        if p is .Done(v) {
+            b.push_str("{\"value\":")
+            quote(mut b, if v is .Unit { "" } else { bloodscript.val_display(v) })
+            finish(mut b, r.ctx, r.vm.steps_used())
+            return b
+        }
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let src = std.sys.Stdio.read_all_bytes(1_048_576)?.to_str()?
+    let out = evaluate(src)
+    std.sys.Stdio.write_out(out.view_of())?
+}

@@ -1,0 +1,16 @@
+fn share(total, people) {
+    if people < 0 { throw "people can't be negative" }
+    total / people
+}
+
+for people in [4, 0, -1] {
+    let answer = try {
+        "each pays ${share(100, people)}"
+    } catch (e) {
+        match type_of(e) {
+            "map" => "line ${e.line}: ${e.message}",
+            _ => e
+        }
+    }
+    print(answer)
+}

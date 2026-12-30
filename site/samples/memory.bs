@@ -1,0 +1,5 @@
+// Doubles a string until it hits the limit.
+let s = "blood"
+while true {
+    s = s + s
+}
