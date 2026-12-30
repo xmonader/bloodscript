@@ -40,20 +40,77 @@ pub fn builtin_want_total(bid: u64) -> u64 {
     1
 }
 
+
+fn cost_add(a: u64, b: u64) -> u64 {
+    a.checked_add(b) catch { std.Overflow {} => return 4_000_000_000_000_000_000 }
+}
+
+fn key_search_cost(klen: u64, mlen: u64) -> u64 {
+    let probes: u64 = 1
+    let span: u64 = 2
+    while span < mlen && probes < 64 {
+        span *= 2
+        probes += 1
+    }
+    1 + probes * (klen / 16 + 1)
+}
+
+pub fn builtin_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
+    if id == B_LEN || id == B_TYPE_OF || id == B_TO_INT || id == B_TO_FLOAT || id == B_POP { return 1 }
+    if id == B_PUSH {
+        if recv is .Text(s) {
+            if args.len() > 0 && args[0] is .Text(a) { return 2 + (s.len() + a.len()) / 32 }
+        }
+        return 4
+    }
+    if id == B_INSERT {
+        if recv is .Arr(xs) { return cost_add(4, xs.len()) }
+        if recv is .Obj(fs) {
+            let kl = if args.len() > 0 && args[0] is .Text(k) { k.len() } else { 0 }
+            return cost_add(cost_add(4, fs.len()), key_search_cost(kl, fs.len()))
+        }
+        return 4
+    }
+    if id == B_REMOVE {
+        if recv is .Arr(xs) { return cost_add(4, xs.len()) }
+        if recv is .Obj(fs) {
+            let kl = if args.len() > 0 && args[0] is .Text(k) { k.len() } else { 0 }
+            return cost_add(cost_add(4, fs.len()), key_search_cost(kl, fs.len()))
+        }
+        return 4
+    }
+    if id == B_CONTAINS {
+        if recv is .Arr(_) { return cost_add(4, val_mem(recv) / 32) }
+        if recv is .Obj(fs) {
+            let kl = if args.len() > 0 && args[0] is .Text(k) { k.len() } else { 0 }
+            return cost_add(4, key_search_cost(kl, fs.len()))
+        }
+        if recv is .Text(s) { return cost_add(4, (s.len() / 32)) }
+        return 4
+    }
+    if id == B_KEYS || id == B_VALUES { return cost_add(4, val_mem(recv) / 32) }
+    if id == B_TO_STRING { return cost_add(4, val_mem(recv) / 16) }
+    4
+}
+
+fn b_limit(msg: str, sp: Span) -> ScriptError {
+    limit_script_err(msg, sp.line, sp.col)
+}
+
 fn b_err(msg: str, sp: Span) -> ScriptError {
     ScriptError { msg: msg.clone(), line: sp.line, col: sp.col }
 }
 
 fn need_mem(need: u64, headroom: u64, sp: Span) fails { ScriptError } {
-    if need > headroom { fail b_err("memory limit exceeded", sp) }
+    if need > headroom { fail b_limit("memory limit exceeded", sp) }
 }
 
 fn check_new_item(item: Val, limits: Limits, headroom: u64, extra_overhead: u64, sp: Span) fails { ScriptError } {
     if !val_within_limits(item, limits.max_string_len, limits.max_value_depth) {
-        fail b_err("value exceeds string or nesting limits", sp)
+        fail b_limit("value exceeds string or nesting limits", sp)
     }
     if val_depth_of(item, limits.max_value_depth) >= limits.max_value_depth {
-        fail b_err("value nesting limit exceeded", sp)
+        fail b_limit("value nesting limit exceeded", sp)
     }
     need_mem(val_mem(item) + extra_overhead, headroom, sp)?
 }
@@ -164,8 +221,8 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
             },
             .Text(s) => {
                 if item is .Text(add_s) {
-                    if s.len() > limits.max_string_len { fail b_err("string length limit exceeded", sp) }
-                    if add_s.len() > limits.max_string_len - s.len() { fail b_err("string length limit exceeded", sp) }
+                    if s.len() > limits.max_string_len { fail b_limit("string length limit exceeded", sp) }
+                    if add_s.len() > limits.max_string_len - s.len() { fail b_limit("string length limit exceeded", sp) }
                     let new_len = s.len() + add_s.len()
                     need_mem(new_len + 32, headroom, sp)?
                     let add_len = add_s.len().to_i64()
@@ -202,7 +259,7 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
             },
             .Obj(fs) => {
                 let k = string_key_arg(a0, sp)?
-                if k.len() > limits.max_string_len { fail b_err("string length limit exceeded", sp) }
+                if k.len() > limits.max_string_len { fail b_limit("string length limit exceeded", sp) }
                 check_new_item(a1, limits, headroom, 160, sp)?
                 let (midx, mfound) = map_search(fs, k)
                 let new_vm = val_mem(a1).to_i64()

@@ -89,7 +89,7 @@ pub fn val_eq(a: Val, b: Val) -> bool {
 
 fn push_limited(mut out: str, piece: str, max_len: u64, line: u64, col: u64) fails { ScriptError } {
     if piece.len() > max_len || out.len() > max_len - piece.len() {
-        fail ScriptError { msg: "string length limit exceeded", line: line, col: col }
+        fail limit_script_err("string length limit exceeded", line, col)
     }
     out.push(piece)
 }
@@ -282,6 +282,11 @@ pub struct ScriptError {
     pub msg: str,
     pub line: u64,
     pub col: u64,
+    pub limit_error: bool = false,
+}
+
+pub fn limit_script_err(msg: str, line: u64, col: u64) -> ScriptError {
+    ScriptError { msg: msg.clone(), line: line, col: col, limit_error: true }
 }
 
 pub fn ScriptError.display(e: ScriptError) -> str {

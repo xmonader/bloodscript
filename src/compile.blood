@@ -544,7 +544,7 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         .Unit => { emit_c(mut code, Op.ConstUnit, sp, mut c, tables, places) },
         .Str(s) => {
             if s.len() > tables.limits.max_string_len {
-                fail cerr("string length limit exceeded", sp)
+                fail limit_script_err("string length limit exceeded", sp.line, sp.col)
             }
             emit_c(mut code, Op.ConstStr(s.clone()), sp, mut c, tables, places)
         },

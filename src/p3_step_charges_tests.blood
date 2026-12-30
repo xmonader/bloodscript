@@ -1,0 +1,81 @@
+namespace bloodscript
+
+test "p3 array insert shift work is charged before doing it" {
+    let e = Engine.create<TestHost>()
+    e.limits.max_steps = 30_000
+    let elems = repeat_part("1", 4_000, ", ", "")
+    let err = run_err_on(e, "let a = [${elems}]\nfor i in 0..40 { a.insert(0, i) }")
+    assert err.msg == "step limit exceeded"
+}
+
+test "p3 sorted map insert shift and key work charged" {
+    let e = Engine.create<TestHost>()
+    e.limits.max_steps = 50_000
+    let map_lit = build_big_map(300)
+    let err = run_err_on(e, "let m = #{ ${map_lit} }
+for i in 0..30 { m.insert(\"extra_$$i\", i) }")
+    assert err.msg == "step limit exceeded"
+}
+
+test "p3 contains equality keys values work charged before loops" {
+    let arr_lit_elems = repeat_part("1", 1500, ", ", "")
+    let src1 = "let a = [${arr_lit_elems}]\nfor i in 0..30 { a.contains(999) }"
+    let e1 = Engine.create<TestHost>()
+    e1.limits.max_steps = 20_000
+    assert run_err_on(e1, src1).msg == "step limit exceeded"
+
+    // string equality on long strings
+    let sbody = repeat_part("abcdefghijklmnop", 12, "", "") // 192 bytes
+    let src2 = "let a = \"${sbody}\"\nlet b = a\nfor i in 0..800 { a == b }"
+    let e2 = Engine.create<TestHost>()
+    e2.limits.max_steps = 20_000
+    assert run_err_on(e2, src2).msg == "step limit exceeded"
+
+    // values() copies map values each call
+    let map_src = build_big_map(200)
+    let src3 = "let m = #{ ${map_src} }\nfor i in 0..50 { m.values() }"
+    let e3 = Engine.create<TestHost>()
+    e3.limits.max_steps = 30_000
+    assert run_err_on(e3, src3).msg == "step limit exceeded"
+
+    // map keys() repeated
+    let e4 = Engine.create<TestHost>()
+    e4.limits.max_steps = 30_000
+    let src4 = "let m = #{ ${map_src} }\nfor i in 0..50 { m.keys() }"
+    assert run_err_on(e4, src4).msg == "step limit exceeded"
+}
+
+fn build_big_map(n: u64) -> str {
+    let out: str = ""
+    for i in 0..n {
+        if i > 0 { out.push(", ") }
+        out.push("\"k${i}\": ${i}")
+    }
+    out
+}
+
+test "p3 string concat charged in proportion before alloc" {
+    // build ~64KB strings, concatenate in loop with modest step budget
+    let l32 = repeat_part("abcdefghijklmnop", 2048, "", "")
+    let src = "for j in 0..50 { let x = \"${l32}\" + \"${l32}\" }"
+    let e = Engine.create<TestHost>()
+    e.limits.max_steps = 50_000
+    let err = run_err_on(e, src)
+    assert err.msg == "step limit exceeded"
+}
+
+test "p3 default limits stop insert-at-zero loop within about a second" {
+    let t0 = std.perf.now_ns()
+    let err = run_plain_err("let a=[]\nloop { a.insert(0, 1) }")
+    let ms = (std.perf.now_ns() - t0) / 1_000_000
+    assert err.msg == "step limit exceeded"
+    assert ms < 2_000
+}
+
+test "p3 default limits stop map growth insert loop quickly" {
+    let t0 = std.perf.now_ns()
+    let err = run_plain_err("let m = #{}\nlet i = 0\nloop { m.insert(\"k$$i\", i)\n i += 1 }")
+    let ms = (std.perf.now_ns() - t0) / 1_000_000
+    assert err.msg == "step limit exceeded"
+    assert ms < 2_000
+}

@@ -40,7 +40,7 @@ pub fn Vm.create(limits: Limits, script: Script) -> Vm {
 
 pub fn Vm.resume_host(mut vm: Vm, move v: Val, sp: Span) fails { ScriptError } {
     if !val_within_limits(v, vm.max_string_len, vm.max_value_depth) {
-        fail ScriptError { msg: "host return value exceeds string or nesting limits", line: sp.line, col: sp.col }
+        fail limit_script_err("host return value exceeds string or nesting limits", sp.line, sp.col)
     }
     let vmem = val_mem_quick(v)
     charge_mem(mut vm, vmem, sp)?
@@ -53,7 +53,7 @@ pub fn Vm.resume_host(mut vm: Vm, move v: Val, sp: Span) fails { ScriptError } {
 @inline
 fn charge_mem(mut vm: Vm, extra: u64, sp: Span) fails { ScriptError } {
     if extra > vm.max_memory || vm.mem_bytes > vm.max_memory - extra {
-        fail vm_err("memory limit exceeded", sp)
+        fail limit_script_err("memory limit exceeded", sp.line, sp.col)
     }
     vm.mem_bytes += extra
 }
@@ -61,7 +61,7 @@ fn charge_mem(mut vm: Vm, extra: u64, sp: Span) fails { ScriptError } {
 @inline
 fn check_mem_fits(vm: Vm, extra: u64, sp: Span) fails { ScriptError } {
     if extra > vm.max_memory || vm.mem_bytes > vm.max_memory - extra {
-        fail vm_err("memory limit exceeded", sp)
+        fail limit_script_err("memory limit exceeded", sp.line, sp.col)
     }
 }
 
@@ -73,7 +73,7 @@ fn release_mem(mut vm: Vm, amount: u64) {
 @inline
 fn charge_steps(mut vm: Vm, extra: u64, sp: Span) fails { ScriptError } {
     if vm.steps >= vm.max_steps || extra > vm.max_steps - vm.steps {
-        fail vm_err("step limit exceeded", sp)
+        fail limit_script_err("step limit exceeded", sp.line, sp.col)
     }
     vm.steps += extra
 }
@@ -120,6 +120,7 @@ fn pop_val(mut vm: Vm, sp: Span) -> Val fails { ScriptError } {
 fn store_slot_accounted(mut vm: Vm, ti: u64, slot: u64, move v: Val, sp: Span) fails { ScriptError } {
     if slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
     let vmem = val_mem(v)
+    if vmem > 256 { charge_steps(mut vm, vmem / 64, sp)? }
     check_mem_fits(vm, vmem, sp)?
     let old_mem = val_mem(vm.frames[ti].slots[slot])
     vm.frames[ti].slots[slot] = v
@@ -216,17 +217,31 @@ fn val_as_f64(v: Val) -> Option<f64> {
 fn add_values(mut vm: Vm, a: Val, b: Val, sp: Span) -> Val fails { ScriptError } {
     if a is .Text(s1) && b is .Text(s2) {
         if s1.len() > vm.max_string_len || s2.len() > vm.max_string_len {
-            fail vm_err("string length limit exceeded", sp)
+            fail limit_script_err("string length limit exceeded", sp.line, sp.col)
         }
         let room = vm.max_string_len - s1.len()
         if s2.len() > room {
-            fail vm_err("string length limit exceeded", sp)
+            fail limit_script_err("string length limit exceeded", sp.line, sp.col)
         }
         let new_len = s1.len() + s2.len()
         check_mem_fits(vm, new_len + 32, sp)?
+        charge_steps(mut vm, 1 + new_len / 32, sp)?
         return .Text(std.text.concat(s1, s2))
     }
     bin_arith(BinOp.Add, a, b, sp)?
+}
+
+
+@inline
+fn place_work_cost(steps: [PlaceStep], idx_vals: [Val]) -> u64 {
+    let c: u64 = 2 + steps.len() * 2
+    for i in 0..steps.len() {
+        if steps[i] is .Field(k, _) { c += k.len() / 16 }
+    }
+    for i in 0..idx_vals.len() {
+        if idx_vals[i] is .Text(k) { c += k.len() / 16 }
+    }
+    c
 }
 
 fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
@@ -245,7 +260,7 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
             .ConstFloat(f) => push_val(mut vm, .Float(f), sp)?,
             .ConstBool(b) => push_val(mut vm, .Bool(b), sp)?,
             .ConstStr(s) => {
-                if s.len() > vm.max_string_len { fail vm_err("string length limit exceeded", sp) }
+                if s.len() > vm.max_string_len { fail limit_script_err("string length limit exceeded", sp.line, sp.col) }
                 check_mem_fits(vm, s.len() + 32, sp)?
                 let v = Val.Text(s.clone())
                 let vmem = val_mem(v)
@@ -259,7 +274,7 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 }
                 if vm.frames[ti].slots[slot] is .Int(n) {
                     if vm.mem_bytes >= vm.max_memory || vm.mem_bytes > vm.max_memory - 32 {
-                        fail vm_err("memory limit exceeded", sp)
+                        fail limit_script_err("memory limit exceeded", sp.line, sp.col)
                     }
                     vm.mem_bytes += 32
                     vm.frames[ti].stack.push(Val.Int(n))
@@ -365,11 +380,13 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
             .Eq => {
                 let b = pop_val(mut vm, sp)?
                 let a = pop_val(mut vm, sp)?
+                charge_steps(mut vm, 1 + (val_mem(a) + val_mem(b)) / 32, sp)?
                 push_val(mut vm, move bin_arith(BinOp.Eq, a, b, sp)?, sp)?
             },
             .Ne => {
                 let b = pop_val(mut vm, sp)?
                 let a = pop_val(mut vm, sp)?
+                charge_steps(mut vm, 1 + (val_mem(a) + val_mem(b)) / 32, sp)?
                 push_val(mut vm, move bin_arith(BinOp.Ne, a, b, sp)?, sp)?
             },
             .Lt => {
@@ -462,7 +479,7 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 let nslots = script.fns[fi].n_slots
                 let start = script.fns[fi].start
                 if vm.frames.len() >= vm.max_call_depth {
-                    fail vm_err("call depth limit exceeded", sp)
+                    fail limit_script_err("call depth limit exceeded", sp.line, sp.col)
                 }
                 if vm.frames[ti].stack.len() < arity { fail vm_err("argument stack underflow", sp) }
                 let slot_mem = nslots * 32
@@ -519,7 +536,7 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 for j in 0..n {
                     if abase + j < vm.frames[ti].stack.len() {
                         let d = val_depth_of(vm.frames[ti].stack[abase + j], vm.max_value_depth)
-                        if d >= vm.max_value_depth { fail vm_err("value nesting limit exceeded", sp) }
+                        if d >= vm.max_value_depth { fail limit_script_err("value nesting limit exceeded", sp.line, sp.col) }
                     }
                 }
                 check_mem_fits(vm, n * 64 + 64, sp)?
@@ -534,7 +551,7 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 for j in 0..n {
                     if mbase + j < vm.frames[ti].stack.len() {
                         let d = val_depth_of(vm.frames[ti].stack[mbase + j], vm.max_value_depth)
-                        if d >= vm.max_value_depth { fail vm_err("value nesting limit exceeded", sp) }
+                        if d >= vm.max_value_depth { fail limit_script_err("value nesting limit exceeded", sp.line, sp.col) }
                     }
                 }
                 check_mem_fits(vm, n * 96 + 64, sp)?
@@ -543,6 +560,7 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 let fields: Vec<MapField> = []
                 for i in 0..n {
                     if i < vals.len() && i < keys.len() {
+                        charge_steps(mut vm, 2 + fields.len() + keys[i].len() / 16, sp)?
                         map_set_in_place(mut fields, keys[i], std.mem.replace(mut vals[i], Val.Unit))
                     }
                 }
@@ -551,10 +569,13 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
             .LoadIndex => {
                 let ix = pop_val(mut vm, sp)?
                 let target = pop_val(mut vm, sp)?
+                let kl = if ix is .Text(k) { k.len() } else { 0 }
+                charge_steps(mut vm, 2 + kl / 16, sp)?
                 push_val(mut vm, move index_get_value(target, ix, sp)?, sp)?
             },
             .LoadField(fname) => {
                 let target = pop_val(mut vm, sp)?
+                charge_steps(mut vm, 2 + fname.len() / 16, sp)?
                 push_val(mut vm, move field_get_value(target, fname, sp)?, sp)?
             },
             .LoadPlace(pid) => {
@@ -564,6 +585,7 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 if root_slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
                 if vm.frames[ti].stack.len() < nix { fail vm_err("index stack underflow", sp) }
                 let idx_vals = place_indices_pop(mut vm, nix, sp)?
+                charge_steps(mut vm, place_work_cost(script.places[pid].steps, idx_vals), sp)?
                 let out_v = place_read(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_vals)?
                 charge_steps(mut vm, copy_extra_steps(val_mem(out_v)), sp)?
                 push_val(mut vm, move out_v, sp)?
@@ -575,6 +597,7 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 if root_slot >= vm.frames[ti].slots.len() { fail vm_err("local slot out of range", sp) }
                 if vm.frames[ti].stack.len() < nix { fail vm_err("index stack underflow", sp) }
                 let idx_vals = place_indices_peek(vm, nix)
+                charge_steps(mut vm, place_work_cost(script.places[pid].steps, idx_vals), sp)?
                 let out_v = place_read(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_vals)?
                 charge_steps(mut vm, copy_extra_steps(val_mem(out_v)), sp)?
                 push_val(mut vm, move out_v, sp)?
@@ -589,11 +612,12 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 let idx_vals = place_indices_pop(mut vm, nix, sp)?
                 let vmem = val_mem(new_v)
                 if !val_within_limits(new_v, vm.max_string_len, vm.max_value_depth) {
-                    fail vm_err("value exceeds string or nesting limits", sp)
+                    fail limit_script_err("value exceeds string or nesting limits", sp.line, sp.col)
                 }
+                charge_steps(mut vm, place_work_cost(script.places[pid].steps, idx_vals), sp)?
                 let path_depth = script.places[pid].steps.len()
                 if val_depth_of(new_v, vm.max_value_depth + 1) + path_depth > vm.max_value_depth + 1 {
-                    fail vm_err("value nesting limit exceeded", sp)
+                    fail limit_script_err("value nesting limit exceeded", sp.line, sp.col)
                 }
                 check_mem_fits(vm, vmem + 64, sp)?
                 let before_mem = val_mem(vm.frames[ti].slots[root_slot])
@@ -610,11 +634,13 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
             .Interp(n) => {
                 if vm.frames[ti].stack.len() < n { fail vm_err("stack underflow in interpolation", sp) }
                 let parts = pop_vec_in_order(mut vm, n, sp)?
+                let icost: u64 = 1 + n
+                for i in 0..parts.len() { icost += val_mem(parts[i]) / 16 }
+                charge_steps(mut vm, icost, sp)?
                 let out: str = ""
                 for i in 0..parts.len() {
                     append_display_limited(mut out, parts[i], vm.max_string_len, sp.line, sp.col)?
                 }
-                charge_steps(mut vm, n, sp)?
                 push_val(mut vm, Val.Text(out), sp)?
             },
             .ArrLen => {
@@ -649,6 +675,8 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 let headroom = if vm.max_memory > vm.mem_bytes { vm.max_memory - vm.mem_bytes } else { 0 }
                 let root_holder = std.mem.replace(mut vm.frames[ti].slots[root_slot], Val.Unit)
                 let recv_leaf = place_take(mut root_holder, script.places[pid].steps, idx_vals)?
+                let bcost = builtin_step_cost(bid, recv_leaf, bargs)
+                charge_steps(mut vm, bcost, sp)?
                 let lims = vm.limits
                 let (ret_v, new_leaf, mdelta) = run_builtin(bid, move recv_leaf, mut bargs, lims, headroom, sp)?
                 place_store(mut root_holder, script.places[pid].steps, idx_vals, move new_leaf)?
@@ -667,6 +695,8 @@ fn run_inner(mut vm: Vm, script: Script) -> VmExit fails { ScriptError } {
                 let bargs = pop_vec_in_order(mut vm, argc, sp)?
                 let recv = pop_val(mut vm, sp)?
                 let headroom = if vm.max_memory > vm.mem_bytes { vm.max_memory - vm.mem_bytes } else { 0 }
+                let bcost = builtin_step_cost(bid, recv, bargs)
+                charge_steps(mut vm, bcost, sp)?
                 let lims = vm.limits
                 let (ret_v, _, _) = run_builtin(bid, move recv, mut bargs, lims, headroom, sp)?
                 let rmem = val_mem(ret_v)
