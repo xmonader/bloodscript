@@ -135,3 +135,48 @@ Later: script modules, optional optimiser passes, `lsp`.
 
 1. Syntax is Blood-like, not Rhai-compatible.
 2. Closures capture by value; there is no garbage collector.
+
+## Status
+
+### Milestone 1 (walking skeleton): done
+
+Implemented in package `bloodscript` (`src/`, `caps: []`, toolchain `0.0.25` pinned in `workspace.blood`)
+and workspace member `cli/` (`bloodscript_cli`). `spikes/embedding` is a workspace member and its tests
+pass.
+
+What works today:
+
+- Pipeline: lexer with line/column spans and string escapes, parser producing an arena AST with spans and
+  an enforced parser nesting limit, bytecode compiler resolving locals to slots and functions/natives
+  to compile-time indices, and a stack VM with its own frame stack.
+- Resumable VM core: `Vm.run` returns `VmExit` (`Done(Val)`, `HostCall(native_id, args, span)` or
+  `Failed(ScriptError)`) and `Vm.resume_host` pushes the host result to continue execution. `Engine.run`
+  drives this loop over registered `fn(mut C, mut Call)` natives.
+- Public API: `Engine.create<C>()`, `e.register(name, arity, native)` (with `Call.int` / `Call.text`
+  helpers that set `c.err`), `e.compile(src)?` (`Script`), `e.run(script, mut ctx)?` (`Val`, failing with
+  `ScriptError { msg, line, col }`). Unknown functions and wrong arity fail in `compile`.
+- Language: `i64`, `bool`, unit `()`, strings with escapes and `+` concatenation, `let`, assignment
+  (`=` and compound forms, copy semantics), `if/else` expressions (including `else if` and bare `if`),
+  `while`, `fn` with recursion and mutual recursion, calls, `return`, comparison, short-circuit `&&`/`||`,
+  `!`, checked arithmetic, `//` comments, newline statements with optional `;`, last expression result.
+- Limits and safety: step limit (`max_steps`, default 1,000,000), call-depth limit (`max_call_depth`,
+  default 128) and parser nesting limit (`max_parse_depth`, default 256), all exposed on `e.limits`
+  (all three on `e.limits`, applied by `e.run` and `e.compile` respectively). Infinite loops, infinite
+  recursion and deep nesting end in positioned script errors, never Blood traps. Overflow, division by
+  zero, `MIN / -1` and `MIN % -1` are script errors with operator line/column.
+- CLI: runs a file or `-e EXPR`, prints non-unit results to stdout, errors to stderr, exit codes 0/1/2.
+
+Known gaps (deferred by milestone plan, not bugs in milestone 1):
+
+- `Val` has only `Unit`, `Int`, `Bool`, `Text`. Floats, arrays, maps, interpolation, `for`, methods and
+  built-in string/array libraries are milestone 2.
+- Closures, `match`, `loop`, `break`/`continue`, `throw`/`try`/`catch` and stack traces are milestones
+  2–3. Runtime type errors and native `c.err` errors are uncatchable by the script in milestone 1.
+- `Host` service API, handles, calling script functions from the host and persistent scopes are
+  milestone 4. Memory, string-size and array-size limits and fuzzing are milestone 5; REPL and golden
+  examples are milestone 6.
+- Move-on-last-use is not implemented: `LoadLocal` clones values so value semantics hold without GC.
+  Milestone 2 benchmarks decide whether to add it.
+- Compiled `Script` native ids index the engine's registration list; register all natives before
+  compiling and do not reorder them before running. Calling script functions by function value is not
+  in v1.
