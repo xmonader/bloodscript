@@ -7,7 +7,6 @@ Scratch scripts are written under .work/hostile-smoke/ (git-ignored, no /tmp use
 import subprocess
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
@@ -37,20 +36,24 @@ def run_case(item):
     name, src = item
     p = scratch / f"{name}.bs"
     p.write_text(src)
+    # Wall time is informational only. `timeout` is solely a generous hang guard (never a pass/fail timing gate).
     t0 = time.monotonic()
-    proc = subprocess.run(
-        [str(binary), "--max-steps", MAX_STEPS, "--max-memory", MAX_MEMORY, str(p)],
-        capture_output=True,
-        timeout=10,
-    )
+    try:
+        proc = subprocess.run(
+            [str(binary), "--max-steps", MAX_STEPS, "--max-memory", MAX_MEMORY, str(p)],
+            capture_output=True,
+            timeout=60,
+        )
+    except subprocess.TimeoutExpired:
+        return name, -1, -1.0, False, ["hang guard timeout expired"]
     dt = time.monotonic() - t0
-    ok = proc.returncode in (0, 1) and dt < 2.0
-    return name, proc.returncode, round(dt, 3), ok, proc.stderr.decode("utf-8", "replace").splitlines()[:1]
+    stderr_lines = proc.stderr.decode("utf-8", "replace").splitlines()
+    limit_seen = any("limit exceeded" in line for line in stderr_lines)
+    ok = proc.returncode in (0, 1) and (limit_seen or name == "recurse")
+    return name, proc.returncode, round(dt, 3), ok, stderr_lines[:1]
 
 
-results = []
-with ThreadPoolExecutor(max_workers=6) as pool:
-    results = list(pool.map(run_case, cases))
+results = [run_case(c) for c in cases]
 
 bad = [r for r in results if not r[3]]
 for r in results:

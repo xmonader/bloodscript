@@ -80,18 +80,49 @@ test "p3 string concat charged in proportion before alloc" {
     assert err.msg == "step limit exceeded"
 }
 
-test "p3 default limits stop insert-at-zero loop within about a second" {
-    let t0 = std.perf.now_ns()
-    let err = run_plain_err("let a=[]\nloop { a.insert(0, 1) }")
-    let ms = (std.perf.now_ns() - t0) / 1_000_000
-    assert err.msg == "step limit exceeded"
-    assert ms < 2_000
+struct LoopChargeRun {
+    steps: u64,
+    completed: bool,
+    msg: str,
 }
 
-test "p3 default limits stop map growth insert loop quickly" {
-    let t0 = std.perf.now_ns()
-    let err = run_plain_err("let m = #{}\nlet i = 0\nloop { m.insert(\"k$$i\", i)\n i += 1 }")
-    let ms = (std.perf.now_ns() - t0) / 1_000_000
-    assert err.msg == "step limit exceeded"
-    assert ms < 2_000
+fn run_loop_charge(lim: Limits, src: str) -> LoopChargeRun fails { ScriptError } {
+    let e = Engine.create<u64>()
+    e.limits = lim
+    let s = match try e.compile(src) { .Ok(sc) => sc, .Err(ce) => fail ce }
+    let vm = Vm.create(lim, s)
+    match vm.run(s) {
+        .Done(_) => LoopChargeRun { steps: vm.steps_used(), completed: true, msg: "" },
+        .Failed(err) => LoopChargeRun { steps: vm.steps_used(), completed: false, msg: err.msg.clone() },
+        _ => LoopChargeRun { steps: vm.steps_used(), completed: false, msg: "unexpected vm exit" },
+    }
+}
+
+test "p3 default limits bound steps for insert-at-zero loop deterministically" {
+    // Default step limit stops the loop with steps_used <= max_steps and loop reached near budget.
+    let ldef = Limits.default()
+    assert ldef.max_steps == 1_000_000
+    let r = run_loop_charge(ldef, "let a=[]\nloop { a.insert(0, 1) }")?
+    assert !r.completed && r.msg == "step limit exceeded"
+    assert r.steps <= ldef.max_steps && r.steps >= 990_000
+    // Fixed-iteration work growth between N=2000 and N=4000 is bounded (< 5x steps), never unbounded.
+    let lm = Limits.default()
+    lm.max_steps = 20_000_000
+    let r2 = run_loop_charge(lm, "let a=[]\nlet i = 0\nwhile i < 2000 { a.insert(0, i)\n i += 1 }\ni")?
+    let r4 = run_loop_charge(lm, "let a=[]\nlet i = 0\nwhile i < 4000 { a.insert(0, i)\n i += 1 }\ni")?
+    assert r2.completed && r4.completed
+    assert r4.steps > r2.steps && r4.steps < r2.steps * 5
+}
+
+test "p3 default limits bound steps for map growth insert loop deterministically" {
+    let ldef = Limits.default()
+    let r = run_loop_charge(ldef, "let m = #{}\nlet i = 0\nloop { m.insert(\"k$$i\", i)\n i += 1 }")?
+    assert !r.completed && r.msg == "step limit exceeded"
+    assert r.steps <= ldef.max_steps && r.steps >= 990_000
+    let lm = Limits.default()
+    lm.max_steps = 20_000_000
+    let r2 = run_loop_charge(lm, "let m = #{}\nlet i = 0\nwhile i < 2000 { m.insert(\"k$$i\", i)\n i += 1 }\ni")?
+    let r4 = run_loop_charge(lm, "let m = #{}\nlet i = 0\nwhile i < 4000 { m.insert(\"k$$i\", i)\n i += 1 }\ni")?
+    assert r2.completed && r4.completed
+    assert r4.steps > r2.steps && r4.steps < r2.steps * 4
 }

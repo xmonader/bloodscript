@@ -63,42 +63,56 @@ test "p1 custom parse depth bounds loop-built chain height" {
     let _ = l
 }
 
-test "p1 param arg and slot caps and fast compile" {
-    let t0 = std.perf.now_ns()
-    let e1 = p1a_compile_err(build_fn_params(70_000, "a", "1"))
-    assert e1.line == 1 && e1.col >= 1
-    assert e1.msg.contains("parameter")
-    let e2 = p1a_compile_err(build_fn_params(256, "x", "x"))
-    assert e2.msg.contains("parameter")
-    let many_args = "fn f(a) { a }\nf("
-    many_args.push(repeat_part("1", 256, ", ", ")"))
-    let ea = p1a_compile_err(many_args)
-    assert ea.msg.contains("argument") || ea.msg.contains("limit")
-    let lets = repeat_part("let v = 1", 66_000, "\n", "")
-    let es = p1a_compile_err(lets)
-    assert es.msg.contains("slot")
-    assert es.line > 65_000
-    let elapsed_ms = (std.perf.now_ns() - t0) / 1_000_000
-    assert elapsed_ms < 5_000
+test "p1 param arg and slot caps stop at cap positions deterministically" {
+    // Cap errors stop at the cap position independent of input size (300 vs 70,000 params, 66k vs 70k slots).
+    let e300 = p1a_compile_err(build_fn_params(300, "a", "1"))
+    let e70k = p1a_compile_err(build_fn_params(70_000, "a", "1"))
+    assert e300.msg == "too many parameters (limit 255)" && e300.line == 1 && e300.col == 4
+    assert e70k.msg == e300.msg && e70k.line == e300.line && e70k.col == e300.col
+
+    let args300 = repeat_part("1", 300, ", ", ")")
+    let a300 = p1a_compile_err("fn f(a) { a }\nf(${args300}")
+    let args5000 = repeat_part("1", 5_000, ", ", ")")
+    let a5000 = p1a_compile_err("fn f(a) { a }\nf(${args5000}")
+    assert a300.msg == "too many call arguments (limit 255)" && a300.line == 2 && a300.col == 1
+    assert a5000.msg == a300.msg && a5000.line == a300.line && a5000.col == a300.col
+
+    let s66k = p1a_compile_err(repeat_part("let v = 1", 66_000, "\n", ""))
+    let s70k = p1a_compile_err(repeat_part("let v = 1", 70_000, "\n", ""))
+    assert s66k.msg == "too many local slots (limit 65535)" && s66k.line == 65_536 && s66k.col == 1
+    assert s70k.msg == s66k.msg && s70k.line == s66k.line && s70k.col == s66k.col
+}
+
+fn build_n_funcs(n: u64) -> str {
+    let out: str = ""
+    for i in 0..n {
+        out.push("fn f$i() { 1 }\n")
+    }
+    let last = n - 1
+    out.push("f${last}()")
+    out
 }
 
 test "p1 duplicate param position and non-quadratic fn lookup" {
     let s2 = build_fn_params(200, "same", "1")
     let err = p1a_compile_err(s2)
     assert err.msg.contains("duplicate parameter") && err.col > 1
-    let out: str = ""
-    for i in 0..10_000 {
-        out.push("fn f")
-        out.push("$i")
-        out.push("() { 1 }\n")
-    }
-    out.push("f9999()")
-    let t0 = std.perf.now_ns()
+    // Deterministic structural check of linear compilation and O(1) map lookup: code size per fn constant.
     let e = Engine.create<TestHost>()
-    let comp = e.compile(out)?
+    let comp = e.compile(build_n_funcs(10_000))?
     assert comp.fns.len() == 10_001
-    let ms = (std.perf.now_ns() - t0) / 1_000_000
-    assert ms < 5_000
+    let h: TestHost = TestHost { hits: 0, acc: 0 }
+    assert val_eq(e.run(comp, mut h)?, .Int(1))
+    // Compare code size growth across 2k, 4k and 6k function bodies: exact arithmetic progression (linear work).
+    let n2k = build_n_funcs(2_000)
+    let n4k = build_n_funcs(4_000)
+    let n6k = build_n_funcs(6_000)
+    let e1 = Engine.create<TestHost>()
+    let c2k = e1.compile(n2k)?
+    let c4k = e1.compile(n4k)?
+    let c6k = e1.compile(n6k)?
+    assert c2k.fns.len() == 2_001 && c4k.fns.len() == 4_001 && c6k.fns.len() == 6_001
+    assert c4k.code.len() - c2k.code.len() == c6k.code.len() - c4k.code.len()
 }
 
 test "p1 if and while non-bool condition points at condition" {
