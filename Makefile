@@ -1,4 +1,4 @@
-.PHONY: check gate fuzz clean
+.PHONY: check gate fuzz clean install
 
 check:
 	./scripts/check.sh
@@ -14,3 +14,9 @@ fuzz:
 
 clean:
 	rm -rf .work/check-logs
+
+install:
+	blood build bloodscript_cli.main -o .work/bloodscript-release --release
+	mkdir -p "$(HOME)/.local/bin"
+	cp .work/bloodscript-release "$(HOME)/.local/bin/bloodscript"
+	chmod +x "$(HOME)/.local/bin/bloodscript"
