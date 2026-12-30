@@ -919,7 +919,13 @@ fn compile_known_named_call(name: str, args: [u64], sp: Span, ast: Ast, mut code
         emit_c(mut code, Op.CallNative(ni, args.len()), sp, mut c, tables, places)
         return
     }
-    fail cerr("unknown function '${name}'", sp)
+    let cands_f: Vec<str> = []
+    for sg in 0..tables.sigs.len() { cands_f.push(tables.sigs[sg].name.clone()) }
+    for nk in tables.native_by_name.keys() { cands_f.push(nk.clone()) }
+    for bn in all_builtin_names() { cands_f.push(bn.clone()) }
+    let uferr = cerr("unknown function '${name}'", sp)
+    uferr.hint = did_you_mean_for(name, cands_f)
+    fail uferr
 }
 
 fn compile_user_or_native_call(name: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
@@ -1095,7 +1101,14 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
                     emit_c(mut code, Op.MakeFnRef(tables.sigs[si].fn_index), sp, mut c, tables, places)
                     return
                 }
-                fail cerr("undefined variable '${name}'", sp)
+                let cands_v: Vec<str> = []
+                for lc in 0..c.locals.len() { cands_v.push(c.locals[lc].name.clone()) }
+                for sg in 0..tables.sigs.len() { cands_v.push(tables.sigs[sg].name.clone()) }
+                for nk in tables.native_by_name.keys() { cands_v.push(nk.clone()) }
+                for ck in tables.const_index.keys() { cands_v.push(ck.clone()) }
+                let uerr = cerr("undefined variable '${name}'", sp)
+                uerr.hint = did_you_mean_for(name, cands_v)
+                fail uerr
             }
             let do_move = false
             if c.move_stmt_ok && c.loops.len() == 0 && !c.is_scope_main {

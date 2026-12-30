@@ -21,14 +21,18 @@ fn read_steps(v: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> Val fai
             if v is .Obj(fs) {
                 let (idx, found) = map_search(fs, key)
                 if !found || idx >= fs.len() {
-                    fail place_err("missing key '$key'", sp)
+                    let mke = place_err("missing key '$key'", sp)
+                    mke.hint = map_keys_hint(fs, key)
+                    fail mke
                 }
                 return read_steps(fs[idx].val, steps, sidx + 1, idx_vals)?
             }
             if v is .Handle { .. } {
                 fail place_err("no method or field '$key' on handle (register a native method taking the handle)", sp)
             }
-            fail place_err("field access requires a map", sp)
+            let rf_e = place_err("field access requires a map", sp)
+            rf_e.hint = did_you_mean_for(key, all_method_names())
+            fail rf_e
         },
         .At(dpos, _) => {
             if dpos >= idx_vals.len() { fail place_err("index operand missing", sp) }
@@ -288,12 +292,16 @@ fn slice_value(target: Val, start_v: Val, end_v: Val, smask: u64, sp: Span) -> V
 pub fn field_get_value(target: Val, key: str, sp: Span) -> Val fails { ScriptError } {
     if target is .Obj(fs) {
         if map_get_cloned(fs, key) is .Some(out) { return out }
-        fail place_err("missing key '$key'", sp)
+        let mf_e = place_err("missing key '$key'", sp)
+        mf_e.hint = map_keys_hint(fs, key)
+        fail mf_e
     }
     if target is .Handle { .. } {
         fail place_err("no method '$key' registered for handle (register native '$key' taking the handle)", sp)
     }
-    fail place_err("field access requires a map", sp)
+    let nf_e = place_err("field access requires a map", sp)
+    nf_e.hint = did_you_mean_for(key, all_method_names())
+    fail nf_e
 }
 
 fn take_steps(mut root: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> Val fails { ScriptError } {

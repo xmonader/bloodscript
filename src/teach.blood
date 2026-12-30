@@ -1,0 +1,99 @@
+namespace bloodscript
+
+fn abs_diff_u64(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+pub fn did_you_mean_for(name: str, candidates: [str]) -> str {
+    if name.len() == 0 || name.len() > 512 { return "" }
+    let max_d: u64 = if name.len() < 3 { 1 } else { 2 }
+    let best_d: u64 = max_d + 1
+    let best_s = ""
+    let found = false
+    let n_check = if candidates.len() < 512 { candidates.len() } else { 512 }
+    for i in 0..n_check {
+        let cand = candidates[i]
+        if cand == name || cand.len() == 0 { continue }
+        if abs_diff_u64(cand.len(), name.len()) > max_d { continue }
+        let d_opt = std.text.damerau_levenshtein(name, cand, max_d)
+        if d_opt is .Some(d) {
+            if d <= max_d {
+                if !found || d < best_d || (d == best_d && cand < best_s) {
+                    found = true
+                    best_d = d
+                    best_s = cand.clone()
+                }
+            }
+        }
+    }
+    if found { return "did you mean '${best_s}'?" }
+    ""
+}
+
+pub fn all_builtin_names() -> Vec<str> {
+    [
+        "len", "push", "pop", "insert", "remove", "contains", "keys", "values", "to_string", "type_of", "to_int", "to_float",
+        "get", "has", "split", "join", "trim", "upper", "lower", "replace", "starts_with", "ends_with", "repeat", "pad_left",
+        "pad_right", "chars", "lines", "parse_int", "parse_float", "reverse", "slice", "concat", "index_of", "zip", "enumerate",
+        "flatten", "unique", "min", "max", "sum", "first", "last", "fill", "sort_desc", "merge", "entries", "abs", "clamp",
+        "floor", "ceil", "round", "sqrt", "pow", "sin", "cos", "tan", "log", "format", "json_parse", "json_stringify",
+        "map", "filter", "reduce", "each", "any", "all", "find", "sort", "sort_by", "map_values", "group_by",
+    ]
+}
+
+pub fn all_method_names() -> Vec<str> {
+    all_builtin_names()
+}
+
+pub fn map_keys_hint(fs: [MapField], key: str) -> str {
+    let ks: Vec<str> = []
+    let n = if fs.len() < 512 { fs.len() } else { 512 }
+    for i in 0..n { ks.push(fs[i].key.clone()) }
+    did_you_mean_for(key, ks)
+}
+
+fn source_line_at(src: str, want: u64) -> Option<str> {
+    if want < 1 || src.len() == 0 { return .None }
+    let line_no: u64 = 1
+    let start: u64 = 0
+    while line_no < want && start < src.len() {
+        if src.byte(start) == 10 { line_no += 1 }
+        start += 1
+    }
+    if line_no != want || start >= src.len() { return .None }
+    let stop = start
+    while stop < src.len() && src.byte(stop) != 10 { stop += 1 }
+    while stop > start && src.byte(stop - 1) == 13 { stop -= 1 }
+    if !src.is_char_boundary(start) || !src.is_char_boundary(stop) { return .None }
+    .Some(src[start..stop].clone())
+}
+
+pub fn format_error_with_source(e: ScriptError, src: str) -> str {
+    let text = if src.len() > 0 { src } else { e.source_text }
+    let out: str = if e.file.len() > 0 { "${e.file}:${e.line}:${e.col}: ${e.msg}" } else { "line ${e.line}, col ${e.col}: ${e.msg}" }
+    if e.line >= 1 {
+        if source_line_at(text, e.line) is .Some(ltxt) {
+            let lstr = "$ltxt"
+            out.push("\n  ${e.line} | ${lstr}")
+            let spaces_n = e.line
+            let ln_digits = "${spaces_n}".len()
+            let col_back = if e.col > 1 { e.col - 1 } else { 0 }
+            let cap_n = lstr.len() + 2
+            let use_n = if col_back < cap_n { col_back } else { cap_n }
+            let total_sp = ln_digits + 5 + use_n
+            let pad = ""
+            for _ in 0..total_sp { pad.push(" ") }
+            out.push("\n${pad}^")
+        }
+    }
+    for i in 0..e.trace.len() {
+        let t = e.trace[i]
+        if t.file.len() > 0 {
+            out.push("\n  at ${t.name} (${t.file}:${t.line}:${t.col})")
+        } else {
+            out.push("\n  at ${t.name} (line ${t.line}, col ${t.col})")
+        }
+    }
+    if e.hint.len() > 0 { out.push("\n  ${e.hint}") }
+    out
+}

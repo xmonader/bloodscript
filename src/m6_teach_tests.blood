@@ -1,0 +1,54 @@
+namespace bloodscript
+
+fn teach_print_stub(mut h: u64, mut c: Call) {
+    let _ = h
+    let _ = c
+}
+
+test "m6 did you mean hints on variables functions map fields and methods" {
+    let e = Engine.create<u64>()
+    e.register("print", 1, teach_print_stub)
+
+    let src_v = "let apple = 1\nlet x = appel\n"
+    let ev = match try e.compile(src_v) { .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 }, .Err(se) => se }
+    assert ev.msg == "undefined variable 'appel'" && ev.line == 2 && ev.col == 9
+    assert ev.hint == "did you mean 'apple'?"
+    let pad_v = std.text.repeat(" ", 14)
+    let want_v = "line 2, col 9: undefined variable 'appel'\n  2 | let x = appel\n${pad_v}^\n  did you mean 'apple'?"
+    assert format_error_with_source(ev, src_v) == want_v
+
+    let ef = match try e.compile("pritn(1)") { .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 }, .Err(se) => se }
+    assert ef.msg == "unknown function 'pritn'" && ef.hint == "did you mean 'print'?"
+    let eb = match try e.compile("lne(1)") { .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 }, .Err(se) => se }
+    assert eb.hint == "did you mean 'len'?"
+
+    let em = match try run_plain("let m = #{ total: 10, name: \"x\" }\nm.totl") {
+        .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 },
+        .Err(se) => se,
+    }
+    assert em.msg == "missing key 'totl'" && em.hint == "did you mean 'total'?" && em.line == 2
+
+    let es = match try run_plain("let s = \"abc\"\ns.uppre()") {
+        .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 },
+        .Err(se) => se,
+    }
+    assert es.hint == "did you mean 'upper'?"
+
+    assert did_you_mean_for("zzzzzz", ["apple", "banana"]) == ""
+}
+
+test "m6 caret rendering for runtime errors and module sources" {
+    let e = Engine.create<u64>()
+    let src = "let a = 1\n1 / 0\n"
+    let s = e.compile(src)?
+    let h: u64 = 0
+    let err = match try e.run(s, mut h) { .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 }, .Err(se) => se }
+    let out = format_error_with_source(err, src)
+    assert out.contains("line 2, col 3: division by zero\n  2 | 1 / 0\n")
+    assert out.contains("\n        ^\n")
+
+    let sm = provide { ModuleLoader.MemMods } { e.compile_modules("import \"badmod\" as m\nm.boom()", "app/main.bs")? }
+    let errm = match try e.run(sm, mut h) { .Ok(_) => ScriptError { msg: "ok", line: 0, col: 0 }, .Err(se) => se }
+    let outm = format_error_with_source(errm, "")
+    assert outm.contains("badmod:2:7: division by zero") && outm.contains("  2 |     1 / 0")
+}
