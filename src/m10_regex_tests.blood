@@ -140,3 +140,30 @@ test "m10 regex compile memory bound covers hostile patterns" {
         assert used <= re_compile_mem_bound(p.len(), prog.insts.len())
     }
 }
+
+priv fn m10_match_alloc(pattern: str) -> u64 fails { ReSyntaxError, ReBudgetError } {
+    let text = re_decode("abc")
+    let found = re_search(re_compile(pattern, 100)?, text, 0, 1_000_000)?.found
+    let used: u64 = 0
+    if found is .Some(m) {
+        let before = std.perf.heap_bytes()
+        let _v = regex_match_val(text, m)
+        used = std.perf.heap_bytes() - before
+    }
+    used
+}
+
+/// Bytes allocated for an array of exactly `n` values.
+priv fn m10_vals(n: u64) -> u64 {
+    let before = std.perf.heap_bytes()
+    let v: Vec<Val> = Vec.with_capacity<Val>(n)
+    let used = std.perf.heap_bytes() - before
+    assert v.len() == 0
+    used
+}
+
+test "m10 regex groups arrays are allocated at exact capacity" {
+    let one = m10_match_alloc("(a)bc")?
+    assert m10_match_alloc("(a)(b)c")? - one == m10_vals(2) - m10_vals(1)
+    assert m10_match_alloc("(a)(b)(c)")? - one == m10_vals(3) - m10_vals(1)
+}
