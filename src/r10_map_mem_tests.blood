@@ -1,0 +1,259 @@
+namespace bloodscript
+
+// Deterministic real-vs-accounted heap tests using cumulative std.perf.heap_bytes() deltas.
+// Measuring allocations of `.clone()` isolates the live heap footprint of a compact copy of the value
+// without unrelated temporary churn (Vec growth reallocs during construction).
+
+fn r10_clone_heap(v: Val) -> u64 {
+    let h0 = std.perf.heap_bytes()
+    let c = v.clone()
+    let h1 = std.perf.heap_bytes()
+    let _ = c
+    if h1 >= h0 { h1 - h0 } else { 0 }
+}
+
+fn r10_map(n: u64, mode: u64) -> ScriptMap {
+    let m = ScriptMap.new()
+    for i in 0..n {
+        let k = if mode == 0 { i } else if mode == 1 { n - 1 - i } else { (i * 7919) % n }
+        m.set("key_${k}", Val.Int(k.to_i64()))
+    }
+    m
+}
+
+fn r10_reduced_map(n: u64, half: bool) -> ScriptMap {
+    let m = r10_map(n, 0)
+    let lim = if half { n / 2 } else { n }
+    for i in 0..lim { m.remove("key_${i}") }
+    m
+}
+
+fn r10_arr(n: u64, mode: u64) -> Val {
+    let a: Vec<Val> = []
+    for i in 0..n { a.push(Val.Int(i.to_i64())) }
+    if mode == 1 {
+        for i in 0..(n * 9 / 10) { let _ = a.pop() catch { std.NotFound {} => Val.Unit } }
+    }
+    if mode == 2 {
+        for i in 0..(n * 4 / 5) { let _ = a.remove(0) catch { std.NotFound {} => Val.Unit } }
+    }
+    Val.Arr(a)
+}
+
+fn r10_assert_map_ratio(label: str, m: ScriptMap) {
+    assert map_invariants_ok(m)
+    let v = Val.Obj(m.clone())
+    let vm = val_mem(v)
+    assert vm == val_mem(v.clone())
+    let real_b = r10_clone_heap(v)
+    // Real compact heap must not exceed accounted bytes by more than 20%.
+    // Before the fix maps were 160-195% of val_mem and emptied maps ~2575%.
+    assert real_b * 100 <= vm * 120
+}
+
+test "r10 map heap matches accounted across sizes and orders" {
+    let sizes: Vec<u64> = [0, 1, 17, 33, 200, 10000]
+    for n in sizes {
+        for mode in 0..3 {
+            r10_assert_map_ratio("map size/order", r10_map(n, mode))
+        }
+    }
+}
+
+test "r10 empty and small maps allocate nothing on the heap when empty" {
+    let h0 = std.perf.heap_bytes()
+    let em = ScriptMap.new()
+    let h1 = std.perf.heap_bytes()
+    assert h1 - h0 == 0
+    assert r10_clone_heap(Val.Obj(em.clone())) == 0
+    assert val_mem(Val.Obj(em.clone())) <= 128
+    // One-entry map is a single small leaf, no tree arena: real copy cost well below 2x accounted.
+    let m1 = r10_map(1, 0)
+    let vm1 = val_mem(Val.Obj(m1.clone()))
+    assert vm1 <= 512
+    assert r10_clone_heap(Val.Obj(m1)) <= vm1
+}
+
+test "r10 emptied and half-removed maps release nodes and compact on copy" {
+    let sizes: Vec<u64> = [33, 200, 1000, 10000]
+    for n in sizes {
+        let em = r10_reduced_map(n, false)
+        assert em.len() == 0
+        assert map_invariants_ok(em)
+        let vem = Val.Obj(em.clone())
+        assert val_mem(vem) <= 128
+        assert r10_clone_heap(vem) <= val_mem(vem)
+        let hm = r10_reduced_map(n, true)
+        assert hm.len() == n - n / 2
+        assert map_invariants_ok(hm)
+        r10_assert_map_ratio("half removed", hm)
+        assert hm.get("key_0") is .None
+        assert hm.get("key_${n - 1}") is .Some
+    }
+}
+
+test "r10 map invariants survive clone and randomized remove/insert churn" {
+    let m = r10_map(2000, 2)
+    let c = m.clone()
+    assert map_invariants_ok(c)
+    assert map_val_eq_test(m, c)
+    // Half-remove then re-fill from descending order, auditing bytes cache against formula via invariants.
+    let keys = m.keys()
+    for i in 0..(keys.len() / 2) {
+        m.remove(keys[i])
+        assert map_invariants_ok(m)
+    }
+    let c2 = m.clone()
+    assert map_invariants_ok(c2)
+    for i in 0..1500 {
+        m.set("extra_${i}", Val.Int(i.to_i64()))
+    }
+    assert map_invariants_ok(m)
+    assert map_invariants_ok(m.clone())
+}
+
+fn map_val_eq_test(a: ScriptMap, b: ScriptMap) -> bool {
+    if a.len() != b.len() { return false }
+    let ks = a.keys()
+    for k in ks {
+        if b.get(k) is .None { return false }
+    }
+    true
+}
+
+test "r10 array string closure heap ratios stay within array factor" {
+    for n in [100u64, 10000] {
+        for mode in 0..3 {
+            let v = r10_arr(n, mode)
+            let vm = val_mem(v)
+            let real_b = r10_clone_heap(v)
+            // Arrays allocate 72B Val slots vs 32B accounted payload: observed ~2.2x compact ratio.
+            assert real_b * 100 <= vm * 260
+        }
+    }
+    let strs = [Val.Text(""), Val.Text("a".repeat(23)), Val.Text("a".repeat(24)), Val.Text("ab".repeat(64)), Val.Text("abc".repeat(500))]
+    for s in strs {
+        let vm = val_mem(s)
+        assert r10_clone_heap(s) * 100 <= vm * 110
+    }
+    let c0 = Val.Func(FnValue { name: "f", fn_index: 1, captures: [], code_hash: 0 })
+    assert r10_clone_heap(c0) <= val_mem(c0)
+    let c1 = Val.Func(FnValue { name: "f", fn_index: 1, captures: [Val.Int(7), Val.Arr([Val.Int(1), Val.Int(2)])], code_hash: 0 })
+    assert r10_clone_heap(c1) * 100 <= val_mem(c1) * 220
+}
+
+test "r10 top-level variables and fns keep exact memory accounting" {
+    let src = """
+let state = #{ items: [1, 2, 3], name: "alpha" }
+let big = []
+for i in 0..300 { big.push(i) }
+fn fill(n) {
+    for i in 0..n { state.items.push(i) }
+    state.name = state.name + "!"
+}
+fn shrink() {
+    let _ = state.items.pop()
+}
+let total = 0
+for r in 0..20 {
+    fill(50)
+    shrink()
+    big = big.concat([r])
+}
+state.items.len() + big.len()
+"""
+    let e = Engine.create<Val>()
+    let sc = e.compile(src)?
+    let vm = Vm.create(Limits.default(), sc)
+    let out = vm.run(sc)
+    assert out is .Done
+    assert vm.recount_mem() == vm.memory_used()
+    if out is .Done(v) {
+        if v is .Int(n) { assert n == 1303 }
+    }
+    // A second VM on the same Script is independent and accounts identically.
+    let vm2 = Vm.create(Limits.default(), sc)
+    let out2 = vm2.run(sc)
+    assert out2 is .Done
+    assert vm2.recount_mem() == vm2.memory_used() && vm2.memory_used() == 0
+}
+
+test "r10 map memory accounting exact across caught errors" {
+    let l = Limits.default()
+    l.max_memory = 2_000_000
+    let e = Engine.create<Val>()
+    e.limits = l
+    let src = """
+let m = #{}
+let total = 0
+for round in 0..50 {
+    try {
+        for i in 0..60 {
+            m["k$${i % 40}"] = [i, round]
+        }
+        let z = 1 / 0
+    } catch (err) {
+        m["last_err"] = err.message
+        m["line"] = err.line
+    }
+}
+m.len() + total
+"""
+    let sc = e.compile(src)?
+    let vm = Vm.create(l, sc)
+    let out = vm.run(sc)
+    assert out is .Done
+    assert vm.recount_mem() == vm.memory_used()
+    if out is .Done(v) {
+        assert val_eq(v, Val.Int(42))
+    }
+}
+
+fn deep_maps_ok(v: Val, depth: u64) -> bool {
+    if depth > 64 { return false }
+    match v {
+        .Arr(xs) => {
+            for x in xs { if !deep_maps_ok(x, depth + 1) { return false } }
+            true
+        },
+        .Obj(m) => {
+            if !map_invariants_ok(m) { return false }
+            let vals = m.values()
+            for mv in vals { if !deep_maps_ok(mv, depth + 1) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+
+test "r10 map byte caches stay exact after mixed nested stores, methods and errors" {
+    let src = """
+let m = #{ sub: #{ arr: [0, 1, 2], n: 1 }, arr: [#{ x: 1 }, #{ x: 2 }] }
+let top_arr = []
+let i = 0
+while i < 600 {
+    m.sub.arr[i % 3] += i
+    m.sub["n"] = m.sub.n + 1
+    m["k$${i % 45}"] = #{ v: [i] }
+    m.arr[0].x = i
+    m.arr.push(#{ x: i })
+    if m.arr.len() > 30 { let _ = m.arr.pop() }
+    if i % 50 == 0 {
+        try { m.sub.missing_field.x = 1 } catch (e) { m.sub["caught"] = e.line }
+    }
+    top_arr.push(m.sub)
+    i += 1
+}
+#{ root: m, arr: top_arr }
+"""
+    let e = Engine.create<Val>()
+    let sc = e.compile(src)?
+    let vm = Vm.create(Limits.default(), sc)
+    let out = vm.run(sc)
+    assert out is .Done
+    assert vm.recount_mem() == vm.memory_used()
+    if out is .Done(v) {
+        assert deep_maps_ok(v, 0)
+        assert deep_maps_ok(v.clone(), 0)
+    }
+}

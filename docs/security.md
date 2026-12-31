@@ -45,9 +45,49 @@ code. `PLAN.md` records the trap-source audit and hardening decisions.
   hard ceiling 512 even if `max_value_depth` is raised higher). Native `c.err` error messages larger
   than `max_string_len` become non-catchable limit errors rather than unbounded error maps. Uncaught
   `throw` messages are formatted through `val_to_string_limited` with the configured string cap.
-- Map keys are strings stored in a **hash-free B+ tree** (`ScriptMap`: leaf capacity 32, `O(log n)` search,
-  bounded leaf shifts of at most 32 entries on insert/remove, always iterated in sorted key order). No
+- Map keys are strings stored hash-free in `ScriptMap`: a single sorted `Vec` leaf for 0..32 entries
+  (`Small`, empty map allocates nothing) and a B+ tree above 32 entries (`Tree`, leaf capacity 32, compacted
+  arena with no free-list slots retained after removal, ascending-edge split 28/5). Lookup, insert and remove
+  are `O(log n)` with bounded shifts of at most 32 entries per leaf, always iterated in sorted key order. No
   hashing is used on script map keys, so hash-flooding from untrusted keys is impossible by construction.
+
+### Real heap vs accounted bytes and how to size `max_memory`
+
+`val_mem` (and therefore `max_memory`) is a **budgeted byte count**, not an exact RSS measurement: scalars
+account `32` bytes, array elements account `val_mem` of the element, strings account `32 + byte_len` and
+maps cache a byte count `map_val_mem` (`Small`: `64 + 96*n (+16)` plus per-entry string-heap and value
+payload cost; `Tree`: cached node buffers, separator keys and leaf entries, updated incrementally and in
+`O(1)` to read). Incremental caches are exact: `vm.recount_mem()` equals `vm.memory_used()` and matches
+independent recomputation after stores, clones, method calls and caught errors.
+
+Real heap measured deterministically with `std.perf.heap_bytes()` deltas of `.clone()` (compact copy heap):
+
+| Value kind | Real compact heap / `val_mem` |
+|---|---:|
+| Empty map (`#{}`) | `0` bytes allocated (`val_mem` 64) |
+| Maps of 1, 17, 33, 200, 10,000 entries (asc, desc, permuted) | **0.50x – 0.92x** |
+| Emptied maps (after 33–10,000 entries removed) and half-removed maps copied | `0` bytes (empty) / **0.86x** (half) |
+| Arrays of ints (incl. after many `pop` or `remove(0)`, then copied) | **2.02x – 2.24x** |
+| Strings | `0x` (<= 23 B SSO), **0.57x – 1.03x** (longer) |
+| Closures (captures) | **0x** (none) to **1.80x** |
+
+End-to-end peak process RSS measured with `--max-memory 67108864` (64 MiB) and loops retaining values
+(process baseline RSS and allocator metadata included), before vs after round-10 map fix:
+
+| Workload | Before RSS (factor of 64 MiB) | After RSS (factor of 64 MiB) |
+|---|---:|---:|
+| 200-key map emptied then copied in a loop | 1,803 MiB (28.2x) | **93 MiB (1.45x)** |
+| Empty map `#{}` pushed in a loop | 539 MiB (8.4x) | **93 MiB (1.45x)** |
+| 1-key map `#{x:1}` pushed in a loop | 513 MiB (8.0x) | **174 MiB (2.72x)** |
+| 17-key / 33-key map pushed in a loop | 146 / 140 MiB (2.3x / 2.2x) | **66 / 61 MiB (1.03x / 0.95x)** |
+| One map growing in ascending key order | 385 MiB (6.0x) | **167 MiB (2.61x)** |
+| One map growing in descending key order | 198 MiB (3.1x) | **93 MiB (1.45x)** |
+| Arrays of ints / small arrays / short strings pushed in a loop | 165 / 179 / 157 MiB (2.6x / 2.8x / 2.4x) | **165 / 179 / 157 MiB (2.58x / 2.80x / 2.45x)** |
+
+Worst factor observed is **about 2.8x** of the accounted budget in process RSS (driven by 72-byte `Val`
+slots vs 32-byte scalar accounting plus allocator overhead; map and array loops now land in the same
+band). To cap process RSS near `R` for untrusted scripts, set `max_memory` to about **`R / 3`** (e.g.
+`max_memory = 64 MiB` for a ~200 MiB RSS ceiling), plus keep per-script native overhead in mind.
 
 ### 4. Scripts cannot trap the host through arithmetic, indexing or UTF-8
 
@@ -125,7 +165,7 @@ are designed for untrusted scripts:
 | `Limits` field | Library default | Hard ceiling / notes | Guidance for untrusted code |
 |---|---|---|---|
 | `max_steps` | 1,000,000 | `u64` budget, includes copy/place/builtin size steps | Keep 1M for request handlers (~tens of ms typical); lower to 100k–300k for tight latency. VM instructions count steps; host native time does not. |
-| `max_memory` | 64 MiB | Live `val_mem` byte budget | Lower to 4–16 MiB for small rule scripts. Note large input arrays copied by value charge memory and steps. |
+| `max_memory` | 64 MiB | Live `val_mem` byte budget (real RSS can reach ~2.8x budget; see sizing above) | Lower to 4–16 MiB for small rule scripts. Budget ~3x `max_memory` for process RSS. |
 | `max_call_depth` | 128 | VM frames (incl. HOF and callback frames) | 32–64 for simple scripts. |
 | `max_parse_depth` | 256 | Hard cap 512 (also bounds AST node heights) | Keep default 128–256. |
 | `max_string_len` | 1 MiB | Bytes per string, including error messages and displays | 16–64 KiB for short configs. |

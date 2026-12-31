@@ -101,10 +101,15 @@ test "pure natives and argument helpers" {
 ### Map values and the `ScriptMap` API (round 9 change)
 
 What changed for embedders: `bloodscript.Val.Obj` now carries `bloodscript.ScriptMap` instead of
-`Vec<MapField>`. Maps are stored in a **hash-free B+ tree** (leaf capacity 32 entries, flat node arena with
-node-index links and a free list for reuse) rather than a sorted `Vec<MapField>`: lookup, `m[k] = v`,
-`m[k] += 1`, insert and remove take `O(log n)` comparisons and bounded leaf moves (`<= 32` entries per
-shift), never `O(n)` shifts, and still use **no hashing** (hash flooding from untrusted keys remains
+`Vec<MapField>`. Maps are stored **hash-free** (layout refined in round 10): maps of 0..32 entries use `ScriptMap.Small`
+(a single sorted `Vec<MapField>`; an empty map allocates **zero** heap and `Small` stores no arena), and
+maps above 32 entries use `ScriptMap.Tree` (a **hash-free B+ tree**, leaf capacity 32, flat node arena
+compacted on removal so no free-list nodes are retained or copied, ascending-edge split bias 28/5 so
+sequential keys keep non-root leaves >= 87% full, and an incrementally maintained cached byte size).
+`ScriptMap` itself is a `pub enum` with private-field `SmallMap`/`MapTree` payloads; construct and inspect
+it through the API below, never by matching fields. Lookup, `m[k] = v`, `m[k] += 1`, insert and remove
+take `O(log n)` comparisons and bounded leaf moves (`<= 32` entries per shift), never `O(n)` shifts, and
+still use **no hashing** (hash flooding from untrusted keys remains
 impossible). Iteration order is still strictly sorted by key, and copying, equality, display and
 `keys()`/`values()`/`entries()` materialization remain linear in entry count (and are charged linearly).
 `MapField { key, val }` is unchanged and `Engine.set_const` still uses sorted `Vec<MapField>` internally.
@@ -121,6 +126,9 @@ Public `ScriptMap` API (`bloodscript` package):
 - Iterate in sorted key order: `m.keys() -> Vec<str>`, `m.values() -> Vec<Val>`,
   `m.entries() -> Vec<MapField>` (each returns a fresh snapshot, so mutating it does not change `m`), or
   simply `for k in m.keys() { ... }` / `for f in m.entries() { ... }`.
+- Memory accounting: `bloodscript.map_val_mem(m) -> u64` is the exact `val_mem` byte budget contribution
+  of the map (`O(1)` cached read, or `<= 32`-entry sum for `Small`), covering leaf/node buffer overhead
+  rather than just logical element bytes. `.clone()` is structural and compact (no free nodes).
 - From natives: `call.map(i)` still returns `Option<Vec<MapField>>` (`m.entries()` snapshot); use
   `call.script_map(i)` to get `Option<ScriptMap>` (a map copy) when building or updating maps without
   re-parsing. Construct script maps for `call.ret` with `Val.Obj(m)`. `Map<str, T>` `FromVal`/`IntoVal`

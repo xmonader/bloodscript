@@ -105,7 +105,7 @@ fn find_old_opt(model: [MapField], key: str) -> Option<Val> {
     .None
 }
 
-test "m8 ScriptMap 100k entries and arena free-list reuse bound" {
+test "m8 ScriptMap 100k entries and arena compaction bound" {
     let m = ScriptMap.new()
     // Ascending 100k inserts, verify len, sorted keys sample and invariants.
     for i in 0..100_000 {
@@ -143,10 +143,9 @@ test "m8 ScriptMap 100k entries and arena free-list reuse bound" {
             let _ = churn.remove("key_${(i * 7919) % 5000}")
         }
         assert churn.len() == 0 && map_invariants_ok(churn)
-        if round == 0 { nodes_after_first = churn.nodes.len() }
+        if round == 0 { nodes_after_first = map_arena_slots(churn) }
     }
-    assert nodes_after_first > 0
-    assert churn.nodes.len() <= nodes_after_first + 4
-    // Free list holds the drained nodes ready for reuse; arena node array itself stayed flat.
-    assert churn.free.len() > 0
+    // After draining all entries map returns to Small (zero arena slots); cycles do not retain free nodes.
+    assert nodes_after_first == 0
+    assert map_arena_slots(churn) == 0
 }

@@ -1,34 +1,114 @@
 namespace bloodscript
 
-// Sorted map backed by a flat-arena B+ tree. No hashing: hash flooding is impossible by construction.
-// Leaf nodes hold up to BT_MAX (32) sorted unique MapField entries; internal nodes hold up to
-// BT_MAX_CHILD (32) child node indices and BT_MAX_CHILD - 1 separator keys (min key of right subtree).
-// Node indices are u64 positions in `nodes`; freed nodes are cleared and reused through `free`.
-// Leaves at non-root positions keep >= BT_MIN (16) entries (or >= 16 children for internal nodes).
-// Iteration order is strictly sorted by key. Logical val_mem formula is unchanged (base 64 plus
-// val_mem(value) + key.len() + 24 per entry), so cached slot byte deltas stay exact.
+// Sorted script map with two compact hash-free forms:
+// - Small: a single sorted Vec<MapField> (0..SMALL_MAP_MAX entries) plus cached byte count. Empty allocates nothing.
+// - Tree: a B+ tree in a compacted node arena (no free-list slots; removed nodes are merged/borrowed then
+//   compacted out at the end of remove), parent links, ascending-biased leaf splits (left 28 of 33 on append)
+//   and cached byte count covering node/item buffer lengths (len-based so structural clone stays exact),
+//   separator/min keys and entry values.
 
-const BT_MAX_LEAF: u64 = 32
-const BT_MIN: u64 = 16
-const BT_MAX_CHILD: u64 = 32
-const BT_MAX_HOPS: u64 = 64
+const SMALL_MAP_MAX: u64 = 32
+const BT_LEAF_MAX: u64 = 32
+const BT_LEAF_MIN_OCC: u64 = 8
+const BT_INT_MAX_CHILD: u64 = 32
+const BT_INT_MIN_CHILD: u64 = 16
+const MAP_VAL_BASE: u64 = 64
+const MAP_VEC_HDR: u64 = 16
+const MAP_NO_NODE: u64 = std.u64.MAX
+const MAP_SEQ_SPLIT_LEFT: u64 = 28
+const MAP_MAX_HOPS: u64 = 64
+
+pub struct SmallMap {
+    items: Vec<MapField>,
+    bytes: u64,
+}
 
 struct BNode {
     items: Vec<MapField>,
     children: Vec<u64>,
+    parent: u64,
     count: u64,
     min_key: str,
+    tracked: u64,
 }
 
-pub struct ScriptMap {
+pub struct MapTree {
     nodes: Vec<BNode>,
     root: u64,
-    free: Vec<u64>,
     count: u64,
+    bytes: u64,
 }
 
-fn bt_sat_add(a: u64, b: u64) -> u64 {
+pub enum ScriptMap {
+    Small(SmallMap),
+    Tree(MapTree),
+}
+
+fn sm_sat_add(a: u64, b: u64) -> u64 {
     a.checked_add(b) catch { std.Overflow {} => return 18_446_744_073_709_551_615 }
+}
+
+fn sm_sub_cost(cur: u64, sub: u64) -> u64 {
+    if sub >= cur { 0 } else { cur - sub }
+}
+
+fn delta_add_u64(current: u64, old_v: u64, new_v: u64) -> u64 {
+    if new_v >= old_v { sm_sat_add(current, new_v - old_v) } else { sm_sub_cost(current, old_v - new_v) }
+}
+
+@inline
+fn vec_buf_cost(n: u64, stride: u64) -> u64 {
+    if n == 0 { return 0 }
+    let bytes = n.checked_mul(stride) catch { std.Overflow {} => return 4_000_000_000_000_000_000 }
+    sm_sat_add(bytes, MAP_VEC_HDR)
+}
+
+@inline
+fn str_heap_cost(n: u64) -> u64 {
+    if n <= 23 { 0 } else { n + 40 }
+}
+
+@inline
+fn val_extra_cost(v: Val) -> u64 {
+    val_mem(v)
+}
+
+@inline
+fn entry_leaf_cost(key: str, v: Val) -> u64 {
+    sm_sat_add(str_heap_cost(key.len()), val_extra_cost(v))
+}
+
+fn node_inner_cost(items: [MapField], ch_len: u64, min_key_len: u64) -> u64 {
+    let mut_c = sm_sat_add(sm_sat_add(vec_buf_cost(items.len(), std.mem.size_of<MapField>()), vec_buf_cost(ch_len, 8)), str_heap_cost(min_key_len))
+    if ch_len > 0 {
+        for i in 0..items.len() {
+            if i < items.len() { mut_c = sm_sat_add(mut_c, str_heap_cost(items[i].key.len())) }
+        }
+    }
+    mut_c
+}
+
+fn small_map_calc(items: [MapField]) -> u64 {
+    let mut_t = sm_sat_add(MAP_VAL_BASE, vec_buf_cost(items.len(), std.mem.size_of<MapField>()))
+    for mf in items { mut_t = sm_sat_add(mut_t, entry_leaf_cost(mf.key, mf.val)) }
+    mut_t
+}
+
+fn small_wrap(move items: Vec<MapField>) -> SmallMap {
+    let b = small_map_calc(items.view_of())
+    SmallMap { items: items, bytes: b }
+}
+
+fn empty_small() -> ScriptMap {
+    ScriptMap.Small(SmallMap { items: [], bytes: MAP_VAL_BASE })
+}
+
+@inline
+pub fn map_val_mem(m: ScriptMap) -> u64 {
+    match m {
+        .Small(sm) => sm.bytes,
+        .Tree(t) => t.bytes,
+    }
 }
 
 fn bt_empty_field() -> MapField {
@@ -36,18 +116,16 @@ fn bt_empty_field() -> MapField {
 }
 
 fn bt_bt_node() -> BNode {
-    BNode { items: [], children: [], count: 0, min_key: "" }
+    BNode { items: [], children: [], parent: MAP_NO_NODE, count: 0, min_key: "", tracked: 0 }
 }
 
 pub fn ScriptMap.new() -> ScriptMap {
-    ScriptMap { nodes: [bt_bt_node()], root: 0, free: [], count: 0 }
+    empty_small()
 }
 
 pub fn map_of(fields: [MapField]) -> ScriptMap {
     let m = ScriptMap.new()
-    for f in fields {
-        let _ = m.insert(f.key, f.val.clone())
-    }
+    for f in fields { m.set(f.key, f.val.clone()) }
     m
 }
 
@@ -56,63 +134,186 @@ pub fn ScriptMap.of(fields: [MapField]) -> ScriptMap {
 }
 
 pub fn ScriptMap.len(m: ScriptMap) -> u64 {
-    m.count
+    match m {
+        .Small(sm) => sm.items.len(),
+        .Tree(t) => t.count,
+    }
 }
 
 pub fn ScriptMap.is_empty(m: ScriptMap) -> bool {
-    m.count == 0
+    m.len() == 0
 }
 
-@inline
+pub fn ScriptMap.is_small(m: ScriptMap) -> bool {
+    match m { .Small(_) => true, .Tree(_) => false }
+}
+
+
+
+
+
+
+
+pub fn ScriptMap.get(m: ScriptMap, key: str) -> Option<Val> {
+    match m {
+        .Small(sm) => map_get_cloned(sm.items.view_of(), key),
+        .Tree(t) => {
+            let (lni, pos, found) = bt_lookup_t(t, key)
+            if found && lni < t.nodes.len() && pos < t.nodes[lni].items.len() {
+                return .Some(t.nodes[lni].items[pos].val.clone())
+            }
+            .None
+        },
+    }
+}
+
+pub fn ScriptMap.contains(m: ScriptMap, key: str) -> bool {
+    match m {
+        .Small(sm) => map_search(sm.items.view_of(), key).1,
+        .Tree(t) => {
+            let (_, _, found) = bt_lookup_t(t, key)
+            found
+        },
+    }
+}
+
+pub fn ScriptMap.keys(m: ScriptMap) -> Vec<str> {
+    let out: Vec<str> = []
+    match m {
+        .Small(sm) => { for i in 0..sm.items.len() { if i < sm.items.len() { out.push(sm.items[i].key.clone()) } } },
+        .Tree(t) => {
+            let leaves = bt_leaf_list_t(t)
+            for lni in leaves {
+                if lni < t.nodes.len() {
+                    for i in 0..t.nodes[lni].items.len() {
+                        if i < t.nodes[lni].items.len() { out.push(t.nodes[lni].items[i].key.clone()) }
+                    }
+                }
+            }
+        },
+    }
+    out
+}
+
+pub fn ScriptMap.values(m: ScriptMap) -> Vec<Val> {
+    let out: Vec<Val> = []
+    match m {
+        .Small(sm) => { for i in 0..sm.items.len() { if i < sm.items.len() { out.push(sm.items[i].val.clone()) } } },
+        .Tree(t) => {
+            let leaves = bt_leaf_list_t(t)
+            for lni in leaves {
+                if lni < t.nodes.len() {
+                    for i in 0..t.nodes[lni].items.len() {
+                        if i < t.nodes[lni].items.len() { out.push(t.nodes[lni].items[i].val.clone()) }
+                    }
+                }
+            }
+        },
+    }
+    out
+}
+
+pub fn ScriptMap.entries(m: ScriptMap) -> Vec<MapField> {
+    let out: Vec<MapField> = []
+    match m {
+        .Small(sm) => {
+            for mf in sm.items { out.push(MapField { key: mf.key.clone(), val: mf.val.clone() }) }
+        },
+        .Tree(t) => {
+            let leaves = bt_leaf_list_t(t)
+            for lni in leaves {
+                if lni >= t.nodes.len() { continue }
+                let n_it = t.nodes[lni].items.len()
+                for i in 0..n_it {
+                    if i < t.nodes[lni].items.len() {
+                        out.push(MapField { key: t.nodes[lni].items[i].key.clone(), val: t.nodes[lni].items[i].val.clone() })
+                    }
+                }
+            }
+        },
+    }
+    out
+}
+
+// Extract all entries as (values, key Strings) in sorted order, moving values without cloning them.
+// Used by HOF map methods that take ownership of input values.
+pub fn map_take_all_entries(move m: ScriptMap) -> (Vec<Val>, Vec<Val>) {
+    let vals: Vec<Val> = []
+    let keys: Vec<Val> = []
+    match move m {
+        .Small(sm) => {
+            let sm = sm
+            for i in 0..sm.items.len() {
+                if i < sm.items.len() {
+                    let v = std.mem.replace(mut sm.items[i].val, Val.Unit)
+                    vals.push(v)
+                    keys.push(Val.Text(sm.items[i].key.clone()))
+                }
+            }
+        },
+        .Tree(t) => {
+            let leaves = bt_leaf_list_t(t)
+            for lni in leaves {
+                if lni >= t.nodes.len() { continue }
+                let n_it = t.nodes[lni].items.len()
+                for i in 0..n_it {
+                    if i < t.nodes[lni].items.len() {
+                        let v = std.mem.replace(mut t.nodes[lni].items[i].val, Val.Unit)
+                        vals.push(v)
+                        keys.push(Val.Text(t.nodes[lni].items[i].key.clone()))
+                    }
+                }
+            }
+        },
+    }
+    (vals, keys)
+}
+
 fn bt_leaf_pos(items: [MapField], key: str) -> (u64, bool) {
     let lo: u64 = 0
     let hi: u64 = items.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
+    let mut_lo = lo
+    let mut_hi = hi
+    while mut_lo < mut_hi {
+        let mid = mut_lo + (mut_hi - mut_lo) / 2
         if mid >= items.len() { break }
-        if items[mid].key < key {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
+        if items[mid].key < key { mut_lo = mid + 1 } else { mut_hi = mid }
     }
-    if lo < items.len() && items[lo].key == key { return (lo, true) }
-    (lo, false)
+    if mut_lo < items.len() && items[mut_lo].key == key { return (mut_lo, true) }
+    (mut_lo, false)
 }
 
 @inline
-fn bt_child_slot(m: ScriptMap, ni: u64, key: str) -> u64 {
-    if ni >= m.nodes.len() { return 0 }
-    let items = m.nodes[ni].items.view_of()
+fn bt_child_slot_t(t: MapTree, ni: u64, key: str) -> u64 {
+    if ni >= t.nodes.len() { return 0 }
+    let items = t.nodes[ni].items.view_of()
     let lo: u64 = 0
     let hi: u64 = items.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if items[mid].key <= key {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
+    let mut_lo = lo
+    let mut_hi = hi
+    while mut_lo < mut_hi {
+        let mid = mut_lo + (mut_hi - mut_lo) / 2
+        if items[mid].key <= key { mut_lo = mid + 1 } else { mut_hi = mid }
     }
-    lo
+    mut_lo
 }
 
 @inline
-pub fn bt_lookup(m: ScriptMap, key: str) -> (u64, u64, bool) {
-    let ni = m.root
-    let hops: u64 = 0
-    while hops < BT_MAX_HOPS && ni < m.nodes.len() {
-        hops += 1
-        if m.nodes[ni].children.len() == 0 {
-            let (p, f) = bt_leaf_pos(m.nodes[ni].items.view_of(), key)
-            return (ni, p, f)
+pub fn bt_lookup_t(t: MapTree, key: str) -> (u64, u64, bool) {
+    let mut_ni = t.root
+    let mut_hops: u64 = 0
+    while mut_hops < MAP_MAX_HOPS && mut_ni < t.nodes.len() {
+        mut_hops += 1
+        if t.nodes[mut_ni].children.len() == 0 {
+            let (p, f) = bt_leaf_pos(t.nodes[mut_ni].items.view_of(), key)
+            return (mut_ni, p, f)
         }
-        let nch = m.nodes[ni].children.len()
-        let c = bt_child_slot(m, ni, key)
+        let nch = t.nodes[mut_ni].children.len()
+        let c = bt_child_slot_t(t, mut_ni, key)
         if c >= nch || nch == 0 { break }
-        ni = m.nodes[ni].children[c]
+        mut_ni = t.nodes[mut_ni].children[c]
     }
-    (m.root, 0, false)
+    (t.root, 0, false)
 }
 
 struct BtFind {
@@ -123,432 +324,519 @@ struct BtFind {
     cslot: Vec<u64>,
 }
 
-fn bt_find(m: ScriptMap, key: str) -> BtFind {
-    let ni = m.root
+fn bt_find_t(t: MapTree, key: str) -> BtFind {
+    let mut_ni = t.root
     let path: Vec<u64> = []
     let cslot: Vec<u64> = []
-    let hops: u64 = 0
-    while hops < BT_MAX_HOPS && ni < m.nodes.len() {
-        hops += 1
-        if m.nodes[ni].children.len() == 0 {
-            let (p, f) = bt_leaf_pos(m.nodes[ni].items.view_of(), key)
-            return BtFind { leaf: ni, pos: p, found: f, path: path, cslot: cslot }
+    let mut_hops: u64 = 0
+    while mut_hops < MAP_MAX_HOPS && mut_ni < t.nodes.len() {
+        mut_hops += 1
+        if t.nodes[mut_ni].children.len() == 0 {
+            let (p, f) = bt_leaf_pos(t.nodes[mut_ni].items.view_of(), key)
+            return BtFind { leaf: mut_ni, pos: p, found: f, path: path, cslot: cslot }
         }
-        let c = bt_child_slot(m, ni, key)
-        let nch = m.nodes[ni].children.len()
+        let c = bt_child_slot_t(t, mut_ni, key)
+        let nch = t.nodes[mut_ni].children.len()
         if nch == 0 || c >= nch { break }
-        path.push(ni)
+        path.push(mut_ni)
         cslot.push(c)
-        ni = m.nodes[ni].children[c]
+        mut_ni = t.nodes[mut_ni].children[c]
     }
-    BtFind { leaf: m.root, pos: 0, found: false, path: [], cslot: [] }
+    BtFind { leaf: t.root, pos: 0, found: false, path: [], cslot: [] }
 }
 
-fn bt_alloc_node(mut m: ScriptMap) -> u64 {
-    while m.free.len() > 0 {
-        let ni = m.free.pop() catch { std.NotFound {} => break }
-        if ni < m.nodes.len() {
-            m.nodes[ni].items.clear()
-            m.nodes[ni].children.clear()
-            m.nodes[ni].count = 0
-            m.nodes[ni].min_key = ""
-            return ni
-        }
-    }
-    let idx = m.nodes.len()
-    m.nodes.push(bt_bt_node())
-    idx
-}
-
-fn bt_free_node(mut m: ScriptMap, ni: u64) {
-    if ni >= m.nodes.len() || ni == m.root { return }
-    m.nodes[ni].items.clear()
-    m.nodes[ni].children.clear()
-    m.nodes[ni].count = 0
-    m.nodes[ni].min_key = ""
-    m.free.push(ni)
-}
-
-fn bt_refresh_node(mut m: ScriptMap, ni: u64) {
-    if ni >= m.nodes.len() { return }
-    let nch = m.nodes[ni].children.len()
-    if nch == 0 {
-        m.nodes[ni].count = m.nodes[ni].items.len()
-        if m.nodes[ni].items.len() > 0 {
-            m.nodes[ni].min_key = m.nodes[ni].items[0].key.clone()
+fn bt_leaf_list_t(t: MapTree) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [t.root]
+    let max_pops = t.nodes.len() + 1
+    let mut_pops: u64 = 0
+    while stack.len() > 0 && mut_pops < max_pops {
+        mut_pops += 1
+        let ni = stack.pop() catch { std.NotFound {} => break }
+        if ni >= t.nodes.len() { continue }
+        let nch = t.nodes[ni].children.len()
+        if nch == 0 {
+            if t.nodes[ni].items.len() > 0 { out.push(ni) }
         } else {
-            m.nodes[ni].min_key = ""
-        }
-        return
-    }
-    let want_sep = nch - 1
-    while m.nodes[ni].items.len() < want_sep {
-        m.nodes[ni].items.push(bt_empty_field())
-    }
-    if m.nodes[ni].items.len() > want_sep {
-        m.nodes[ni].items.truncate(want_sep)
-    }
-    let tot: u64 = 0
-    let first_key: str = ""
-    for j in 0..nch {
-        if j >= m.nodes[ni].children.len() { break }
-        let cj = m.nodes[ni].children[j]
-        if cj < m.nodes.len() {
-            tot = bt_sat_add(tot, m.nodes[cj].count)
-            let ck = m.nodes[cj].min_key.clone()
-            if j == 0 {
-                first_key = ck
-            } else if j - 1 < m.nodes[ni].items.len() {
-                m.nodes[ni].items[j - 1].key = ck
+            let mut_k = nch
+            while mut_k > 0 {
+                mut_k -= 1
+                if mut_k < t.nodes[ni].children.len() { stack.push(t.nodes[ni].children[mut_k]) }
             }
         }
     }
-    m.nodes[ni].count = tot
-    m.nodes[ni].min_key = first_key
-}
-
-fn bt_split_node(mut m: ScriptMap, ni: u64) -> u64 {
-    if ni >= m.nodes.len() { return std.u64.MAX }
-    let is_leaf = m.nodes[ni].children.len() == 0
-    if is_leaf {
-        let n = m.nodes[ni].items.len()
-        if n <= BT_MAX_LEAF { return std.u64.MAX }
-        let rni = bt_alloc_node(mut m)
-        let all_items = std.mem.replace(mut m.nodes[ni].items, [])
-        let total = all_items.len()
-        let mid = total / 2
-        let ritems: Vec<MapField> = []
-        let j = mid
-        while j < total {
-            if j < all_items.len() { ritems.push(std.mem.replace(mut all_items[j], bt_empty_field())) }
-            j += 1
-        }
-        all_items.truncate(mid)
-        m.nodes[ni].items = all_items
-        m.nodes[rni].items = ritems
-        bt_refresh_node(mut m, ni)
-        bt_refresh_node(mut m, rni)
-        return rni
-    }
-    let nch = m.nodes[ni].children.len()
-    if nch <= BT_MAX_CHILD { return std.u64.MAX }
-    let rni = bt_alloc_node(mut m)
-    let ch = std.mem.replace(mut m.nodes[ni].children, [])
-    let total = ch.len()
-    let mid = total / 2
-    let rch: Vec<u64> = []
-    let j = mid
-    while j < total {
-        if j < ch.len() { rch.push(ch[j]) }
-        j += 1
-    }
-    ch.truncate(mid)
-    m.nodes[ni].children = ch
-    m.nodes[rni].children = rch
-    bt_refresh_node(mut m, ni)
-    bt_refresh_node(mut m, rni)
-    rni
+    out
 }
 
 fn bt_vec_insert_field(mut a: Vec<MapField>, pos: u64, move entry: MapField) {
-
     let old_n = a.len()
     let at = if pos > old_n { old_n } else { pos }
     a.push(bt_empty_field())
     let carry = entry
-    let k = at
-    while k <= old_n {
-        if k >= a.len() { break }
-        carry = std.mem.replace(mut a[k], carry)
-        k += 1
+    let mut_k = at
+    let mut_c = carry
+    while mut_k <= old_n {
+        if mut_k >= a.len() { break }
+        mut_c = std.mem.replace(mut a[mut_k], mut_c)
+        mut_k += 1
     }
-    let _ = carry
 }
 
 fn bt_vec_insert_u64(mut a: Vec<u64>, pos: u64, item: u64) {
-
     let old_n = a.len()
     let at = if pos > old_n { old_n } else { pos }
     a.push(0)
-    let carry = item
-    let k = at
-    while k <= old_n {
-        if k >= a.len() { break }
-        carry = std.mem.replace(mut a[k], carry)
-        k += 1
+    let mut_c = item
+    let mut_k = at
+    while mut_k <= old_n {
+        if mut_k >= a.len() { break }
+        mut_c = std.mem.replace(mut a[mut_k], mut_c)
+        mut_k += 1
     }
 }
 
-pub fn ScriptMap.insert(mut m: ScriptMap, key: str, move val: Val) -> Option<Val> {
-    let f = bt_find(m, key)
-    if f.leaf >= m.nodes.len() { return .None }
-    if f.found {
-        if f.pos >= m.nodes[f.leaf].items.len() { return .None }
-        let old = std.mem.replace(mut m.nodes[f.leaf].items[f.pos].val, val)
-        return .Some(old)
+fn bt_alloc_node(mut t: MapTree) -> u64 {
+    let before_b = vec_buf_cost(t.nodes.len(), std.mem.size_of<BNode>())
+    t.nodes.push(bt_bt_node())
+    let after_b = vec_buf_cost(t.nodes.len(), std.mem.size_of<BNode>())
+    t.bytes = delta_add_u64(t.bytes, before_b, after_b)
+    t.nodes.len() - 1
+}
+
+fn sync_node_bufs(mut t: MapTree, ni: u64) {
+    if ni >= t.nodes.len() { return }
+    let nc = node_inner_cost(t.nodes[ni].items.view_of(), t.nodes[ni].children.len(), t.nodes[ni].min_key.len())
+    let old = t.nodes[ni].tracked
+    t.bytes = delta_add_u64(t.bytes, old, nc)
+    t.nodes[ni].tracked = nc
+}
+
+fn bt_refresh_node(mut t: MapTree, ni: u64) {
+    if ni >= t.nodes.len() { return }
+    let nch = t.nodes[ni].children.len()
+    if nch == 0 {
+        t.nodes[ni].count = t.nodes[ni].items.len()
+        if t.nodes[ni].items.len() > 0 {
+            t.nodes[ni].min_key = t.nodes[ni].items[0].key.clone()
+        } else {
+            t.nodes[ni].min_key = ""
+        }
+        sync_node_bufs(mut t, ni)
+        return
     }
-    if f.pos > m.nodes[f.leaf].items.len() { return .None }
-    bt_vec_insert_field(mut m.nodes[f.leaf].items, f.pos, MapField { key: key.clone(), val: val })
-    let cur_right = bt_split_node(mut m, f.leaf)
-    bt_refresh_node(mut m, f.leaf)
+    let want_sep = nch - 1
+    while t.nodes[ni].items.len() < want_sep {
+        t.nodes[ni].items.push(bt_empty_field())
+    }
+    if t.nodes[ni].items.len() > want_sep {
+        t.nodes[ni].items.truncate(want_sep)
+    }
+    let tot: u64 = 0
+    let first_key: str = ""
+    for j in 0..nch {
+        if j >= t.nodes[ni].children.len() { break }
+        let cj = t.nodes[ni].children[j]
+        if cj < t.nodes.len() {
+            t.nodes[cj].parent = ni
+            tot = sm_sat_add(tot, t.nodes[cj].count)
+            let ck = t.nodes[cj].min_key.clone()
+            if j == 0 {
+                first_key = ck
+            } else if j - 1 < t.nodes[ni].items.len() {
+                t.nodes[ni].items[j - 1].key = ck
+            }
+        }
+    }
+    t.nodes[ni].count = tot
+    t.nodes[ni].min_key = first_key
+    sync_node_bufs(mut t, ni)
+}
+
+fn bt_split_leaf(mut t: MapTree, ni: u64, left_hint: u64) -> u64 {
+    if ni >= t.nodes.len() { return MAP_NO_NODE }
+    let n = t.nodes[ni].items.len()
+    if n <= BT_LEAF_MAX { return MAP_NO_NODE }
+    let mid = if left_hint > 0 { left_hint } else { n / 2 }
+    let rni = bt_alloc_node(mut t)
+    let all_items = std.mem.replace(mut t.nodes[ni].items, [])
+    let total = all_items.len()
+    let ritems: Vec<MapField> = []
+    let mut_j = mid
+    while mut_j < total {
+        if mut_j < all_items.len() { ritems.push(std.mem.replace(mut all_items[mut_j], bt_empty_field())) }
+        mut_j += 1
+    }
+    all_items.truncate(mid)
+    t.nodes[ni].items = all_items
+    t.nodes[rni].items = ritems
+    t.nodes[rni].parent = t.nodes[ni].parent
+    bt_refresh_node(mut t, ni)
+    bt_refresh_node(mut t, rni)
+    rni
+}
+
+fn bt_split_internal(mut t: MapTree, ni: u64) -> u64 {
+    if ni >= t.nodes.len() { return MAP_NO_NODE }
+    let nch = t.nodes[ni].children.len()
+    if nch <= BT_INT_MAX_CHILD { return MAP_NO_NODE }
+    let rni = bt_alloc_node(mut t)
+    let ch = std.mem.replace(mut t.nodes[ni].children, [])
+    let total = ch.len()
+    let mid = total / 2
+    let rch: Vec<u64> = []
+    let mut_j = mid
+    while mut_j < total {
+        if mut_j < ch.len() { rch.push(ch[mut_j]) }
+        mut_j += 1
+    }
+    ch.truncate(mid)
+    t.nodes[ni].children = ch
+    t.nodes[rni].children = rch
+    t.nodes[rni].parent = t.nodes[ni].parent
+    bt_refresh_node(mut t, ni)
+    bt_refresh_node(mut t, rni)
+    rni
+}
+
+fn bt_tree_insert(mut t: MapTree, key: str, move val: Val) -> Option<Val> {
+    let f = bt_find_t(t, key)
+    if f.leaf >= t.nodes.len() { return .None }
+    if f.found {
+        if f.pos >= t.nodes[f.leaf].items.len() { return .None }
+        let new_ec = val_extra_cost(val)
+        let old_v = std.mem.replace(mut t.nodes[f.leaf].items[f.pos].val, val)
+        let old_ec = val_extra_cost(old_v)
+        t.bytes = delta_add_u64(t.bytes, old_ec, new_ec)
+        return .Some(old_v)
+    }
+    if f.pos > t.nodes[f.leaf].items.len() { return .None }
+    let old_items_len = t.nodes[f.leaf].items.len()
+    let append_edge = f.pos >= old_items_len
+    let ec_cost = entry_leaf_cost(key, val)
+    bt_vec_insert_field(mut t.nodes[f.leaf].items, f.pos, MapField { key: key.clone(), val: val })
+    let left_hint = if append_edge { MAP_SEQ_SPLIT_LEFT } else { BT_LEAF_MAX / 2 }
+    let cur_right = bt_split_leaf(mut t, f.leaf, left_hint)
+    bt_refresh_node(mut t, f.leaf)
+    t.bytes = sm_sat_add(t.bytes, ec_cost)
+    let mut_new_right = cur_right
     let level = f.path.len()
     while level > 0 {
         level -= 1
+        if level >= f.cslot.len() { break }
         let pni = f.path[level]
-        if level >= f.cslot.len() || pni >= m.nodes.len() { break }
-        if cur_right != std.u64.MAX {
-            bt_vec_insert_u64(mut m.nodes[pni].children, f.cslot[level] + 1, cur_right)
+        if pni >= t.nodes.len() { break }
+        if mut_new_right != MAP_NO_NODE {
+            bt_vec_insert_u64(mut t.nodes[pni].children, f.cslot[level] + 1, mut_new_right)
+            if mut_new_right < t.nodes.len() { t.nodes[mut_new_right].parent = pni }
         }
-        bt_refresh_node(mut m, pni)
-        cur_right = bt_split_node(mut m, pni)
+        bt_refresh_node(mut t, pni)
+        mut_new_right = bt_split_internal(mut t, pni)
     }
-    if cur_right != std.u64.MAX {
-        let old_root = m.root
-        let nr = bt_alloc_node(mut m)
-        m.nodes[nr].children.push(old_root)
-        m.nodes[nr].children.push(cur_right)
-        bt_refresh_node(mut m, nr)
-        m.root = nr
+    if mut_new_right != MAP_NO_NODE {
+        let old_root = t.root
+        let nr = bt_alloc_node(mut t)
+        t.nodes[nr].children.push(old_root)
+        t.nodes[nr].children.push(mut_new_right)
+        bt_refresh_node(mut t, nr)
+        t.nodes[nr].parent = MAP_NO_NODE
+        t.root = nr
     }
-    if m.root < m.nodes.len() { m.count = m.nodes[m.root].count }
+    if t.root < t.nodes.len() { t.count = t.nodes[t.root].count }
     .None
+}
+
+pub fn ScriptMap.insert(mut m: ScriptMap, key: str, move val: Val) -> Option<Val> {
+    let k = std.mem.replace(mut m, empty_small())
+    let (new_kind, out_opt) = sm_insert_kind(move k, key, move val)
+    m = new_kind
+    out_opt
 }
 
 pub fn ScriptMap.set(mut m: ScriptMap, key: str, move val: Val) {
     let _ = m.insert(key, move val)
 }
 
-fn bt_child_min(m: ScriptMap, ni: u64) -> u64 {
-    if ni >= m.nodes.len() { return 0 }
-    if m.nodes[ni].children.len() == 0 { m.nodes[ni].items.len() } else { m.nodes[ni].children.len() }
+fn sm_insert_kind(move k: ScriptMap, key: str, move val: Val) -> (ScriptMap, Option<Val>) {
+    match move k {
+        .Small(sm) => {
+            let sm = sm
+            let (idx, found) = map_search(sm.items.view_of(), key)
+            if found && idx < sm.items.len() {
+                let old = std.mem.replace(mut sm.items[idx].val, move val)
+                let new_ec = val_extra_cost(sm.items[idx].val)
+                sm.bytes = delta_add_u64(sm.bytes, val_extra_cost(old), new_ec)
+                return (ScriptMap.Small(sm), .Some(old))
+            }
+            if sm.items.len() < SMALL_MAP_MAX {
+                let ec = entry_leaf_cost(key, val)
+                bt_vec_insert_field(mut sm.items, idx, MapField { key: key.clone(), val: val })
+                sm.bytes = sm_sat_add(sm_sat_add(sm.bytes, ec), vec_buf_cost(sm.items.len(), std.mem.size_of<MapField>()) - vec_buf_cost(sm.items.len() - 1, std.mem.size_of<MapField>()))
+                return (ScriptMap.Small(sm), .None)
+            }
+            let root_node = BNode { items: sm.items, children: [], parent: MAP_NO_NODE, count: sm.items.len(), min_key: "", tracked: 0 }
+            let t = MapTree { nodes: [root_node], root: 0, count: 0, bytes: MAP_VAL_BASE }
+            bt_refresh_node(mut t, 0)
+            t.bytes = tree_expected_bytes(t)
+            let old_opt = bt_tree_insert(mut t, key, move val)
+            (ScriptMap.Tree(t), old_opt)
+        },
+        .Tree(t) => {
+            let old_opt = bt_tree_insert(mut t, key, move val)
+            (ScriptMap.Tree(t), old_opt)
+        },
+    }
 }
 
-fn bt_borrow_left(mut m: ScriptMap, src: u64, dst: u64, is_leaf: bool) -> bool {
-    if src >= m.nodes.len() || dst >= m.nodes.len() { return false }
+fn bt_node_occ(t: MapTree, ni: u64) -> u64 {
+    if ni >= t.nodes.len() { return 0 }
+    if t.nodes[ni].children.len() == 0 { t.nodes[ni].items.len() } else { t.nodes[ni].children.len() }
+}
+
+fn bt_is_leaf_node(t: MapTree, ni: u64) -> bool {
+    if ni >= t.nodes.len() { return true }
+    t.nodes[ni].children.len() == 0
+}
+
+fn bt_borrow_left(mut t: MapTree, src: u64, dst: u64, is_leaf: bool) -> bool {
+    if src >= t.nodes.len() || dst >= t.nodes.len() { return false }
     if is_leaf {
-        let n = m.nodes[src].items.len()
+        let n = t.nodes[src].items.len()
         if n == 0 { return false }
-        let it = m.nodes[src].items.remove(n - 1) catch { std.NotFound {} => return false }
-        m.nodes[dst].items.insert(0, it) catch { std.NotFound {} => return false }
+        let it = t.nodes[src].items.remove(n - 1) catch { std.NotFound {} => return false }
+        bt_vec_insert_field(mut t.nodes[dst].items, 0, move it)
     } else {
-        let n = m.nodes[src].children.len()
+        let n = t.nodes[src].children.len()
         if n == 0 { return false }
-        let c = m.nodes[src].children.remove(n - 1) catch { std.NotFound {} => return false }
-        m.nodes[dst].children.insert(0, c) catch { std.NotFound {} => return false }
+        let c = t.nodes[src].children.remove(n - 1) catch { std.NotFound {} => return false }
+        bt_vec_insert_u64(mut t.nodes[dst].children, 0, c)
+        if c < t.nodes.len() { t.nodes[c].parent = dst }
     }
-    bt_refresh_node(mut m, src)
-    bt_refresh_node(mut m, dst)
+    bt_refresh_node(mut t, src)
+    bt_refresh_node(mut t, dst)
     true
 }
 
-fn bt_borrow_right(mut m: ScriptMap, src: u64, dst: u64, is_leaf: bool) -> bool {
-    if src >= m.nodes.len() || dst >= m.nodes.len() { return false }
+fn bt_borrow_right(mut t: MapTree, src: u64, dst: u64, is_leaf: bool) -> bool {
+    if src >= t.nodes.len() || dst >= t.nodes.len() { return false }
     if is_leaf {
-        if m.nodes[src].items.len() == 0 { return false }
-        let it = m.nodes[src].items.remove(0) catch { std.NotFound {} => return false }
-        m.nodes[dst].items.push(it)
+        if t.nodes[src].items.len() == 0 { return false }
+        let it = t.nodes[src].items.remove(0) catch { std.NotFound {} => return false }
+        t.nodes[dst].items.push(it)
     } else {
-        if m.nodes[src].children.len() == 0 { return false }
-        let c = m.nodes[src].children.remove(0) catch { std.NotFound {} => return false }
-        m.nodes[dst].children.push(c)
+        if t.nodes[src].children.len() == 0 { return false }
+        let c = t.nodes[src].children.remove(0) catch { std.NotFound {} => return false }
+        t.nodes[dst].children.push(c)
+        if c < t.nodes.len() { t.nodes[c].parent = dst }
     }
-    bt_refresh_node(mut m, src)
-    bt_refresh_node(mut m, dst)
+    bt_refresh_node(mut t, src)
+    bt_refresh_node(mut t, dst)
     true
 }
 
-pub fn ScriptMap.remove(mut m: ScriptMap, key: str) -> Option<Val> {
-    let f = bt_find(m, key)
-    if !f.found || f.leaf >= m.nodes.len() || f.pos >= m.nodes[f.leaf].items.len() { return .None }
-    let rem = m.nodes[f.leaf].items.remove(f.pos) catch { std.NotFound {} => return .None }
+fn bt_append_items_from(mut dst: Vec<MapField>, move src: Vec<MapField>) {
+    let cnt = src.len()
+    for i in 0..cnt {
+        if i < src.len() { dst.push(std.mem.replace(mut src[i], bt_empty_field())) }
+    }
+}
+
+fn bt_append_children_from(mut dst: Vec<u64>, src: Vec<u64>) {
+    for c in src { dst.push(c) }
+}
+
+fn bt_compact_drop_node(mut t: MapTree, victim: u64) {
+    if victim >= t.nodes.len() || victim == t.root { return }
+    let vcost = t.nodes[victim].tracked
+    t.bytes = sm_sub_cost(t.bytes, vcost)
+    let ab_before = vec_buf_cost(t.nodes.len(), std.mem.size_of<BNode>())
+    let old_last = t.nodes.len() - 1
+    let dropped = t.nodes.swap_remove(victim) catch { std.NotFound {} => bt_bt_node() }
+    let _ = dropped
+    if victim < t.nodes.len() {
+        // A live node moved from old_last into victim slot.
+        let mp = t.nodes[victim].parent
+        if mp != MAP_NO_NODE && mp < t.nodes.len() {
+            for j in 0..t.nodes[mp].children.len() {
+                if j < t.nodes[mp].children.len() && t.nodes[mp].children[j] == old_last {
+                    t.nodes[mp].children[j] = victim
+                }
+            }
+        }
+        for j in 0..t.nodes[victim].children.len() {
+            if j < t.nodes[victim].children.len() {
+                let c = t.nodes[victim].children[j]
+                if c < t.nodes.len() { t.nodes[c].parent = victim }
+            }
+        }
+        if t.root == old_last { t.root = victim }
+    }
+    let ab_after = vec_buf_cost(t.nodes.len(), std.mem.size_of<BNode>())
+    t.bytes = delta_add_u64(t.bytes, ab_before, ab_after)
+}
+
+fn tree_expected_bytes(t: MapTree) -> u64 {
+    let mut_t: u64 = MAP_VAL_BASE
+    mut_t = sm_sat_add(MAP_VAL_BASE, vec_buf_cost(t.nodes.len(), std.mem.size_of<BNode>()))
+    for ni in 0..t.nodes.len() {
+        mut_t = sm_sat_add(mut_t, node_inner_cost(t.nodes[ni].items.view_of(), t.nodes[ni].children.len(), t.nodes[ni].min_key.len()))
+        if t.nodes[ni].children.len() == 0 {
+            for ei in 0..t.nodes[ni].items.len() {
+                if ei < t.nodes[ni].items.len() { mut_t = sm_sat_add(mut_t, entry_leaf_cost(t.nodes[ni].items[ei].key, t.nodes[ni].items[ei].val)) }
+            }
+        }
+    }
+    mut_t
+}
+
+fn bt_tree_remove(mut t: MapTree, key: str) -> Option<Val> {
+    let f = bt_find_t(t, key)
+    if !f.found || f.leaf >= t.nodes.len() || f.pos >= t.nodes[f.leaf].items.len() { return .None }
+    let rem = t.nodes[f.leaf].items.remove(f.pos) catch { std.NotFound {} => return .None }
     let out_v = std.mem.replace(mut rem.val, Val.Unit)
-    bt_refresh_node(mut m, f.leaf)
+    let rc = entry_leaf_cost(key, out_v)
+    t.bytes = sm_sub_cost(t.bytes, rc)
+    bt_refresh_node(mut t, f.leaf)
 
+    let to_remove: Vec<u64> = []
     let level = f.path.len()
     while level > 0 {
         level -= 1
         if level >= f.cslot.len() { break }
         let pni = f.path[level]
-        if pni >= m.nodes.len() { break }
+        if pni >= t.nodes.len() { break }
         let child_ni = if level + 1 < f.path.len() { f.path[level + 1] } else { f.leaf }
-        if child_ni >= m.nodes.len() || child_ni == pni { child_ni = f.leaf }
-        let nch = m.nodes[pni].children.len()
+        if child_ni >= t.nodes.len() || child_ni == pni { break }
+        let nch = t.nodes[pni].children.len()
         let cs = f.cslot[level]
-        if cs >= nch || m.nodes[pni].children[cs] != child_ni {
+        if cs >= nch || t.nodes[pni].children[cs] != child_ni {
             cs = 0
             while cs < nch {
-                if m.nodes[pni].children[cs] == child_ni { break }
+                if t.nodes[pni].children[cs] == child_ni { break }
                 cs += 1
             }
         }
         if cs >= nch { break }
-        let is_leaf = m.nodes[child_ni].children.len() == 0
-        let sz = bt_child_min(m, child_ni)
-        if sz < BT_MIN {
+        let is_leaf = bt_is_leaf_node(t, child_ni)
+        let lim = if is_leaf { BT_LEAF_MIN_OCC } else { BT_INT_MIN_CHILD }
+        let sz = bt_node_occ(t, child_ni)
+        if sz < lim {
             let handled = false
             if cs > 0 {
-                let ls = m.nodes[pni].children[cs - 1]
-                if ls < m.nodes.len() && bt_child_min(m, ls) > BT_MIN {
-                    handled = bt_borrow_left(mut m, ls, child_ni, is_leaf)
+                let ls = t.nodes[pni].children[cs - 1]
+                if ls < t.nodes.len() && ls != child_ni && bt_node_occ(t, ls) > lim {
+                    handled = bt_borrow_left(mut t, ls, child_ni, is_leaf)
                 }
             }
             if !handled && cs + 1 < nch {
-                let rs = m.nodes[pni].children[cs + 1]
-                if rs < m.nodes.len() && bt_child_min(m, rs) > BT_MIN {
-                    handled = bt_borrow_right(mut m, rs, child_ni, is_leaf)
+                let rs = t.nodes[pni].children[cs + 1]
+                if rs < t.nodes.len() && rs != child_ni && bt_node_occ(t, rs) > lim {
+                    handled = bt_borrow_right(mut t, rs, child_ni, is_leaf)
                 }
             }
             if !handled {
                 if cs > 0 {
-                    let ls = m.nodes[pni].children[cs - 1]
-                    if ls < m.nodes.len() && ls != child_ni {
-                        // Merge child into left sibling without cloning values.
+                    let ls = t.nodes[pni].children[cs - 1]
+                    if ls < t.nodes.len() && ls != child_ni {
                         if is_leaf {
-                            let src_items = std.mem.replace(mut m.nodes[child_ni].items, [])
-                            let cnt = src_items.len()
-                            for idx in 0..cnt {
-                                if idx < src_items.len() {
-                                    m.nodes[ls].items.push(std.mem.replace(mut src_items[idx], bt_empty_field()))
-                                }
-                            }
+                            let src_items = std.mem.replace(mut t.nodes[child_ni].items, [])
+                            bt_append_items_from(mut t.nodes[ls].items, move src_items)
                         } else {
-                            let src_ch = std.mem.replace(mut m.nodes[child_ni].children, [])
-                            let cnt = src_ch.len()
-                            for idx in 0..cnt {
-                                if idx < src_ch.len() { m.nodes[ls].children.push(src_ch[idx]) }
-                            }
+                            let src_ch = std.mem.replace(mut t.nodes[child_ni].children, [])
+                            bt_append_children_from(mut t.nodes[ls].children, src_ch)
                         }
-                        bt_refresh_node(mut m, ls)
-                        m.nodes[pni].children.remove(cs) catch { std.NotFound {} => 0 }
-                        bt_free_node(mut m, child_ni)
+                        bt_refresh_node(mut t, ls)
+                        let _ = t.nodes[pni].children.remove(cs) catch { std.NotFound {} => 0 }
+                        if !to_remove.contains(child_ni) { to_remove.push(child_ni) }
                     }
                 } else if cs + 1 < nch {
-                    let rs = m.nodes[pni].children[cs + 1]
-                    if rs < m.nodes.len() && rs != child_ni {
+                    let rs = t.nodes[pni].children[cs + 1]
+                    if rs < t.nodes.len() && rs != child_ni {
                         if is_leaf {
-                            let src_items = std.mem.replace(mut m.nodes[rs].items, [])
-                            let cnt = src_items.len()
-                            for idx in 0..cnt {
-                                if idx < src_items.len() {
-                                    m.nodes[child_ni].items.push(std.mem.replace(mut src_items[idx], bt_empty_field()))
-                                }
-                            }
+                            let src_items = std.mem.replace(mut t.nodes[rs].items, [])
+                            bt_append_items_from(mut t.nodes[child_ni].items, move src_items)
                         } else {
-                            let src_ch = std.mem.replace(mut m.nodes[rs].children, [])
-                            let cnt = src_ch.len()
-                            for idx in 0..cnt {
-                                if idx < src_ch.len() { m.nodes[child_ni].children.push(src_ch[idx]) }
-                            }
+                            let src_ch = std.mem.replace(mut t.nodes[rs].children, [])
+                            bt_append_children_from(mut t.nodes[child_ni].children, src_ch)
                         }
-                        bt_refresh_node(mut m, child_ni)
-                        m.nodes[pni].children.remove(cs + 1) catch { std.NotFound {} => 0 }
-                        bt_free_node(mut m, rs)
+                        bt_refresh_node(mut t, child_ni)
+                        let _ = t.nodes[pni].children.remove(cs + 1) catch { std.NotFound {} => 0 }
+                        if !to_remove.contains(rs) { to_remove.push(rs) }
                     }
                 }
             }
         }
-        bt_refresh_node(mut m, pni)
+        bt_refresh_node(mut t, pni)
     }
 
     let root_guard: u64 = 0
-    while root_guard < BT_MAX_HOPS {
+    while root_guard < MAP_MAX_HOPS {
         root_guard += 1
-        let r = m.root
-        if r >= m.nodes.len() { break }
-        let nch = m.nodes[r].children.len()
+        let r = t.root
+        if r >= t.nodes.len() { break }
+        let nch = t.nodes[r].children.len()
         if nch == 1 {
-            let only = m.nodes[r].children[0]
-            if only >= m.nodes.len() { break }
-            m.root = only
-            bt_free_node(mut m, r)
+            let only = t.nodes[r].children[0]
+            if only >= t.nodes.len() || only == r { break }
+            t.root = only
+            if !to_remove.contains(r) { to_remove.push(r) }
             continue
         }
-        if nch == 0 { break }
         break
     }
-    bt_refresh_node(mut m, m.root)
-    if m.root < m.nodes.len() { m.count = m.nodes[m.root].count }
+    // Compact out all removed arena nodes once (descending victim order so swap_remove never disturbs pending victims).
+    to_remove.sort()
+    let mut_ri = to_remove.len()
+    while mut_ri > 0 {
+        mut_ri -= 1
+        bt_compact_drop_node(mut t, to_remove[mut_ri])
+    }
+    if t.root < t.nodes.len() {
+        t.nodes[t.root].parent = MAP_NO_NODE
+        bt_refresh_node(mut t, t.root)
+        t.count = t.nodes[t.root].count
+    }
     .Some(out_v)
 }
 
-pub fn ScriptMap.get(m: ScriptMap, key: str) -> Option<Val> {
-    let (lni, pos, found) = bt_lookup(m, key)
-    if found && lni < m.nodes.len() && pos < m.nodes[lni].items.len() {
-        return .Some(m.nodes[lni].items[pos].val.clone())
-    }
-    .None
+pub fn ScriptMap.remove(mut m: ScriptMap, key: str) -> Option<Val> {
+    let k = std.mem.replace(mut m, empty_small())
+    let (new_kind, out_opt) = sm_remove_kind(move k, key)
+    m = new_kind
+    out_opt
 }
 
-pub fn ScriptMap.contains(m: ScriptMap, key: str) -> bool {
-    let (_, _, found) = bt_lookup(m, key)
-    found
-}
-
-pub fn map_leaf_list(m: ScriptMap) -> Vec<u64> {
-    let out: Vec<u64> = []
-    let stack: Vec<u64> = [m.root]
-    let max_pops = m.nodes.len() + 1
-    let pops: u64 = 0
-    while stack.len() > 0 && pops < max_pops {
-        pops += 1
-        let ni = stack.pop() catch { std.NotFound {} => break }
-        if ni >= m.nodes.len() { continue }
-        let nch = m.nodes[ni].children.len()
-        if nch == 0 {
-            if m.nodes[ni].items.len() > 0 { out.push(ni) }
-        } else {
-            let k = nch
-            while k > 0 {
-                k -= 1
-                if k < m.nodes[ni].children.len() { stack.push(m.nodes[ni].children[k]) }
+fn sm_remove_kind(move k: ScriptMap, key: str) -> (ScriptMap, Option<Val>) {
+    match move k {
+        .Small(sm) => {
+            let sm = sm
+            let (idx, found) = map_search(sm.items.view_of(), key)
+            if found && idx < sm.items.len() {
+                let old_ec = entry_leaf_cost(sm.items[idx].key, sm.items[idx].val)
+                let old_vc = vec_buf_cost(sm.items.len(), std.mem.size_of<MapField>())
+                let rem = sm.items.remove(idx) catch { std.NotFound {} => return (ScriptMap.Small(sm), .None) }
+                let new_vc = vec_buf_cost(sm.items.len(), std.mem.size_of<MapField>())
+                let vc_delta = if old_vc >= new_vc { sm_sub_cost(sm.bytes, old_vc - new_vc) } else { sm_sat_add(sm.bytes, new_vc - old_vc) }
+                sm.bytes = sm_sub_cost(vc_delta, old_ec)
+                let out = std.mem.replace(mut rem.val, Val.Unit)
+                return (ScriptMap.Small(sm), .Some(out))
             }
-        }
-    }
-    out
-}
-
-pub fn ScriptMap.keys(m: ScriptMap) -> Vec<str> {
-    let out: Vec<str> = []
-    let leaves = map_leaf_list(m)
-    for lni in leaves {
-        if lni < m.nodes.len() {
-            for i in 0..m.nodes[lni].items.len() {
-                if i < m.nodes[lni].items.len() { out.push(m.nodes[lni].items[i].key.clone()) }
+            (ScriptMap.Small(sm), .None)
+        },
+        .Tree(t) => {
+            let out = bt_tree_remove(mut t, key)
+            if t.count == 0 || t.nodes.len() == 0 {
+                return (empty_small(), out)
             }
-        }
-    }
-    out
-}
-
-pub fn ScriptMap.values(m: ScriptMap) -> Vec<Val> {
-    let out: Vec<Val> = []
-    let leaves = map_leaf_list(m)
-    for lni in leaves {
-        if lni < m.nodes.len() {
-            for i in 0..m.nodes[lni].items.len() {
-                if i < m.nodes[lni].items.len() { out.push(m.nodes[lni].items[i].val.clone()) }
+            if t.root < t.nodes.len() && t.nodes[t.root].children.len() == 0 && t.nodes[t.root].items.len() <= SMALL_MAP_MAX {
+                let items = std.mem.replace(mut t.nodes[t.root].items, [])
+                return (ScriptMap.Small(small_wrap(move items)), out)
             }
-        }
+            (ScriptMap.Tree(t), out)
+        },
     }
-    out
 }
 
-pub fn ScriptMap.entries(m: ScriptMap) -> Vec<MapField> {
-    let out: Vec<MapField> = []
-    let leaves = map_leaf_list(m)
-    for lni in leaves {
-        if lni < m.nodes.len() {
-            for i in 0..m.nodes[lni].items.len() {
-                if i < m.nodes[lni].items.len() {
-                    out.push(MapField { key: m.nodes[lni].items[i].key.clone(), val: m.nodes[lni].items[i].val.clone() })
-                }
-            }
-        }
-    }
-    out
-}
-
-// Step cost for a map key lookup/insert/remove at size n: O(log n), independent of linear n shifts.
+// Step cost for a map key lookup/insert/remove at size n: O(log n).
 pub fn map_btree_step_cost(n: u64, key_len: u64) -> u64 {
     let probes: u64 = 0
     let span: u64 = 1
@@ -559,90 +847,757 @@ pub fn map_btree_step_cost(n: u64, key_len: u64) -> u64 {
     4 + probes * (key_len / 16 + 1)
 }
 
-// Internal structural invariant check (used by model/property tests): unique reachable nodes,
-// bounded occupancy, parent separator/count/min_key agreement, uniform leaf depth, global strict key order.
+// Slot handle helpers for place walkers (loc == 0 means Small, loc > 0 means Tree node loc - 1).
+pub fn ScriptMap.find_slot(m: ScriptMap, key: str) -> (u64, u64, bool) {
+    match m {
+        .Small(sm) => {
+            let (idx, found) = map_search(sm.items.view_of(), key)
+            (0, idx, found)
+        },
+        .Tree(t) => {
+            let (lni, pos, found) = bt_lookup_t(t, key)
+            (lni + 1, pos, found)
+        },
+    }
+}
+
+fn sm_slot_in_bounds(m: ScriptMap, loc: u64, pos: u64) -> bool {
+    if loc == 0 {
+        match m { .Small(sm) => return pos < sm.items.len(), .Tree(_) => return false }
+    }
+    let lni = loc - 1
+    match m {
+        .Tree(t) => lni < t.nodes.len() && pos < t.nodes[lni].items.len(),
+        .Small(_) => false,
+    }
+}
+
+// Move a value out of an entry slot leaving Unit, without changing cached bytes.
+// Pair only with slot_put via place_take_plain / place_put_taken, which apply net byte delta once.
+pub fn ScriptMap.slot_take(mut m: ScriptMap, loc: u64, pos: u64) -> Val {
+    if !sm_slot_in_bounds(m, loc, pos) { return Val.Unit }
+    let k = std.mem.replace(mut m, empty_small())
+    let out: Val = Val.Unit
+    match move k {
+        .Small(sm) => {
+            let sm = sm
+            if loc == 0 && pos < sm.items.len() {
+                out = std.mem.replace(mut sm.items[pos].val, Val.Unit)
+            }
+            m = ScriptMap.Small(sm)
+        },
+        .Tree(t) => {
+            if loc > 0 {
+                let lni = loc - 1
+                if lni < t.nodes.len() && pos < t.nodes[lni].items.len() {
+                    out = std.mem.replace(mut t.nodes[lni].items[pos].val, Val.Unit)
+                }
+            }
+            m = ScriptMap.Tree(t)
+        },
+    }
+    out
+}
+
+pub fn ScriptMap.slot_put(mut m: ScriptMap, loc: u64, pos: u64, move v: Val) {
+    if !sm_slot_in_bounds(m, loc, pos) { return }
+    let k = std.mem.replace(mut m, empty_small())
+    match move k {
+        .Small(sm) => {
+            let sm = sm
+            if loc == 0 && pos < sm.items.len() {
+                sm.items[pos].val = v
+            }
+            m = ScriptMap.Small(sm)
+        },
+        .Tree(t) => {
+            if loc > 0 {
+                let lni = loc - 1
+                if lni < t.nodes.len() && pos < t.nodes[lni].items.len() {
+                    t.nodes[lni].items[pos].val = v
+                }
+            }
+            m = ScriptMap.Tree(t)
+        },
+    }
+}
+
 pub fn map_invariants_ok(m: ScriptMap) -> bool {
-    if m.root >= m.nodes.len() { return false }
-    if m.count != m.nodes[m.root].count { return false }
-    let n = m.nodes.len()
+    match m {
+        .Small(sm) => {
+            if sm.items.len() > SMALL_MAP_MAX { return false }
+            for i in 0..sm.items.len() {
+                if i > 0 && !(sm.items[i - 1].key < sm.items[i].key) { return false }
+            }
+            sm.bytes == small_map_calc(sm.items.view_of())
+        },
+        .Tree(t) => bt_tree_invariants_ok(t),
+    }
+}
+
+fn bt_tree_invariants_ok(t: MapTree) -> bool {
+    if t.root >= t.nodes.len() { return false }
+    if t.count != t.nodes[t.root].count { return false }
+    if t.nodes[t.root].parent != MAP_NO_NODE { return false }
+    let n = t.nodes.len()
     let seen: Vec<bool> = []
     for i in 0..n { seen.push(false) }
-    let stack: Vec<u64> = [m.root]
+    let stack: Vec<u64> = [t.root]
+    let pstack: Vec<u64> = [MAP_NO_NODE]
     let depths: Vec<u64> = []
     for i in 0..n { depths.push(0) }
-    let pops: u64 = 0
-    let leaf_depth: u64 = 0
-    let first_leaf_seen = false
-    let total_entries: u64 = 0
+    let mut_pops: u64 = 0
+    let mut_leaf_depth: u64 = 0
+    let mut_first_leaf = false
+    let mut_total_entries: u64 = 0
     while stack.len() > 0 {
-        pops += 1
-        if pops > n + 1 { return false }
+        mut_pops += 1
+        if mut_pops > n + 1 { return false }
         let ni = stack.pop() catch { std.NotFound {} => return false }
+        let expected_p = pstack.pop() catch { std.NotFound {} => return false }
         if ni >= n || seen[ni] { return false }
         seen[ni] = true
-        let d = if ni < depths.len() { depths[ni] } else { return false }
-        let is_root = ni == m.root
-        let nch = m.nodes[ni].children.len()
-        let nitems = m.nodes[ni].items.len()
+        if t.nodes[ni].parent != expected_p { return false }
+        let d = depths[ni]
+        let is_root = ni == t.root
+        let nch = t.nodes[ni].children.len()
+        let nitems = t.nodes[ni].items.len()
         if is_root {
-            if nch > 0 && (nch < 2 || nch > BT_MAX_CHILD) { return false }
-            if nch == 0 && nitems > BT_MAX_LEAF { return false }
+            if nch > 0 && (nch < 2 || nch > BT_INT_MAX_CHILD) { return false }
+            if nch == 0 && nitems > BT_LEAF_MAX { return false }
         } else {
-            if nch == 0 && (nitems < BT_MIN || nitems > BT_MAX_LEAF) { return false }
-            if nch > 0 && (nch < BT_MIN || nch > BT_MAX_CHILD) { return false }
+            if nch == 0 && (nitems < 1 || nitems > BT_LEAF_MAX) { return false }
+            if nch > 0 && (nch < BT_INT_MIN_CHILD || nch > BT_INT_MAX_CHILD) { return false }
         }
         if nch == 0 {
-            if !first_leaf_seen { first_leaf_seen = true; leaf_depth = d } else if leaf_depth != d { return false }
-            if m.nodes[ni].count != nitems { return false }
-            let want_min = if nitems > 0 { m.nodes[ni].items[0].key } else { "" }
-            if m.nodes[ni].min_key != want_min { return false }
-            total_entries += nitems
+            if !mut_first_leaf { mut_first_leaf = true; mut_leaf_depth = d } else if mut_leaf_depth != d { return false }
+            if t.nodes[ni].count != nitems { return false }
             for i in 0..nitems {
-                if i > 0 && !(m.nodes[ni].items[i - 1].key < m.nodes[ni].items[i].key) { return false }
+                if i > 0 && !(t.nodes[ni].items[i - 1].key < t.nodes[ni].items[i].key) { return false }
             }
+            mut_total_entries += nitems
         } else {
             if nitems != nch - 1 { return false }
-            let csum: u64 = 0
-            for j in 0..nch {
-                let cj = m.nodes[ni].children[j]
-                if cj >= n { return false }
+            let mut_k = nch
+            while mut_k > 0 {
+                mut_k -= 1
+                let cj = t.nodes[ni].children[mut_k]
+                if cj >= n || cj == ni { return false }
                 depths[cj] = d + 1
                 stack.push(cj)
+                pstack.push(ni)
             }
-            for j in 0..nch {
-                let cj = m.nodes[ni].children[j]
-                csum += m.nodes[cj].count
-            }
-            if m.nodes[ni].count != csum { return false }
         }
     }
-    if m.count != total_entries { return false }
-    // Separator keys and min_key checks (parents after children so children min_key valid already, order irrelevant here)
+    // Every arena slot must be reachable: no free/unused nodes retained in arena.
+    for i in 0..n { if !seen[i] { return false } }
+    if mut_total_entries != t.count { return false }
+    // Subtree counts, min_key and separators (all nodes visited, children min_key valid after refresh invariant)
     for ni in 0..n {
-        if !seen[ni] { continue }
-        let nch = m.nodes[ni].children.len()
+        let nch = t.nodes[ni].children.len()
         if nch == 0 { continue }
-        if m.nodes[ni].min_key != m.nodes[m.nodes[ni].children[0]].min_key { return false }
+        let csum: u64 = 0
+        for j in 0..nch {
+            let cj = t.nodes[ni].children[j]
+            if cj >= n { return false }
+            csum = sm_sat_add(csum, t.nodes[cj].count)
+        }
+        if t.nodes[ni].count != csum { return false }
+        if t.nodes[ni].min_key != t.nodes[t.nodes[ni].children[0]].min_key { return false }
         for j in 1..nch {
-            if m.nodes[ni].items[j - 1].key != m.nodes[m.nodes[ni].children[j]].min_key { return false }
-            if !(m.nodes[m.nodes[ni].children[j - 1]].min_key < m.nodes[m.nodes[ni].children[j]].min_key) { return false }
+            if t.nodes[ni].items[j - 1].key != t.nodes[t.nodes[ni].children[j]].min_key { return false }
         }
     }
-    // Global strict order across leaves via map_leaf_list
-    let leaves = map_leaf_list(m)
+    // Global strict order across leaves via map_tree_leaves equivalent.
+    let leaves = bt_leaf_list_t(t)
     let have_prev = false
     let prev_key: str = ""
     let flat_cnt: u64 = 0
     for lni in leaves {
         if lni >= n { return false }
-        for i in 0..m.nodes[lni].items.len() {
-            if i >= m.nodes[lni].items.len() { return false }
-            let k: str = m.nodes[lni].items[i].key.clone()
+        for ei in 0..t.nodes[lni].items.len() {
+            if ei >= t.nodes[lni].items.len() { return false }
+            let k: str = t.nodes[lni].items[ei].key.clone()
             if have_prev && !(prev_key < k) { return false }
             prev_key = k
             have_prev = true
             flat_cnt += 1
         }
     }
-    flat_cnt == m.count
+    if flat_cnt != t.count { return false }
+    // Exact tracked byte accounting audit.
+    t.bytes == tree_expected_bytes(t)
+}
+
+
+
+
+
+
+
+fn small_slices_eq(a: [MapField], b: [MapField], depth: u64) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if i >= b.len() { return false }
+        if a[i].key != b[i].key { return false }
+        if !val_eq_depth(a[i].val, b[i].val, depth + 1) { return false }
+    }
+    true
+}
+
+
+
+
+
+
+
+
+
+
+pub fn map_arena_slots(m: ScriptMap) -> u64 {
+    match m {
+        .Small(_) => 0,
+        .Tree(t) => t.nodes.len(),
+    }
+}
+
+
+pub fn bt_maps_eq_depth(am: ScriptMap, bm: ScriptMap, depth: u64) -> bool {
+    if depth > 513 { return false }
+    match am {
+        .Small(asm) => {
+            match bm {
+                .Small(bsm) => return small_eq_vals(asm.items.view_of(), bsm.items.view_of(), depth),
+                .Tree(_) => return cross_eq_vals(am, bm, depth),
+            }
+        },
+        .Tree(at) => {
+            match bm {
+                .Tree(bt) => return tree_eq_vals(at, bt, depth),
+                .Small(_) => return cross_eq_vals(am, bm, depth),
+            }
+        },
+    }
+}
+
+fn small_eq_vals(a: [MapField], b: [MapField], depth: u64) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if i >= b.len() { return false }
+        if a[i].key != b[i].key { return false }
+        if !val_eq_depth(a[i].val, b[i].val, depth + 1) { return false }
+    }
+    true
+}
+
+fn tree_eq_vals(ta: MapTree, tb: MapTree, depth: u64) -> bool {
+    if ta.count != tb.count { return false }
+    let la = bt_leaf_list_t(ta)
+    let lb = bt_leaf_list_t(tb)
+    let i1: u64 = 0
+    let e1: u64 = 0
+    let i2: u64 = 0
+    let e2: u64 = 0
+    loop {
+        while i1 < la.len() {
+            if la[i1] < ta.nodes.len() && e1 < ta.nodes[la[i1]].items.len() { break }
+            i1 += 1
+            e1 = 0
+        }
+        while i2 < lb.len() {
+            if lb[i2] < tb.nodes.len() && e2 < tb.nodes[lb[i2]].items.len() { break }
+            i2 += 1
+            e2 = 0
+        }
+        let d1 = i1 >= la.len()
+        let d2 = i2 >= lb.len()
+        if d1 || d2 { return d1 && d2 }
+        let l1 = la[i1]
+        let l2 = lb[i2]
+        if l1 >= ta.nodes.len() || l2 >= tb.nodes.len() { return false }
+        if e1 >= ta.nodes[l1].items.len() || e2 >= tb.nodes[l2].items.len() { return false }
+        if ta.nodes[l1].items[e1].key != tb.nodes[l2].items[e2].key { return false }
+        if !val_eq_depth(ta.nodes[l1].items[e1].val, tb.nodes[l2].items[e2].val, depth) { return false }
+        e1 += 1
+        e2 += 1
+    }
+}
+
+fn cross_eq_vals(am: ScriptMap, bm: ScriptMap, depth: u64) -> bool {
+    let ak = am.keys()
+    let bk = bm.keys()
+    if ak.len() != bk.len() { return false }
+    for i in 0..ak.len() {
+        if ak[i] != bk[i] { return false }
+        let av = am.get(ak[i])
+        let bv = bm.get(bk[i])
+        if av is .Some(x) {
+            if bv is .Some(y) {
+                if !val_eq_depth(x, y, depth + 1) { return false }
+            } else { return false }
+        } else { return false }
+    }
+    true
+}
+
+fn map_key_entry_info(m: ScriptMap, key: str) -> (u64, u64, bool, bool) {
+    match m {
+        .Small(sm) => {
+            let (idx, f) = map_search(sm.items.view_of(), key)
+            (0, idx, f, true)
+        },
+        .Tree(t) => {
+            let (lni, pos, f) = bt_lookup_t(t, key)
+            (lni, pos, f, false)
+        },
+    }
+}
+
+pub fn map_keys_hint_impl(m: ScriptMap, key: str) -> str {
+    let ks: Vec<str> = []
+    match m {
+        .Small(sm) => {
+            let n = if sm.items.len() < 512 { sm.items.len() } else { 512 }
+            for i in 0..n { if i < sm.items.len() { ks.push(sm.items[i].key.clone()) } }
+        },
+        .Tree(t) => {
+            let leaves = bt_leaf_list_t(t)
+            for lni in leaves {
+                if ks.len() >= 512 { break }
+                if lni >= t.nodes.len() { continue }
+                let n_it = t.nodes[lni].items.len()
+                for i in 0..n_it {
+                    if ks.len() >= 512 { break }
+                    if i < t.nodes[lni].items.len() { ks.push(t.nodes[lni].items[i].key.clone()) }
+                }
+            }
+        },
+    }
+    did_you_mean_for(key, ks)
+}
+
+fn u64_diff_i64(a: u64, b: u64) -> i64 {
+    if a >= b { (a - b).to_i64() } else { 0 - (b - a).to_i64() }
+}
+
+fn sm_add_signed(cur: u64, d: i64) -> u64 {
+    if d >= 0 { sm_sat_add(cur, d.to_u64()) } else { sm_sub_cost(cur, (0 - d).to_u64()) }
+}
+
+fn map_step_key(steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> (str, bool) {
+    match steps[sidx] {
+        .Field(key, _) => return (key.clone(), true),
+        .At(dpos, _) => {
+            if dpos < idx_vals.len() && idx_vals[dpos] is .Text(ik) { return (ik.clone(), true) }
+            return ("", false)
+        },
+        .Method(_, _) => return ("", false),
+    }
+}
+
+pub fn map_apply_store_step(mut m: ScriptMap, steps: [PlaceStep], sidx: u64, idx_vals: [Val], new_mem: u64, move new_v: Val) -> i64 {
+    let (mkey, has_key) = map_step_key(steps, sidx, idx_vals)
+    if !has_key { return 0 }
+    let last = sidx + 1 == steps.len()
+    let k = std.mem.replace(mut m, empty_small())
+    match move k {
+        .Small(sm) => {
+            let (pos, found) = map_search(sm.items.view_of(), mkey)
+            if found && pos < sm.items.len() && !last {
+                let ch = std.mem.replace(mut sm.items[pos].val, Val.Unit)
+                let child_dm = apply_store(mut ch, steps, sidx + 1, idx_vals, new_mem, move new_v)
+                sm.items[pos].val = ch
+                sm.bytes = sm_add_signed(sm.bytes, child_dm)
+                m = ScriptMap.Small(sm)
+                return child_dm
+            }
+            m = ScriptMap.Small(sm)
+            if last {
+                let mb0 = map_val_mem(m)
+                m.set(mkey, move new_v)
+                return u64_diff_i64(map_val_mem(m), mb0)
+            }
+            0
+        },
+        .Tree(t) => {
+            let (lni, pos, found) = bt_lookup_t(t, mkey)
+            if found && lni < t.nodes.len() && pos < t.nodes[lni].items.len() && !last {
+                let ch = std.mem.replace(mut t.nodes[lni].items[pos].val, Val.Unit)
+                let child_dm = apply_store(mut ch, steps, sidx + 1, idx_vals, new_mem, move new_v)
+                t.nodes[lni].items[pos].val = ch
+                t.bytes = sm_add_signed(t.bytes, child_dm)
+                m = ScriptMap.Tree(t)
+                return child_dm
+            }
+            m = ScriptMap.Tree(t)
+            if last {
+                let mb0 = map_val_mem(m)
+                m.set(mkey, move new_v)
+                return u64_diff_i64(map_val_mem(m), mb0)
+            }
+            0
+        },
+    }
+}
+
+pub fn map_place_read_step(m: ScriptMap, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> Val fails { ScriptError } {
+    let sp = step_span_at(steps, sidx)
+    if sidx > 1024 { fail place_err("place path too deep", sp) }
+    if steps[sidx] is .Method(key, _) {
+        if m.contains(key) {
+            if m.get(key) is .Some(mv) { return read_steps(mv, steps, sidx + 1, idx_vals)? }
+        }
+        let mv = method_get_value(Val.Obj(m.clone()), key, sp)?
+        return read_steps(mv, steps, sidx + 1, idx_vals)?
+    }
+    match m {
+        .Small(sm) => {
+            match steps[sidx] {
+                .Field(key, _) => {
+                    let (pos, found) = map_search(sm.items.view_of(), key)
+                    if found && pos < sm.items.len() { return read_steps(sm.items[pos].val, steps, sidx + 1, idx_vals)? }
+                    let mke = place_err("missing key '$key'", sp)
+                    mke.hint = map_keys_hint_impl(m, key)
+                    fail mke
+                },
+                .At(dpos, _) => {
+                    if dpos >= idx_vals.len() { fail place_err("index operand missing", sp) }
+                    if idx_vals[dpos] is .Text(ik) {
+                        let (pos, found) = map_search(sm.items.view_of(), ik)
+                        if found && pos < sm.items.len() { return read_steps(sm.items[pos].val, steps, sidx + 1, idx_vals)? }
+                        fail place_err("missing key '$ik'", sp)
+                    }
+                    fail place_err("map index must be a string", sp)
+                },
+                .Method(_, _) => fail place_err("invalid map step", sp),
+            }
+        },
+        .Tree(t) => {
+            match steps[sidx] {
+                .Field(key, _) => {
+                    let (lni, pos, found) = bt_lookup_t(t, key)
+                    if found && lni < t.nodes.len() && pos < t.nodes[lni].items.len() {
+                        return read_steps(t.nodes[lni].items[pos].val, steps, sidx + 1, idx_vals)?
+                    }
+                    let mke = place_err("missing key '$key'", sp)
+                    mke.hint = map_keys_hint_impl(m, key)
+                    fail mke
+                },
+                .At(dpos, _) => {
+                    if dpos >= idx_vals.len() { fail place_err("index operand missing", sp) }
+                    if idx_vals[dpos] is .Text(ik) {
+                        let (lni, pos, found) = bt_lookup_t(t, ik)
+                        if found && lni < t.nodes.len() && pos < t.nodes[lni].items.len() {
+                            return read_steps(t.nodes[lni].items[pos].val, steps, sidx + 1, idx_vals)?
+                        }
+                        fail place_err("missing key '$ik'", sp)
+                    }
+                    fail place_err("map index must be a string", sp)
+                },
+                .Method(_, _) => fail place_err("invalid map step", sp),
+            }
+        },
+    }
+}
+
+pub fn map_place_delta_step(m: ScriptMap, steps: [PlaceStep], sidx: u64, idx_vals: [Val], new_bytes: u64, extra_steps: u64) -> (i64, u64) fails { ScriptError } {
+    let sp = step_span_at(steps, sidx)
+    let scost = map_btree_step_cost(m.len(), step_map_key_len(steps, sidx, idx_vals))
+    let key_s: str = ""
+    let has_k = false
+    match steps[sidx] {
+        .Field(key, _) => { key_s = key; has_k = true },
+        .At(dpos, _) => {
+            if dpos < idx_vals.len() && idx_vals[dpos] is .Text(ik) { key_s = ik; has_k = true }
+        },
+        .Method(_, _) => (),
+    }
+    if !has_k { fail place_err("map assignment requires a string key", sp) }
+    match m {
+        .Small(sm) => {
+            let (pos, found) = map_search(sm.items.view_of(), key_s)
+            if found && pos < sm.items.len() {
+                return place_store_delta_at(sm.items[pos].val, steps, sidx + 1, idx_vals, new_bytes, extra_steps + scost)?
+            }
+        },
+        .Tree(t) => {
+            let (lni, pos, found) = bt_lookup_t(t, key_s)
+            if found && lni < t.nodes.len() && pos < t.nodes[lni].items.len() {
+                return place_store_delta_at(t.nodes[lni].items[pos].val, steps, sidx + 1, idx_vals, new_bytes, extra_steps + scost)?
+            }
+        },
+    }
+    if sidx + 1 == steps.len() {
+        return (0, extra_steps + scost + 6)
+    }
+    fail place_err("missing key '$key_s'", sp)
+}
+
+fn step_map_key_len(steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> u64 {
+    match steps[sidx] {
+        .Field(key, _) => { return key.len() },
+        .At(dpos, _) => {
+            if dpos < idx_vals.len() && idx_vals[dpos] is .Text(ik) { return ik.len() }
+            0
+        },
+        .Method(_, _) => 0,
+    }
+}
+
+pub fn map_place_text_step(m: ScriptMap, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> u64 {
+    match steps[sidx] {
+        .Field(key, _) | .Method(key, _) => return map_text_after_key(m, key, steps, sidx, idx_vals),
+        .At(dpos, _) => {
+            if dpos < idx_vals.len() && idx_vals[dpos] is .Text(ik) {
+                return map_text_after_key(m, ik, steps, sidx, idx_vals)
+            }
+            0
+        },
+    }
+}
+
+fn map_text_after_key(m: ScriptMap, key: str, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> u64 {
+    match m {
+        .Small(sm) => {
+            let (pos, found) = map_search(sm.items.view_of(), key)
+            if found && pos < sm.items.len() { return place_text_steps(sm.items[pos].val, steps, sidx + 1, idx_vals) }
+        },
+        .Tree(t) => {
+            let (lni, pos, found) = bt_lookup_t(t, key)
+            if found && lni < t.nodes.len() && pos < t.nodes[lni].items.len() {
+                return place_text_steps(t.nodes[lni].items[pos].val, steps, sidx + 1, idx_vals)
+            }
+        },
+    }
+    0
+}
+
+fn display_map_entries_into(mut out: str, m: ScriptMap, max_len: u64, depth: u64, line: u64, col: u64) fails { ScriptError } {
+    let wn: u64 = 0
+    match m {
+        .Small(sm) => {
+            for i in 0..sm.items.len() {
+                if i >= sm.items.len() { break }
+                if wn > 0 { push_limited(mut out, ", ", max_len, line, col)? }
+                push_quoted_str(mut out, sm.items[i].key, max_len, line, col)?
+                push_limited(mut out, ": ", max_len, line, col)?
+                display_into(mut out, sm.items[i].val, max_len, depth + 1, line, col, true)?
+                wn += 1
+            }
+        },
+        .Tree(t) => {
+            let leaves = bt_leaf_list_t(t)
+            for lni in leaves {
+                if lni >= t.nodes.len() { continue }
+                for ei in 0..t.nodes[lni].items.len() {
+                    if ei >= t.nodes[lni].items.len() { break }
+                    if wn > 0 { push_limited(mut out, ", ", max_len, line, col)? }
+                    push_quoted_str(mut out, t.nodes[lni].items[ei].key, max_len, line, col)?
+                    push_limited(mut out, ": ", max_len, line, col)?
+                    display_into(mut out, t.nodes[lni].items[ei].val, max_len, depth + 1, line, col, true)?
+                    wn += 1
+                }
+            }
+        },
+    }
+}
+
+fn map_val_depth_bounded(m: ScriptMap, depth: u64, cap: u64) -> u64 {
+    let d = depth
+    match m {
+        .Small(sm) => {
+            for i in 0..sm.items.len() {
+                if i < sm.items.len() { let cd = val_depth_bounded(sm.items[i].val, cap, depth + 1); if cd > d { d = cd } }
+            }
+        },
+        .Tree(t) => {
+            let leaves = bt_leaf_list_t(t)
+            for lni in leaves {
+                if lni >= t.nodes.len() { continue }
+                for ei in 0..t.nodes[lni].items.len() {
+                    if ei < t.nodes[lni].items.len() {
+                        let cd = val_depth_bounded(t.nodes[lni].items[ei].val, cap, depth + 1)
+                        if cd > d { d = cd }
+                    }
+                }
+            }
+        },
+    }
+    d
+}
+
+fn map_val_within_depth(m: ScriptMap, max_string_len: u64, cap: u64, depth: u64) -> bool {
+    match m {
+        .Small(sm) => {
+            for i in 0..sm.items.len() {
+                if i < sm.items.len() {
+                    if sm.items[i].key.len() > max_string_len { return false }
+                    if !val_within_depth(sm.items[i].val, max_string_len, cap, depth + 1) { return false }
+                }
+            }
+            true
+        },
+        .Tree(t) => {
+            let leaves = bt_leaf_list_t(t)
+            for lni in leaves {
+                if lni >= t.nodes.len() { continue }
+                for ei in 0..t.nodes[lni].items.len() {
+                    if ei < t.nodes[lni].items.len() {
+                        if t.nodes[lni].items[ei].key.len() > max_string_len { return false }
+                        if !val_within_depth(t.nodes[lni].items[ei].val, max_string_len, cap, depth + 1) { return false }
+                    }
+                }
+            }
+            true
+        },
+    }
+}
+
+fn json_map_fields_into(mut out: str, m: ScriptMap, depth: u64, cap: u64, budget: u64, sp: Span) fails { ScriptError } {
+    let wn: u64 = 0
+    match m {
+        .Small(sm) => {
+            for i in 0..sm.items.len() {
+                if i >= sm.items.len() { break }
+                if wn > 0 { jpush_str_checked(mut out, ",", budget, sp)? }
+                jescape_into(mut out, sm.items[i].key, budget, sp)?
+                jpush_str_checked(mut out, ":", budget, sp)?
+                jstringify_into(mut out, sm.items[i].val, depth + 1, cap, budget, sp)?
+                wn += 1
+            }
+        },
+        .Tree(t) => {
+            let leaves = bt_leaf_list_t(t)
+            for lni in leaves {
+                if lni >= t.nodes.len() { continue }
+                for ei in 0..t.nodes[lni].items.len() {
+                    if ei >= t.nodes[lni].items.len() { break }
+                    if wn > 0 { jpush_str_checked(mut out, ",", budget, sp)? }
+                    jescape_into(mut out, t.nodes[lni].items[ei].key, budget, sp)?
+                    jpush_str_checked(mut out, ":", budget, sp)?
+                    jstringify_into(mut out, t.nodes[lni].items[ei].val, depth + 1, cap, budget, sp)?
+                    wn += 1
+                }
+            }
+        },
+    }
+}
+
+fn json_map_supported(m: ScriptMap, cap: u64, depth: u64) -> bool {
+    match m {
+        .Small(sm) => {
+            for i in 0..sm.items.len() { if i < sm.items.len() { if !json_supported_type(sm.items[i].val, cap, depth + 1) { return false } } }
+            true
+        },
+        .Tree(t) => {
+            for ni in 0..t.nodes.len() {
+                if t.nodes[ni].children.len() != 0 { continue }
+                for ei in 0..t.nodes[ni].items.len() {
+                    if ei < t.nodes[ni].items.len() {
+                        if !json_supported_type(t.nodes[ni].items[ei].val, cap, depth + 1) { return false }
+                    }
+                }
+            }
+            true
+        },
+    }
+}
+
+pub fn map_for_in_snapshot(m: ScriptMap) -> (Vec<Val>, Vec<Val>) {
+    let keys: Vec<Val> = []
+    let vals: Vec<Val> = []
+    match m {
+        .Small(sm) => {
+            for i in 0..sm.items.len() {
+                if i < sm.items.len() { keys.push(Val.Text(sm.items[i].key.clone())); vals.push(sm.items[i].val.clone()) }
+            }
+        },
+        .Tree(t) => {
+            let leaves = bt_leaf_list_t(t)
+            for lni in leaves {
+                if lni >= t.nodes.len() { continue }
+                for i in 0..t.nodes[lni].items.len() {
+                    if i < t.nodes[lni].items.len() {
+                        keys.push(Val.Text(t.nodes[lni].items[i].key.clone()))
+                        vals.push(t.nodes[lni].items[i].val.clone())
+                    }
+                }
+            }
+        },
+    }
+    (keys, vals)
+}
+
+
+pub fn map_entries_content_mem(m: ScriptMap) -> u64 {
+    let total: u64 = 64
+    match m {
+        .Small(sm) => {
+            for i in 0..sm.items.len() {
+                if i < sm.items.len() { total = sm_sat_add(total, sm_sat_add(val_mem(sm.items[i].val), sm.items[i].key.len() + 32)) }
+            }
+        },
+        .Tree(t) => {
+            let leaves = bt_leaf_list_t(t)
+            for lni in leaves {
+                if lni >= t.nodes.len() { continue }
+                let n_it = t.nodes[lni].items.len()
+                for i in 0..n_it {
+                    if i < t.nodes[lni].items.len() {
+                        total = sm_sat_add(total, sm_sat_add(val_mem(t.nodes[lni].items[i].val), t.nodes[lni].items[i].key.len() + 32))
+                    }
+                }
+            }
+        },
+    }
+    total
+}
+
+pub fn map_place_put_dm(mut m: ScriptMap, steps: [PlaceStep], sidx: u64, idx_vals: [Val], dm: i64, move new_v: Val) {
+    if sidx >= steps.len() { return }
+    if sidx > 1024 { return }
+    let last = sidx + 1 == steps.len()
+    let (mkey, has_key) = map_step_key(steps, sidx, idx_vals)
+    if !has_key { return }
+    let k = std.mem.replace(mut m, empty_small())
+    match move k {
+        .Small(sm) => {
+            let (pos, found) = map_search(sm.items.view_of(), mkey)
+            if found && pos < sm.items.len() {
+                if last {
+                    sm.items[pos].val = new_v
+                    sm.bytes = sm_add_signed(sm.bytes, dm)
+                    m = ScriptMap.Small(sm)
+                    return
+                }
+                let ch = std.mem.replace(mut sm.items[pos].val, Val.Unit)
+                let ch2 = ch
+                put_taken_steps(mut ch2, steps, sidx + 1, idx_vals, dm, move new_v)
+                sm.items[pos].val = ch2
+                sm.bytes = sm_add_signed(sm.bytes, dm)
+                m = ScriptMap.Small(sm)
+                return
+            }
+            m = ScriptMap.Small(sm)
+        },
+        .Tree(t) => {
+            let (lni, pos, found) = bt_lookup_t(t, mkey)
+            if found && lni < t.nodes.len() && pos < t.nodes[lni].items.len() {
+                if last {
+                    t.nodes[lni].items[pos].val = new_v
+                    t.bytes = sm_add_signed(t.bytes, dm)
+                    m = ScriptMap.Tree(t)
+                    return
+                }
+                let ch = std.mem.replace(mut t.nodes[lni].items[pos].val, Val.Unit)
+                let ch2 = ch
+                put_taken_steps(mut ch2, steps, sidx + 1, idx_vals, dm, move new_v)
+                t.nodes[lni].items[pos].val = ch2
+                t.bytes = sm_add_signed(t.bytes, dm)
+                m = ScriptMap.Tree(t)
+                return
+            }
+            m = ScriptMap.Tree(t)
+        },
+    }
 }

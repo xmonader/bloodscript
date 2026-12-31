@@ -356,18 +356,13 @@ fn jstringify_into(mut out: str, v: Val, depth: u64, cap: u64, budget: u64, sp: 
         },
         .Obj(fs) => {
             jpush_str_checked(mut out, "{", budget, sp)?
-            let leaves = map_leaf_list(fs)
-            let wn: u64 = 0
-            for lni in leaves {
-                if lni >= fs.nodes.len() { continue }
-                for ei in 0..fs.nodes[lni].items.len() {
-                    if ei >= fs.nodes[lni].items.len() { break }
-                    if wn > 0 { jpush_str_checked(mut out, ",", budget, sp)? }
-                    jescape_into(mut out, fs.nodes[lni].items[ei].key, budget, sp)?
-                    jpush_str_checked(mut out, ":", budget, sp)?
-                    jstringify_into(mut out, fs.nodes[lni].items[ei].val, depth + 1, cap, budget, sp)?
-                    wn += 1
-                }
+            let ents = fs.entries()
+            for ei in 0..ents.len() {
+                if ei >= ents.len() { break }
+                if ei > 0 { jpush_str_checked(mut out, ",", budget, sp)? }
+                jescape_into(mut out, ents[ei].key, budget, sp)?
+                jpush_str_checked(mut out, ":", budget, sp)?
+                jstringify_into(mut out, ents[ei].val, depth + 1, cap, budget, sp)?
             }
             jpush_str_checked(mut out, "}", budget, sp)?
         },
@@ -396,16 +391,11 @@ fn json_supported_type(v: Val, cap: u64, depth: u64) -> bool {
             true
         },
         .Obj(fs) => {
-            for ni in 0..fs.nodes.len() {
-                if fs.nodes[ni].children.len() != 0 { continue }
-                for ei in 0..fs.nodes[ni].items.len() {
-                    if ei < fs.nodes[ni].items.len() {
-                        if !json_supported_type(fs.nodes[ni].items[ei].val, cap, depth + 1) { return false }
-                    }
-                }
+            let ents = fs.entries()
+            for ei in 0..ents.len() {
+                if ei < ents.len() && !json_supported_type(ents[ei].val, cap, depth + 1) { return false }
             }
-            true
-        },
+            true        },
         _ => false,
     }
 }

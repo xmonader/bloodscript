@@ -46,17 +46,7 @@ pub fn all_method_names() -> Vec<str> {
 }
 
 pub fn map_keys_hint(m: ScriptMap, key: str) -> str {
-    let ks: Vec<str> = []
-    let leaves = map_leaf_list(m)
-    for lni in leaves {
-        if ks.len() >= 512 { break }
-        if lni >= m.nodes.len() { continue }
-        for ei in 0..m.nodes[lni].items.len() {
-            if ks.len() >= 512 { break }
-            if ei < m.nodes[lni].items.len() { ks.push(m.nodes[lni].items[ei].key.clone()) }
-        }
-    }
-    did_you_mean_for(key, ks)
+    map_keys_hint_impl(m, key)
 }
 
 fn source_line_at(src: str, want: u64) -> Option<str> {

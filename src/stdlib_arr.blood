@@ -258,22 +258,8 @@ pub fn run_array_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, h
         if recv is .Obj(fs) && args[0] is .Obj(os) {
             need_mem(sat_add_u64(val_mem(recv), sat_add_u64(val_mem(args[0]), 128)), headroom, sp)?
             let out_fs = ScriptMap.new()
-            let la = map_leaf_list(fs)
-            for lni in la {
-                if lni < fs.nodes.len() {
-                    for ei in 0..fs.nodes[lni].items.len() {
-                        if ei < fs.nodes[lni].items.len() { out_fs.set(fs.nodes[lni].items[ei].key, fs.nodes[lni].items[ei].val.clone()) }
-                    }
-                }
-            }
-            let lb = map_leaf_list(os)
-            for lni in lb {
-                if lni < os.nodes.len() {
-                    for ei in 0..os.nodes[lni].items.len() {
-                        if ei < os.nodes[lni].items.len() { out_fs.set(os.nodes[lni].items[ei].key, os.nodes[lni].items[ei].val.clone()) }
-                    }
-                }
-            }
+            for mf in fs.entries() { out_fs.set(mf.key, mf.val.clone()) }
+            for mf in os.entries() { out_fs.set(mf.key, mf.val.clone()) }
             return Val.Obj(out_fs)
         }
     }
@@ -282,16 +268,7 @@ pub fn run_array_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, h
         if recv is .Obj(fs) {
             need_mem(sat_add_u64(val_mem(recv) * 2, fs.len() * 96 + 128), headroom, sp)?
             let out: Vec<Val> = []
-            let leaves = map_leaf_list(fs)
-            for lni in leaves {
-                if lni < fs.nodes.len() {
-                    for ei in 0..fs.nodes[lni].items.len() {
-                        if ei < fs.nodes[lni].items.len() {
-                            out.push(Val.Arr([Val.Text(fs.nodes[lni].items[ei].key.clone()), fs.nodes[lni].items[ei].val.clone()]))
-                        }
-                    }
-                }
-            }
+            for mf in fs.entries() { out.push(Val.Arr([Val.Text(mf.key.clone()), mf.val.clone()])) }
             return Val.Arr(out)
         }
     }

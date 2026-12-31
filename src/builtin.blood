@@ -225,23 +225,11 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
     }
     if id == B_KEYS {
         let arr: Vec<Val> = if recv is .Obj(fs) {
-            let leaves = map_leaf_list(fs)
-            let need: u64 = 64
-            for lni in leaves {
-                if lni < fs.nodes.len() {
-                    for ei in 0..fs.nodes[lni].items.len() {
-                        if ei < fs.nodes[lni].items.len() { need += fs.nodes[lni].items[ei].key.len() + 40 }
-                    }
-                }
-            }
-            need_mem(need, headroom, sp)?
-            let out: Vec<Val> = []
-            for lni in leaves {
-                if lni < fs.nodes.len() {
-                    for ei in 0..fs.nodes[lni].items.len() {
-                        if ei < fs.nodes[lni].items.len() { out.push(Val.Text(fs.nodes[lni].items[ei].key.clone())) }
-                    }
-                }
+            need_mem(sat_add(64, sat_add(fs.len() * 48, map_entries_content_mem(fs))), headroom, sp)?
+            let ents = fs.entries()
+            let out: Vec<Val> = Vec.with_capacity(ents.len())
+            for ei in 0..ents.len() {
+                if ei < ents.len() { out.push(Val.Text(ents[ei].key.clone())) }
             }
             out
         } else {
@@ -251,23 +239,11 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
     }
     if id == B_VALUES {
         let arr: Vec<Val> = if recv is .Obj(fs) {
-            let leaves = map_leaf_list(fs)
-            let need: u64 = 64
-            for lni in leaves {
-                if lni < fs.nodes.len() {
-                    for ei in 0..fs.nodes[lni].items.len() {
-                        if ei < fs.nodes[lni].items.len() { need += val_mem(fs.nodes[lni].items[ei].val) }
-                    }
-                }
-            }
-            need_mem(need, headroom, sp)?
-            let out: Vec<Val> = []
-            for lni in leaves {
-                if lni < fs.nodes.len() {
-                    for ei in 0..fs.nodes[lni].items.len() {
-                        if ei < fs.nodes[lni].items.len() { out.push(fs.nodes[lni].items[ei].val.clone()) }
-                    }
-                }
+            need_mem(sat_add(64, map_entries_content_mem(fs)), headroom, sp)?
+            let ents = fs.entries()
+            let out: Vec<Val> = Vec.with_capacity(ents.len())
+            for ei in 0..ents.len() {
+                if ei < ents.len() { out.push(ents[ei].val.clone()) }
             }
             out
         } else {

@@ -129,21 +129,8 @@ fn prep_hof_input(kind: u64, move recv: Val, sp: Span) -> HofInp fails { ScriptE
     if kind == H_MAP_VALUES || kind == H_FILTER {
         if recv is .Obj(_) {
             let fs = match move recv { .Obj(mfs) => mfs, _ => ScriptMap.new() }
-            let items: Vec<Val> = []
-            let keys: Vec<Val> = []
-            let leaves = map_leaf_list(fs)
-            for lni in leaves {
-                if lni >= fs.nodes.len() { continue }
-                let n_it = fs.nodes[lni].items.len()
-                for i in 0..n_it {
-                    if i < fs.nodes[lni].items.len() {
-                        let v = std.mem.replace(mut fs.nodes[lni].items[i].val, Val.Unit)
-                        items.push(v)
-                        keys.push(Val.Text(fs.nodes[lni].items[i].key.clone()))
-                    }
-                }
-            }
-            return HofInp { items: items, pivot: Val.Arr(keys) }
+            let pair = map_take_all_entries(fs)
+            return HofInp { items: pair.0, pivot: Val.Arr(pair.1) }
         }
     }
     HofInp { items: take_array_items(move recv, sp)?, pivot: Val.Unit }

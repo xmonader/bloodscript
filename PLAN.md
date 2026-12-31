@@ -162,18 +162,21 @@ Later: optional optimiser passes and `lsp` (script modules are delivered in mile
      error** (`to_int on NaN or infinity` / `to_int out of i64 range`), never `0` or a clamped value, and
      never traps. `to_float` converts `i64` to `f64` and passes `f64` through.
 4. Maps, places and value depth (milestone 2):
-   - Map representation (updated round 9 item 2, superseding the milestone-2 sorted `Vec<MapField>`): a
-     **hash-free B+ tree** in `pub struct ScriptMap` (leaf capacity 32 entries, flat `Vec<BNode>` arena of
-     node-index links, free-list node reuse, root promotion on merge, non-root occupancy >= 16), carried in
-     `Val.Obj(ScriptMap)`. Search is `O(log n)` via binary search per node; insert, `m[k] = v`, `m[k] += 1`
-     and remove shift at most 32 entries per affected leaf plus bounded node splits/borrows/merges, so real
-     work and charged steps are `O(log n)` rather than `O(n)` shifts. It uses **no hashing at all**, so hash
-     flooding from untrusted keys remains impossible and no RNG/`std.sys.Random` cap is needed in a
-     `caps: []` library. Keys iterate in sorted order; `val_eq` compares leaf streams in `O(n)` without
-     cloning values. `val_mem` logical formula stays `64 + sum(val_mem(val) + key.len() + 24)` so cached slot
-     byte deltas remain exact and `recount_mem` invariants hold. Small maps (<= 32 entries) are a single
-     root leaf node (`nodes` Vec of 1 element plus one `items` Vec). Embedder API and `Call.script_map` are
-     documented in `docs/embedding.md`; historical sorted-Vec benchmark numbers below are kept as records.
+   - Map representation (updated round 10 item 1, superseding round-9 struct/free-list layout): `ScriptMap`
+     is a `pub enum` in `Val.Obj(ScriptMap)` with two hash-free forms: `Small` (`0..32` entries in one sorted
+     `Vec<MapField>`, **zero** allocation when empty, no tree arena) and `Tree` (above 32 entries, a **hash-free
+     B+ tree**, leaf capacity 32, `Vec<BNode>` arena with node-index links and **no free-list slots** — removed
+     nodes are merged/borrowed then compacted out of the arena once per `remove`, so clone is compact and
+     removed nodes are released). Ascending-edge leaf splits use left 28 / right 5 (non-root sequential
+     leaves >= 28/32 = 87% full, measured min 28 avg 87% at 10,000 keys); internal occupancy bounds keep
+     `O(log n)` height. Search, insert, `m[k] = v`, `m[k] += 1` and remove take `O(log n)` comparisons and
+     bounded shifts (`<= 32` entries per leaf). It uses **no hashing**, so hash flooding is impossible and
+     keys iterate in sorted order. `val_mem` of a map is an exact cached byte count (`map_val_mem` is `O(1)`
+     on `Tree` and small bounded sum on `Small`) covering node/item `Vec` buffer lengths, separator and
+     entry string heap (`0` for <= 23-byte SSO strings, `len + 40` above) and `val_mem` of entry values.
+     Cached `bytes` depends on `len` and contents (never `Vec.cap()`), so structural `.clone()` preserves it
+     exactly and `map_invariants_ok` audits `bytes` against full recomputation. Embedder API and
+     `Call.script_map` are documented in `docs/embedding.md`; historical benchmark numbers below stay as records.
    - Indexing: `a[i]` on arrays requires an `i64` index in `0..a.len()`, else `index out of range` at the
      `[` span. `m.key` and `m["key"]` read map fields; a missing key is a `missing key '...'` script error
      at the field/index span. Indexing non-containers is a positioned script error.
@@ -1316,3 +1319,48 @@ Instructions are not time: the least loaded of the two runs had `fib12` at 1.50x
   generic message, and `Scope.variable_names` (used by `:vars`) filters `__bs_` names. `type_of`/`to_string`
   outputs and traces tested to contain no `__bs_`. Regression tests in `src/r10_err_report_tests.blood` and
   `scripts/cli_integration.py` (verified failing before the fix).
+
+### Round 10 item 1 (map representation and memory accounting fix): done
+
+- Root causes fixed:
+  1. Old free-list arena nodes and node `Vec` spare capacity were cloned and retained after removals
+     (`val_mem` formula ignored node overhead). Removed nodes are now compacted out of the arena on every
+     `remove`, and `Small` maps are one plain sorted `Vec<MapField>` (`SmallMap { items, bytes }`, 32-byte
+     struct + bytes; `ScriptMap` fits in <= 64 B so `Val` stays 72 B). Empty maps allocate zero heap and
+     convert to `Small` when a tree shrinks to `<= 32` entries (or 0).
+  2. `val_mem` now covers node/item buffer lengths and string heap costs via cached `bytes` maintained on
+     every map mutation. Because cached `bytes` uses `len` rather than `cap()`, `.clone()` is exact without
+     recomputation and `map_invariants_ok` audits `bytes` against `tree_expected_bytes`/`small_map_calc`.
+  3. VM place paths (`place_take_plain`/`place_put_taken` for method receivers, single-pass
+     `map_apply_store_step` for direct stores) update cached map bytes by exact deltas and never walk a
+     whole receiver container (`val_mem` on whole arrays during `place_take`/`place_store` had caused O(n)
+     work per push in general method calls). Stack push fast path reuses the top operand slot in place.
+- Deterministic `std.perf.heap_bytes()` tests in `src/r10_map_mem_tests.blood` and layout/fill tests in
+  `src/r10_map_struct_tests.blood`: empty, 1, 17, 33, 200, 10,000 entries; ascending, descending, permuted;
+  emptied; emptied (and half-removed) then copied; arrays after pops/`remove(0)` then copied, strings,
+  closures, top-level variables, mixed nested stores with caught errors (`map_invariants_ok` deep and
+  `recount_mem == memory_used`). Verified that the three memory-ratio tests fail on pre-fix commit
+  `7add3a6` (empty map clone allocated 392 bytes pre-fix vs 0 after; normal maps were 160-195% of `val_mem`
+  vs 50-92% after; emptied map failed ratio/compaction checks).
+- Measured before/after RSS loops and compact heap ratios: see `docs/security.md` table (emptied-map loop
+  28.2x -> 1.45x, empty-map loop 8.4x -> 1.45x, 1-key map loop 8.0x -> 2.72x, ascending map 6.0x -> 2.61x;
+  array/string loops unchanged at ~2.4-2.8x). Worst observed factor real RSS / budget is ~2.8x, documented
+  with `max_memory ~ R/3` sizing guidance.
+- Instruction gate (`blood bench --hw --samples 21 --warmup-ms 50 --min-ms 50 --json`; no wall-clock
+  benchmark numbers recorded): every `bench/` benchmark is within +5% of `9cae0d9` (worst +1.33%):
+
+| Benchmark (`bloodscript_bench.*`) | `9cae0d9` instr/iter | round-10 instr/iter | ratio vs `9cae0d9` |
+|---|---:|---:|---:|
+| `bench_bs_array_build_3000` | 4,147,815 | 3,524,266 | 0.8497x (-15.03%) |
+| `bench_bs_array_iter_1500` | 6,778,493 | 6,477,943 | 0.9557x (-4.43%) |
+| `bench_bs_fib12` | 1,105,601 | 1,108,765 | 1.0029x (+0.29%) |
+| `bench_bs_local_handoff_64` | 2,815,230 | 2,407,725 | 0.8552x (-14.48%) |
+| `bench_bs_loop_20k` | 9,125,712 | 9,226,407 | 1.0110x (+1.10%) |
+| `bench_bs_nested_store_10k` | 45,217,960 | 45,629,876 | 1.0091x (+0.91%) |
+| `bench_map_secure_map_contains_256` | 12,282 | 12,282 | 1.0000x (0.00%) |
+| `bench_map_sorted_vec_contains_256` | 36,252 | 36,735 | 1.0133x (+1.33%) |
+
+  bloodscript / `pkg/lua` `instr_per_iter` ratios at `9cae0d9` -> round 10: `array_build` 0.4702 -> **0.4011**,
+  `array_iter` 1.3484 -> **1.2931**, `fib12` 1.1946 -> **1.1981**, `loop_20k` 0.8116 -> **0.8205**,
+  `nested_store` 0.9784 -> **0.9841**.
+

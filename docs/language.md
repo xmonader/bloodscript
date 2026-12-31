@@ -27,7 +27,7 @@ open block comment is closed.
 | f64 | `1.5`, `0.0`, `1e-3`, `1_000.25` | 64-bit IEEE float. A `.` or exponent makes a literal a float. |
 | string | `"hello\nworld"`, `` `raw\n$literal` `` | UTF-8 strings. `"..."` supports escapes and interpolation and allows literal multi-line newlines. Backtick strings are raw: no escapes, no interpolation, multi-line allowed. |
 | array | `[1, 2, 3]` | Ordered sequence; elements can have different types. |
-| map | `#{ name: 1, "k 2": 2 }` | String-keyed map kept sorted by key in a hash-free B+ tree (`O(log n)` lookup/insert/remove with bounded leaf shifts). Duplicate literal keys are compile errors. |
+| map | `#{ name: 1, "k 2": 2 }` | String-keyed map kept sorted by key, hash-free (a single sorted `Vec` up to 32 entries, B+ tree above; `O(log n)` lookup/insert/remove with bounded leaf shifts). Duplicate literal keys are compile errors. |
 | function | `fn` declarations and closures `{ x => x * 2 }` | First-class values, stored in variables/arrays/maps and called through values. |
 | handle | Created by host functions | Opaque host object (`Val.Handle { kind, id }`), compared by identity, displayed `<Kind #id>`. |
 

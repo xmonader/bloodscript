@@ -1,0 +1,45 @@
+namespace bloodscript
+
+fn seq_key_pad(i: u64) -> str {
+    let d = if i < 10 { 1 } else if i < 100 { 2 } else if i < 1000 { 3 } else if i < 10000 { 4 } else { 5 }
+    let z = "0000000000"[0..(8 - d)]
+    "k${z}${i}"
+}
+
+test "r10 ScriptMap representation is compact in memory layout" {
+    // ScriptMap stays <= 64 bytes so Val remains 72 bytes (no enum blowup in every array slot).
+    assert std.mem.size_of<ScriptMap>() <= 64
+    assert std.mem.size_of<Val>() == 72
+    let em = ScriptMap.new()
+    match em {
+        .Small(sm) => {
+            assert sm.items.len() == 0 && sm.items.cap() == 0
+            assert map_val_mem(em) <= 128
+        },
+        .Tree(_) => assert false,
+    }
+}
+
+test "r10 ascending insertion leaves B+ tree leaves nearly full and accounting exact" {
+    let m = ScriptMap.new()
+    for i in 0..10000 { m.set(seq_key_pad(i), Val.Int(i.to_i64())) }
+    match m {
+        .Tree(t) => {
+            let leaves = bt_leaf_list_t(t)
+            assert leaves.len() > 200
+            let sum_occ: u64 = 0
+            let min_occ: u64 = 999
+            for lni in leaves {
+                let occ = t.nodes[lni].items.len()
+                sum_occ += occ
+                if occ < min_occ { min_occ = occ }
+            }
+            let avg_pct = sum_occ * 100 / (leaves.len() * 32)
+            assert min_occ >= 28
+            assert avg_pct >= 85
+            // Tracked byte accounting equals full independent recount.
+            assert map_invariants_ok(m)
+        },
+        .Small(_) => assert false,
+    }
+}
