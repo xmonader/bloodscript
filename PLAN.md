@@ -1364,3 +1364,24 @@ Instructions are not time: the least loaded of the two runs had `fib12` at 1.50x
   `array_iter` 1.3484 -> **1.2931**, `fib12` 1.1946 -> **1.1981**, `loop_20k` 0.8116 -> **0.8205**,
   `nested_store` 0.9784 -> **0.9841**.
 
+
+## Status — regex, dates and path natives
+
+- `regex_match`, `regex_find`, `regex_find_all`, `regex_replace`, `regex_split` over an automaton engine
+  (`re_compile.blood`, `re_vm.blood`, `stdlib_regex.blood`): pattern at most 4,096 bytes, program at most
+  10,000 instructions, 4 work units per step, budget taken from the script's remaining steps.
+- `format_time`, `parse_time`, `time_parts`, `time_from_parts`: UTC, epoch seconds as int or float.
+- CLI natives `is_dir`, `is_file`, `rename`, `cwd`, `path_join`, `path_dir`, `path_base`, `path_ext`,
+  `path_normalize`. They are registered as yielding, so a script's own `fn` or variable of the same name wins.
+- Arrays built by built-ins are allocated at their exact length; the worst observed RSS factor is about
+  2.9x (`docs/security.md`), superseding the ~2.8x figure above.
+
+Known gaps:
+
+- Regex: no backreferences, lookaround, named groups or POSIX classes; `\d \w \s \b` and `(?i)` are ASCII.
+- Regex memory checks are upper bounds, so a script close to `max_memory` can be refused early. When a
+  replacement overflows its output limit the engine does not report its work; a fixed share is charged.
+- Dates: UTC and numeric offsets only (no time zone names), years 0001 to 9999.
+- The new CLI natives are free calls only. `cwd()` returns `"."` on the in-memory test filesystem, and
+  `is_dir` / `is_file` on symlinks are not covered by tests.
+- The 100,000-entry map test can exceed the default 30 s test timeout on a heavily loaded machine.

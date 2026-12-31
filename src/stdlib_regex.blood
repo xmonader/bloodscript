@@ -7,8 +7,8 @@ namespace bloodscript
 pub const REGEX_MAX_PATTERN_BYTES: u64 = 4_096
 /// Largest compiled program, in instructions.
 pub const REGEX_MAX_PROG: u64 = 10_000
-/// Engine work units bought by one script step. Measured on a release build, a step spent this way
-/// takes 10 to 130 ns, about the same as a step of a plain script loop (80 to 130 ns).
+/// Engine work units bought by one script step. Measured on a release build, a step spent on a regex
+/// built-in takes 10 to 70 ns, against 40 to 100 ns for a step of a plain loop, index or map insert.
 pub const REGEX_WORK_PER_STEP: u64 = 4
 
 /// Memory held while compiling, per pattern byte (characters, syntax tree, classes) and per

@@ -130,6 +130,32 @@ overhead in mind.
 - Pausing a `Runner` at slice boundaries never bypasses `max_steps`, memory, string or depth limits: the
   slice budget yields between instructions (`VmExit.Yield`), distinct from limit failures.
 
+### 6. Regular expressions cannot run away
+
+The `regex_*` built-ins use the library's own automaton engine. It does not backtrack over the text once per
+possibility, so `(a+)+$` costs the same order of work as `a+$`: the work of one search is bounded by the
+program size times the text length. Repeated searches can still be quadratic (`find_all` of `a+b|a` on a
+long run of `a` scans to the end for every match), which the step budget stops.
+
+- The pattern is at most **4,096 bytes** and the compiled program at most **10,000 instructions**, both
+  checked before the work they bound. At most 64 capture groups and 64 levels of nesting.
+- Steps are charged for the pattern (before compiling, also when compiling then fails), for the program, for
+  decoding the text and for building results. The engine gets the script's **remaining** steps as its work
+  budget, **4 work units per step** (a unit is one instruction, position, capture slot copied or class range
+  tried), and what it used is charged afterwards. An unlimited `max_steps` stays unlimited.
+- Measured on a release build, a step spent on a regex built-in takes 10 to 70 ns of real time, against 40
+  to 100 ns for a step of a plain loop, array index or map insert. So a regex cannot buy more time per step
+  than ordinary code.
+- Compile memory, the decoded text, the search threads and the results are checked against the memory
+  left **before** they are allocated; `find_all` and `split` stop at the number of items that would fit.
+  These checks are upper bounds, so a script close to its limit may be refused a little early. Result
+  strings obey `max_string_len`.
+- Exceeding the pattern, program, step, memory or string limit ends the script and cannot be caught. Only a
+  malformed pattern or replacement is a catchable error.
+
+The date built-ins check the format and output length against `max_string_len` and the memory left before
+building the text.
+
 ## What the sandbox does **not** guarantee
 
 1. **Host natives and `Host` layers are trusted code.** Anything reachable through a registered native
