@@ -38,6 +38,7 @@ pub fn all_builtin_names() -> Vec<str> {
         "flatten", "unique", "min", "max", "sum", "first", "last", "fill", "sort_desc", "merge", "entries", "abs", "clamp",
         "floor", "ceil", "round", "sqrt", "pow", "sin", "cos", "tan", "log", "format", "json_parse", "json_stringify",
         "ord", "chr", "is_digit", "is_alpha", "is_alnum", "is_space", "is_upper", "is_lower", "trim_start", "trim_end", "rfind", "split_once", "to_radix",
+        "exp", "log2", "log10", "asin", "acos", "atan", "atan2", "trunc", "sign", "is_nan",
         "map", "filter", "reduce", "each", "any", "all", "find", "sort", "sort_by", "map_values", "group_by",
     ]
 }

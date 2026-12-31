@@ -161,6 +161,12 @@ print([1, 2, 3, 4].group_by({ x => if x % 2 == 0 { "even" } else { "odd" } }))
 | `pow(x, y)` | `f64` `x^y` (IEEE rules for domain/overflow). |
 | `sin(x)`, `cos(x)`, `tan(x)` | `f64` trig functions on radians. |
 | `log(x)` | Natural logarithm (`ln`); non-positive domains follow IEEE (`log(1) == 0.0`). |
+| `PI` *(added)* | The constant 3.141592653589793. A variable, `const` or function named `PI` shadows it; assigning to the built-in is a compile error. |
+| `exp(x)`, `log2(x)`, `log10(x)` *(added)* | `f64` results; non-positive logarithm arguments follow IEEE. |
+| `asin(x)`, `acos(x)`, `atan(x)`, `atan2(y, x)` *(added)* | `f64` inverse trig in radians; `asin`/`acos` outside `[-1, 1]` give `NaN`. |
+| `trunc(x)` *(added)* | Rounds towards zero; like `floor`, an integer is returned unchanged and a float gives a `Float`. |
+| `sign(x)` *(added)* | `-1`, `0` or `1` for an integer; a `Float` for a float, keeping signed zero and `NaN`. |
+| `is_nan(x)` *(added)* | `true` only for a float `NaN`. |
 | `format(x, decimals)` | Fixed-decimal string. `decimals` integer `0..=18`. Int input pads exact digits with `.` and zeros (no `2^53` loss); float input rounds half away from zero. Also method `x.format(d)`. |
 | `format(tpl, ...args)` | Template string formatter: `{}` inserts `to_string` of next argument (strings inserted raw), `{{` and `}}` emit literal braces. Too few, too many or malformed `{}` placeholders are script errors. Method `tpl.format(...)` works too. |
 
@@ -169,6 +175,8 @@ print(format("{} costs {}", "book", format(19.5, 2)))
 print(format("{{x}} = {}", 3))
 print((-2.5).round())
 print(7.floor())
+print([sign(-8), trunc(-2.7), log10(1000), atan2(0, 1), is_nan(sqrt(-1))])
+print(format(PI * 2 * 2, 3))
 ```
 
 ```out
@@ -176,6 +184,8 @@ book costs 19.50
 {x} = 3
 -3.0
 7
+[-1, -2.0, 3.0, 0.0, true]
+12.566
 ```
 
 ## JSON

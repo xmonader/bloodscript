@@ -61,6 +61,16 @@ pub const B_TRIM_END: u64 = 76
 pub const B_RFIND: u64 = 77
 pub const B_SPLIT_ONCE: u64 = 78
 pub const B_TO_RADIX: u64 = 79
+pub const B_EXP: u64 = 80
+pub const B_LOG2: u64 = 81
+pub const B_LOG10: u64 = 82
+pub const B_ASIN: u64 = 83
+pub const B_ACOS: u64 = 84
+pub const B_ATAN: u64 = 85
+pub const B_ATAN2: u64 = 86
+pub const B_TRUNC: u64 = 87
+pub const B_SIGN: u64 = 88
+pub const B_IS_NAN: u64 = 89
 
 /// The name of a built-in that existing scripts may already use for their own things, else `.None`.
 pub fn added_builtin_name(bid: u64) -> Option<str> {
@@ -77,6 +87,16 @@ pub fn added_builtin_name(bid: u64) -> Option<str> {
     if bid == B_RFIND { return .Some("rfind") }
     if bid == B_SPLIT_ONCE { return .Some("split_once") }
     if bid == B_TO_RADIX { return .Some("to_radix") }
+    if bid == B_EXP { return .Some("exp") }
+    if bid == B_LOG2 { return .Some("log2") }
+    if bid == B_LOG10 { return .Some("log10") }
+    if bid == B_ASIN { return .Some("asin") }
+    if bid == B_ACOS { return .Some("acos") }
+    if bid == B_ATAN { return .Some("atan") }
+    if bid == B_ATAN2 { return .Some("atan2") }
+    if bid == B_TRUNC { return .Some("trunc") }
+    if bid == B_SIGN { return .Some("sign") }
+    if bid == B_IS_NAN { return .Some("is_nan") }
     .None
 }
 
@@ -175,6 +195,16 @@ pub fn stdlib_builtin_by_name(name: str) -> Option<u64> {
     if name == "rfind" { return .Some(B_RFIND) }
     if name == "split_once" { return .Some(B_SPLIT_ONCE) }
     if name == "to_radix" { return .Some(B_TO_RADIX) }
+    if name == "exp" { return .Some(B_EXP) }
+    if name == "log2" { return .Some(B_LOG2) }
+    if name == "log10" { return .Some(B_LOG10) }
+    if name == "asin" { return .Some(B_ASIN) }
+    if name == "acos" { return .Some(B_ACOS) }
+    if name == "atan" { return .Some(B_ATAN) }
+    if name == "atan2" { return .Some(B_ATAN2) }
+    if name == "trunc" { return .Some(B_TRUNC) }
+    if name == "sign" { return .Some(B_SIGN) }
+    if name == "is_nan" { return .Some(B_IS_NAN) }
     .None
 }
 
@@ -193,7 +223,8 @@ pub fn stdlib_want_total(bid: u64) -> u64 {
         bid == B_SORT_DESC || bid == B_ENTRIES || bid == B_ABS || bid == B_FLOOR || bid == B_CEIL ||
         bid == B_ROUND || bid == B_SQRT || bid == B_SIN || bid == B_COS || bid == B_TAN || bid == B_LOG ||
         bid == B_JSON_PARSE || bid == B_JSON_STRINGIFY ||
-        (bid >= B_ORD && bid <= B_TRIM_END) { return 1 }
+        (bid >= B_ORD && bid <= B_TRIM_END) ||
+        (bid >= B_EXP && bid <= B_ATAN) || (bid >= B_TRUNC && bid <= B_IS_NAN) { return 1 }
     2
 }
 
@@ -208,6 +239,7 @@ pub fn stdlib_bad_arity_msg(bid: u64, name: str, total: u64) -> str {
 
 pub fn stdlib_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
     if id >= B_ORD && id <= B_TO_RADIX { return text_builtin_step_cost(id, recv) }
+    if id >= B_EXP && id <= B_IS_NAN { return 4 }
     if id >= B_ABS && id <= B_FORMAT { return num_builtin_step_cost(id, recv, args) }
     if id >= B_ARR_SLICE && id <= B_ENTRIES { return array_builtin_step_cost(id, recv, args) }
     if id == B_JSON_PARSE {
@@ -221,6 +253,10 @@ pub fn stdlib_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
 pub fn run_stdlib_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, headroom: u64, sp: Span) -> (Val, Val, i64) fails { ScriptError } {
     if id >= B_ORD && id <= B_TO_RADIX {
         let out = run_text_builtin(id, recv, args, limits, headroom, sp)?
+        return (out, Val.Unit, 0)
+    }
+    if id >= B_EXP && id <= B_IS_NAN {
+        let out = run_math_builtin(id, recv, args, sp)?
         return (out, Val.Unit, 0)
     }
     if id >= B_ABS && id <= B_FORMAT {

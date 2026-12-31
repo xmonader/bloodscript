@@ -1,0 +1,44 @@
+namespace bloodscript
+
+fn m9_close(src: str, want: f64) -> bool fails { ScriptError } {
+    let v = run_plain(src)?
+    if v is .Float(f) && (f - want).abs() < 0.000000000001 { return true }
+    dbg(val_display(v))
+    false
+}
+
+test "m9 math functions" {
+    assert m9_close("exp(0)", 1.0)?
+    assert m9_close("exp(1)", 2.718281828459045)?
+    assert m9_close("8.log2()", 3.0)?
+    assert m9_close("1000.log10()", 3.0)?
+    assert m9_close("asin(1)", 1.5707963267948966)?
+    assert m9_close("acos(1.0)", 0.0)?
+    assert m9_close("atan(1)", 0.7853981633974483)?
+    assert m9_close("atan2(1, -1)", 2.356194490192345)?
+    assert m9_close("(-1.0).atan2(0)", -1.5707963267948966)?
+    assert m9_show("[asin(2).is_nan(), acos(-2).is_nan(), log2(-1).is_nan(), log10(0) < -1000000.0]")? == "[true, true, true, true]"
+    assert m9_show("[trunc(2.7), trunc(-2.7), trunc(7), trunc(-9223372036854775807 - 1)]")? == "[2.0, -2.0, 7, -9223372036854775808]"
+    assert m9_show("[sign(5), sign(0), sign(-5), sign(-9223372036854775807 - 1), sign(9223372036854775807)]")? == "[1, 0, -1, -1, 1]"
+    assert m9_show("[sign(2.5), sign(-0.5), sign(0.0), sign(-0.0)]")? == "[1.0, -1.0, 0.0, -0.0]"
+    assert m9_show("[sign(0.0 / 0.0).is_nan(), is_nan(1), is_nan(1.0), is_nan(0.0 / 0.0)]")? == "[true, false, false, true]"
+    assert m9_err_is("exp(\"1\")", "exp requires a number", 1, 1)
+    assert m9_err_is("sign(true)", "sign requires a number", 1, 1)
+    assert m9_err_is("atan2(1, ())", "atan2 requires two numbers", 1, 1)
+}
+
+test "m9 PI constant and shadowing" {
+    assert m9_close("PI", 3.141592653589793)?
+    assert m9_close("const TAU = PI * 2\nTAU", 6.283185307179586)?
+    assert m9_close("fn area(r) { PI * r * r }\narea(1)", 3.141592653589793)?
+    assert m9_close("fn f() { let g = { => PI }\n g() }\nf()", 3.141592653589793)?
+    assert run_plain_int("let PI = 3\nPI")? == 3
+    assert run_plain_int("let PI = 3\nPI = 4\nPI")? == 4
+    assert run_plain_int("const PI = 3\nfn f() { PI }\nf()")? == 3
+    assert run_plain_int("let PI = 3\nlet f = { => PI }\nf()")? == 3
+    assert run_plain_int("fn f(PI) { let g = { => PI }\n g() }\nf(5)")? == 5
+    assert run_plain_int("fn PI() { 1 }\nPI()")? == 1
+    assert m9_err_is("PI = 3", "cannot assign to constant 'PI'", 1, 4)
+    assert m9_err_is("let f = { => PI += 1 }", "cannot assign to constant 'PI'", 1, 17)
+    assert run_plain_int("let exp = 2\nlet sign = 3\nlet f = { => exp * sign }\nf()")? == 6
+}

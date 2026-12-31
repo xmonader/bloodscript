@@ -162,3 +162,40 @@ pub fn run_num_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, hea
     }
     fail b_err("unknown numeric builtin", sp)
 }
+
+/// The value of the built-in constant `PI`.
+pub const PI_VALUE: f64 = 3.141592653589793
+
+/// `-1.0`, `1.0`, or the argument itself for zeros (keeping their sign) and NaN.
+fn float_sign(f: f64) -> f64 {
+    if f > 0.0 { return 1.0 }
+    if f < 0.0 { return -1.0 }
+    f
+}
+
+pub fn run_math_builtin(id: u64, move recv: Val, args: [Val], sp: Span) -> Val fails { ScriptError } {
+    if !is_num_or_float(recv) {
+        let name = added_builtin_name(id) ?? "math function"
+        fail b_err("${name} requires a number", sp)
+    }
+    if recv is .Int(n) {
+        if id == B_TRUNC { return Val.Int(n) }
+        if id == B_SIGN { return Val.Int(if n > 0 { 1 } else if n < 0 { -1 } else { 0 }) }
+    }
+    let f = num_as_f64(recv)
+    if id == B_TRUNC { return Val.Float(std.f64.trunc(f)) }
+    if id == B_SIGN { return Val.Float(float_sign(f)) }
+    if id == B_IS_NAN { return Val.Bool(f.is_nan()) }
+    if id == B_EXP { return Val.Float(std.f64.exp(f)) }
+    if id == B_LOG2 { return Val.Float(std.f64.log2(f)) }
+    if id == B_LOG10 { return Val.Float(std.f64.log10(f)) }
+    if id == B_ASIN { return Val.Float(std.f64.asin(f)) }
+    if id == B_ACOS { return Val.Float(std.f64.acos(f)) }
+    if id == B_ATAN { return Val.Float(std.f64.atan(f)) }
+    if id == B_ATAN2 {
+        let x = sb_arg(args, 0, sp)?
+        if !is_num_or_float(x) { fail b_err("atan2 requires two numbers", sp) }
+        return Val.Float(std.f64.atan2(f, num_as_f64(x)))
+    }
+    fail b_err("unknown math builtin", sp)
+}

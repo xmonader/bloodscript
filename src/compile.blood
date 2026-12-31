@@ -320,8 +320,13 @@ fn uf_expr(eid: u64, units: [FnUnit], ast: Ast, stmt_units: std.SecureMap<u64, u
 
 /// Added built-in names stay usable as variables, so only a declaration in an enclosing unit
 /// makes a closure capture one; otherwise a free use means the built-in.
+/// Built-in names a script may also declare itself.
+fn is_shadowable_name(name: str) -> bool {
+    name == "PI" || is_added_name(name)
+}
+
 fn note_decl(mut units: Vec<FnUnit>, u: u64, name: str) {
-    if u < units.len() && is_added_name(name) { units[u].decls.push(name.clone()) }
+    if u < units.len() && is_shadowable_name(name) { units[u].decls.push(name.clone()) }
 }
 
 fn declared_outside(ui: u64, name: str, units: [FnUnit], init_names: [str]) -> bool {
@@ -911,7 +916,7 @@ fn compile_jump_stmt_l(is_break: bool, val_eid: u64, label: str, sp: Span, ast: 
 fn compile_assign_inner(target: u64, val: u64, cop: Option<BinOp>, want_val: bool, sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
     if ast.exprs[target].kind is .Var(vname) {
         let .Some(slot) = lookup_local(c, vname) else {
-            if tables.script_const_names.contains(vname) {
+            if tables.script_const_names.contains(vname) || vname == "PI" {
                 fail cerr("cannot assign to constant '${vname}'", sp)
             }
             fail cerr("assignment to undeclared variable '${vname}'", sp)
@@ -1212,6 +1217,10 @@ fn compile_expr(eid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
                 }
                 if tables.sigs_by_name.get_cloned(name) is .Some(si) {
                     emit_c(mut code, Op.MakeFnRef(tables.sigs[si].fn_index), sp, mut c, tables, places)
+                    return
+                }
+                if name == "PI" {
+                    emit_c(mut code, Op.ConstFloat(PI_VALUE), sp, mut c, tables, places)
                     return
                 }
                 let cands_v: Vec<str> = []
@@ -2080,6 +2089,7 @@ fn eval_const_expr(eid: u64, ast: Ast, const_index: std.SecureMap<str, u64>, con
         },
         .Var(nm) => {
             let .Some(ci) = const_index.get_cloned(nm) else {
+                if nm == "PI" { return .Float(PI_VALUE) }
                 fail cerr("constant initializer must be a constant expression", sp)
             }
             if ci >= const_vals.len() { fail cerr("constant initializer must be a constant expression", sp) }
@@ -2355,7 +2365,7 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
         let free = compute_free_names_for_unit(ui, units, ast, stmt_units, expr_units, ns)
         let caps: Vec<str> = []
         for cn in free {
-            if !is_added_name(cn) || declared_outside(ui, cn, units, app.init_names) { caps.push(cn.clone()) }
+            if !is_shadowable_name(cn) || declared_outside(ui, cn, units, app.init_names) { caps.push(cn.clone()) }
         }
         if units[ui].live_tops {
             let utm = unit_top_names[ui]
