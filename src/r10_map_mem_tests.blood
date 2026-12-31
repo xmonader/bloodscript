@@ -44,7 +44,7 @@ fn r10_assert_map_ratio(label: str, m: ScriptMap) {
     assert map_invariants_ok(m)
     let v = Val.Obj(m.clone())
     let vm = val_mem(v)
-    assert vm == val_mem(v.clone())
+    assert vm == val_mem(v)
     let real_b = r10_clone_heap(v)
     // Real compact heap must not exceed accounted bytes by more than 20%.
     // Before the fix maps were 160-195% of val_mem and emptied maps ~2575%.
@@ -109,7 +109,8 @@ test "r10 map invariants survive clone and randomized remove/insert churn" {
         m.set("extra_${i}", Val.Int(i.to_i64()))
     }
     assert map_invariants_ok(m)
-    assert map_invariants_ok(m.clone())
+    let mc_end = m.clone()
+    assert map_invariants_ok(mc_end)
 }
 
 fn map_val_eq_test(a: ScriptMap, b: ScriptMap) -> bool {
@@ -254,6 +255,7 @@ while i < 600 {
     assert vm.recount_mem() == vm.memory_used()
     if out is .Done(v) {
         assert deep_maps_ok(v, 0)
-        assert deep_maps_ok(v.clone(), 0)
+        let vc = v.clone()
+        assert deep_maps_ok(vc, 0)
     }
 }

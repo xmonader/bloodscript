@@ -1347,18 +1347,18 @@ Instructions are not time: the least loaded of the two runs had `fib12` at 1.50x
   array/string loops unchanged at ~2.4-2.8x). Worst observed factor real RSS / budget is ~2.8x, documented
   with `max_memory ~ R/3` sizing guidance.
 - Instruction gate (`blood bench --hw --samples 21 --warmup-ms 50 --min-ms 50 --json`; no wall-clock
-  benchmark numbers recorded): every `bench/` benchmark is within +5% of `9cae0d9` (worst +1.33%):
+  benchmark numbers recorded): every `bench/` benchmark is within +5% of `9cae0d9` (worst +1.34%):
 
 | Benchmark (`bloodscript_bench.*`) | `9cae0d9` instr/iter | round-10 instr/iter | ratio vs `9cae0d9` |
 |---|---:|---:|---:|
 | `bench_bs_array_build_3000` | 4,147,815 | 3,524,266 | 0.8497x (-15.03%) |
 | `bench_bs_array_iter_1500` | 6,778,493 | 6,477,943 | 0.9557x (-4.43%) |
 | `bench_bs_fib12` | 1,105,601 | 1,108,765 | 1.0029x (+0.29%) |
-| `bench_bs_local_handoff_64` | 2,815,230 | 2,407,725 | 0.8552x (-14.48%) |
+| `bench_bs_local_handoff_64` | 2,815,230 | 2,406,252 | 0.8547x (-14.53%) |
 | `bench_bs_loop_20k` | 9,125,712 | 9,226,407 | 1.0110x (+1.10%) |
 | `bench_bs_nested_store_10k` | 45,217,960 | 45,629,876 | 1.0091x (+0.91%) |
 | `bench_map_secure_map_contains_256` | 12,282 | 12,282 | 1.0000x (0.00%) |
-| `bench_map_sorted_vec_contains_256` | 36,252 | 36,735 | 1.0133x (+1.33%) |
+| `bench_map_sorted_vec_contains_256` | 36,252 | 36,736 | 1.0134x (+1.34%) |
 
   bloodscript / `pkg/lua` `instr_per_iter` ratios at `9cae0d9` -> round 10: `array_build` 0.4702 -> **0.4011**,
   `array_iter` 1.3484 -> **1.2931**, `fib12` 1.1946 -> **1.1981**, `loop_20k` 0.8116 -> **0.8205**,
