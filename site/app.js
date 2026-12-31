@@ -26,7 +26,7 @@ const KEYWORDS = {
 const escape = (s) => s.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
 function highlight(code, lang = "bs") {
   const words = new Set(KEYWORDS[lang].split(" "));
-  const token = /(\/\/[^\n]*)|("(?:\\[\s\S]|[^"\\])*"?)|\b(\d[\w.]*?)(?=\.\.|[^\w.]|$)|([A-Za-z_]\w*)|([\s\S])/g;
+  const token = /(\/\/[^\n]*|\/\*(?:[^*/]|\*(?!\/)|\/(?!\*)|\/\*(?:[^*]|\*(?!\/))*\*\/)*(?:\*\/)?)|("(?:\\[\s\S]|[^"\\])*"?)|\b(\d[\w.]*?)(?=\.\.|[^\w.]|$)|([A-Za-z_]\w*)|([\s\S])/g;
   return code.replace(token, (all, comment, string, number, word) => {
     const kind = comment ? "c" : string ? "s" : number ? "n" : word && words.has(word) ? "k" : "";
     return kind ? `<span class="${kind}">${escape(all)}</span>` : escape(all);
