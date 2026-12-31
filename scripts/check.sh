@@ -39,10 +39,9 @@ if ! blood build bloodscript_cli.main -o "$SHARED_BIN"; then
 fi
 
 echo "== wave 1: parallel check, lint, tests, fuzz and seed sweeps, hostile smoke, CLI integration, 35 golden examples =="
-run_job check blood check &
+# `blood check` and `blood lint` claim the same source, and a newer claim ends the older one: run them in turn.
+{ run_job check blood check; run_job lint blood lint; } &
 P1=$!
-run_job lint blood lint &
-P2=$!
 run_job test blood test &
 P3=$!
 run_job fuzz blood test --fuzz "${FUZZ_CANDIDATES:-200}" -k "tape fuzz" &
@@ -57,7 +56,7 @@ run_job examples python3 scripts/verify_examples.py "$SHARED_BIN" &
 P8=$!
 
 FAIL=0
-wait $P1 $P2 $P3 $P4 $P5 $P6 $P7 $P8 2>/dev/null || true
+wait $P1 $P3 $P4 $P5 $P6 $P7 $P8 2>/dev/null || true
 
 for job in check lint test fuzz seeds hostile cli_it examples; do
     rc=1
