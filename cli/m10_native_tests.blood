@@ -1,0 +1,78 @@
+namespace bloodscript_cli
+
+/// The value of `src` on an in-memory filesystem, or "error: MESSAGE at LINE:COL".
+priv fn m10_cli(src: str) -> str needs { bloodscript.Host } {
+    let e = bloodscript.Engine.create<u64>()
+    register_cli_natives(mut e)
+    let s = e.compile(src) catch { er => return "compile error: ${er.msg}" }
+    let h: u64 = 0
+    match try e.run_with_host(s, mut h) {
+        .Ok(v) => bloodscript.val_display(v),
+        .Err(er) => "error: ${er.msg} at ${er.line}:${er.col}",
+    }
+}
+
+test "cli m10 is_dir, is_file and rename" {
+    let sa: Vec<str> = []
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+        Host.Cli(sa),
+    } {
+        assert m10_cli("make_dir(\"/d/é\")\nwrite_file(\"/d/é/f\", \"x\")\n[is_dir(\"/d/é\"), is_file(\"/d/é\"), is_dir(\"/d/é/f\"), is_file(\"/d/é/f\"), is_dir(\"/nope\"), is_file(\"/nope\"), is_file(\"\")]") == "[true, false, false, true, false, false, false]"
+        assert m10_cli("write_file(\"/a\", \"x\")\nrename(\"/a\", \"/b\")\n[is_file(\"/a\"), read_file(\"/b\")]") == "[false, \"x\"]"
+        assert m10_cli("rename(\"/missing\", \"/b\")") == "error: rename failed for '/missing' at 1:1"
+        assert m10_cli("try { rename(\"/missing\", \"/b\") } catch (e) { e.message }") == "rename failed for '/missing'"
+        assert m10_cli("is_dir(1)") == "error: native 'is_dir' argument 1 must be a string at 1:1"
+        assert m10_cli("rename(\"/a\", 2)") == "error: native 'rename' argument 2 must be a string at 1:1"
+        // MemFs has no working directory to make absolute; the real filesystem gives the full path.
+        assert m10_cli("cwd()") == "."
+    }
+}
+
+test "cli m10 path helpers" {
+    let sa: Vec<str> = []
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+        Host.Cli(sa),
+    } {
+        assert m10_cli("[path_join(\"a\", \"b\"), path_join(\"a/\", \"/c\", \"d\"), path_join(\"é\"), path_dir(\"/a/b.txt\"), path_base(\"/a/b.txt\"), path_ext(\"/a/b.tar.gz\"), path_ext(\".rc\"), path_normalize(\"a//./b/../c\"), path_normalize(\"\")]") == "[\"a/b\", \"/c/d\", \"é\", \"/a\", \"b.txt\", \".gz\", \"\", \"a/c\", \".\"]"
+        assert m10_cli("path_join(\"a\", 1)") == "error: native 'path_join' argument 2 must be a string at 1:1"
+        assert m10_cli("path_base(())") == "error: native 'path_base' argument 1 must be a string at 1:1"
+        assert m10_cli("path_normalize(\"a\".repeat(65536)).len()") == "65536"
+        assert m10_cli("path_normalize(\"a\".repeat(65537))") == "error: native 'path_normalize' path is longer than 65536 bytes at 1:1"
+        assert m10_cli("let p = \"a\".repeat(40000)\npath_join(p, p)") == "error: native 'path_join' path is longer than 65536 bytes at 2:1"
+        assert m10_cli("path_join()") == "compile error: wrong arity for 'path_join': expected 1..16, got 0"
+        assert m10_cli(std.text.concat("path_join(\"a\"", std.text.concat(std.text.repeat(", \"a\"", 16), ")"))) == "compile error: wrong arity for 'path_join': expected 1..16, got 17"
+    }
+}
+
+test "cli m10 new native names stay usable by scripts" {
+    let sa: Vec<str> = []
+    provide {
+        std.sys.Stdio.Capture,
+        std.sys.MemFs(),
+        std.sys.Env.Empty,
+        std.sys.Clock.Fixed,
+        std.sys.Process.Test,
+        std.sys.Random.Fixed,
+        Host.Cli(sa),
+    } {
+        assert m10_cli("fn cwd() { \"mine\" }\nfn rename(a) { a }\nlet m = #{ path_base: { x => x + 1 } }\n[cwd(), rename(2), m.path_base(1)]") == "[\"mine\", 2, 2]"
+        assert m10_cli("fn outer() {\n fn path_dir(x) { x }\n path_dir(7)\n}\nouter()") == "7"
+        assert m10_cli("let is_dir = 3\nlet f = { => is_dir }\nlet g = { => { => is_dir + 1 } }\n[f(), g()()]") == "[3, 4]"
+        assert m10_cli("fn h() { let path_ext = 5\n let f = { => path_ext }\n f() }\nh()") == "5"
+        assert m10_cli("let path_join = { a => a }\nlet f = { => path_join(9) }\nf()") == "9"
+        // Without a name of its own, a closure calls the native.
+        assert m10_cli("let f = { => path_base(\"a/b\") }\nfor path_dir in 0..1 {}\nlet g = { p => path_dir(p) }\n[f(), g(\"a/b\")]") == "[\"b\", \"a\"]"
+    }
+}

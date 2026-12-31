@@ -1,0 +1,95 @@
+namespace bloodscript
+
+// POSIX path text helpers with the same results as Python's posixpath for
+// str input. Only the ASCII byte '/' and '.' are inspected, which never occur
+// inside a multi-byte UTF-8 sequence, so byte positions are safe to slice.
+
+/// Index of the last occurrence of ASCII byte `c` in `p`, or -1.
+priv fn pt_last_index(p: str, c: u8) -> i64 {
+    let k = p.len()
+    while k > 0 {
+        if p.byte(k - 1) == c { return (k - 1).to_i64() }
+        k -= 1
+    }
+    -1
+}
+
+/// Joins path parts like posixpath.join: an absolute part restarts the path,
+/// and exactly one '/' separates the others. No parts gives "".
+pub fn pt_join(parts: [str]) -> str {
+    let path = ""
+    for b in parts {
+        if b.starts_with("/") {
+            path = b.clone()
+        } else if path.len() == 0 || path.ends_with("/") {
+            path.push(b)
+        } else {
+            path.push("/")
+            path.push(b)
+        }
+    }
+    path
+}
+
+/// Everything before the last '/', with trailing slashes removed unless the
+/// head is all slashes. Matches posixpath.dirname.
+pub fn pt_dirname(p: str) -> str {
+    let sep = pt_last_index(p, 47u8)
+    let head_end = (sep + 1).to_u64()
+    let end = head_end
+    while end > 0 && p.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    if end == 0 { return p[0..head_end].clone() }
+    p[0..end].clone()
+}
+
+/// Everything after the last '/'. Matches posixpath.basename.
+pub fn pt_basename(p: str) -> str {
+    let start = (pt_last_index(p, 47u8) + 1).to_u64()
+    p[start..].clone()
+}
+
+/// The extension including its dot, or "" when there is none. Leading dots
+/// of the final component do not start an extension (".bashrc" has none).
+pub fn pt_ext(p: str) -> str {
+    let sep = pt_last_index(p, 47u8)
+    let dot = pt_last_index(p, 46u8)
+    if dot > sep {
+        let k = sep + 1
+        while k < dot {
+            if p.byte(k.to_u64()) != 46u8 {
+                return p[dot.to_u64()..].clone()
+            }
+            k += 1
+        }
+    }
+    ""
+}
+
+/// Collapses '.', empty and '..' components like posixpath.normpath. Keeps one
+/// or two leading slashes (three or more count as one). "" becomes ".".
+pub fn pt_normalize(p: str) -> str {
+    if p.len() == 0 { return "." }
+    let initial: u64 = 0
+    if p.starts_with("/") {
+        initial = 1
+        if p.starts_with("//") && !p.starts_with("///") { initial = 2 }
+    }
+    let kept: Vec<str> = Vec.new()
+    for c in p.split("/") {
+        if c == "" || c == "." { continue }
+        let keep = c != ".."
+            || (initial == 0 && kept.len() == 0)
+            || (kept.len() > 0 && kept[kept.len() - 1] == "..")
+        if keep {
+            kept.push(c.clone())
+        } else if kept.len() > 0 {
+            kept.truncate(kept.len() - 1)
+        }
+    }
+    let out = if initial == 2 { "//" } else if initial == 1 { "/" } else { "" }
+    out.push(std.text.join(kept, "/"))
+    if out.len() == 0 { return "." }
+    out
+}

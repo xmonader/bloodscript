@@ -402,6 +402,17 @@ General error rules:
 | `sleep(ms)` (`1` arg) | `()` | Sleeps for integer `ms` milliseconds. Negative `ms` raises catchable `"sleep requires non-negative milliseconds"`; non-integer raises arg type error. |
 | `random(n)` (`1` arg) | int | Uniform integer `r` with `0 <= r < n` via rejection sampling. `n` must be positive integer else catchable `"random expects a positive integer bound"` (or arg type error). |
 | `rand_float()` (`0` args) | float | Uniform `f64` in `[0.0, 1.0)` from random 64-bit word. |
+| `is_dir(path)`, `is_file(path)` (`1` arg) | bool | Whether `path` is a directory / a regular file, following symlinks; `false` when nothing is there. Catchable `"is_dir failed for 'PATH'"` / `"is_file failed for 'PATH'"` when the file system cannot say. |
+| `rename(from, to)` (`2` args) | `()` | Renames or moves a file or directory, replacing a file at `to`. Catchable `"rename failed for 'FROM'"`. |
+| `cwd()` (`0` args) | string | The current working directory. |
+| `path_join(part, ...)` (`1..16` args) | string | Joins parts with `/`; an absolute part starts over. |
+| `path_dir(p)`, `path_base(p)` (`1` arg) | string | Everything before / after the last `/`. |
+| `path_ext(p)` (`1` arg) | string | The extension with its dot (`".gz"` for `a.tar.gz`), or `""`; `.bashrc` has none. |
+| `path_normalize(p)` (`1` arg) | string | Collapses `.`, `..` and repeated `/` in the text alone, without looking at the file system; `""` becomes `"."`. |
+
+The `path_*` helpers touch no files, follow POSIX `posixpath` rules and take at most 65,536 bytes of
+text. `is_dir`, `is_file`, `rename`, `cwd` and the `path_*` names give way to a script's own `fn` or
+variable of the same name, and are free calls only (`x.path_base()` is a field call).
 
 The CLI also runs without a default step limit (`max_steps = u64::MAX`, 256 MiB default `max_memory`) for
 your own scripts; pass `--max-steps N` and `--max-memory N` to restrict untrusted CLI runs.
@@ -417,4 +428,15 @@ print(try { run("echo", [1]) } catch (e) { e.message })
 values: 1 2.5
 true
 run argument list must be an array of strings
+```
+
+```bs
+let p = path_join("logs", "app", "../web/access.log.1")
+print(path_normalize(p), path_dir(p), path_base(p), path_ext(p))
+print(is_dir("/"), is_file("/"), is_file("no/such/file"))
+```
+
+```out
+logs/web/access.log.1 logs/app/../web access.log.1 .1
+true false false
 ```

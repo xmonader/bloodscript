@@ -91,6 +91,23 @@ fn draw_u64_word() -> u64 needs { std.sys.Random } fails { bloodscript.ScriptErr
     std.bytes.load_u64_be(vw, 0)
 }
 
+/// The longest path text the `path_*` helpers take.
+const PATH_MAX_BYTES: u64 = 65_536
+
+fn check_path_len(len: u64, fname: str) fails { bloodscript.ScriptError } {
+    if len > PATH_MAX_BYTES { fail host_err("native '${fname}' path is longer than ${PATH_MAX_BYTES} bytes") }
+}
+
+/// What is at `path`, following symlinks; `None` when nothing is there.
+fn file_kind(path: str) -> Option<std.sys.FileKind> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    let st = std.sys.Fs.stat(path)?
+    if st.kind != std.sys.FileKind.Symlink { return .Some(st.kind) }
+    let target = std.sys.Fs.resolve(path) catch { std.sys.IoError { .. } => return .None }
+    if !std.sys.Fs.exists(target)? { return .None }
+    .Some(std.sys.Fs.stat(target)?.kind)
+}
+
 layer Host.Cli(move script_args: Vec<str>): bloodscript.Host needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.sys.Process, std.sys.Random } {
     fn call(name: str, args: [bloodscript.Val]) -> bloodscript.Val fails { bloodscript.ScriptError } {
         if name == "print" {
@@ -219,6 +236,47 @@ layer Host.Cli(move script_args: Vec<str>): bloodscript.Host needs { std.sys.Fs,
             let w = draw_u64_word()?
             return bloodscript.Val.Float(w.to_f64() / 18_446_744_073_709_551_616.0)
         }
+        if name == "is_dir" || name == "is_file" {
+            let path = host_arg_text(host_arg_at(args, 0), 0, name)?
+            let found = file_kind(path) catch { std.sys.IoError { .. } => fail host_err("${name} failed for '${path}'") }
+            let want = if name == "is_dir" { std.sys.FileKind.Dir } else { std.sys.FileKind.File }
+            return bloodscript.Val.Bool(found == .Some(want))
+        }
+        if name == "rename" {
+            let from = host_arg_text(host_arg_at(args, 0), 0, "rename")?
+            let to = host_arg_text(host_arg_at(args, 1), 1, "rename")?
+            std.sys.Fs.rename(from, to) catch { std.sys.IoError { .. } => fail host_err("rename failed for '${from}'") }
+            return .Unit
+        }
+        if name == "cwd" {
+            let here = std.sys.Fs.resolve(".") catch { std.sys.IoError { .. } => fail host_err("cwd failed for '.'") }
+            return bloodscript.Val.Text(here)
+        }
+        if name == "path_join" {
+            let parts: Vec<str> = []
+            let total: u64 = 0
+            for i in 0..args.len() {
+                let part = host_arg_text(host_arg_at(args, i), i, "path_join")?
+                total += part.len() + 1
+                check_path_len(total, "path_join")?
+                parts.push(part)
+            }
+            return bloodscript.Val.Text(bloodscript.pt_join(parts.view_of()))
+        }
+        if name == "path_dir" || name == "path_base" || name == "path_ext" || name == "path_normalize" {
+            let path = host_arg_text(host_arg_at(args, 0), 0, name)?
+            check_path_len(path.len(), name)?
+            let out = if name == "path_dir" {
+                bloodscript.pt_dirname(path)
+            } else if name == "path_base" {
+                bloodscript.pt_basename(path)
+            } else if name == "path_ext" {
+                bloodscript.pt_ext(path)
+            } else {
+                bloodscript.pt_normalize(path)
+            }
+            return bloodscript.Val.Text(out)
+        }
         fail host_err("unknown host native '${name}'")
     }
 }
@@ -242,6 +300,16 @@ pub fn register_cli_natives(mut e: bloodscript.Engine<u64>) {
     e.register_host("sleep", 1, "sleep for given milliseconds")
     e.register_host("random", 1, "uniform random integer in 0..n")
     e.register_host("rand_float", 0, "uniform random float in [0, 1)")
+    // Added after scripts may already use these names, so a script's own `fn` or variable wins.
+    e.register_host_range("is_dir", 1, 1, "whether a path is a directory", true)
+    e.register_host_range("is_file", 1, 1, "whether a path is a regular file", true)
+    e.register_host_range("rename", 2, 2, "rename or move a file or directory", true)
+    e.register_host_range("cwd", 0, 0, "current working directory", true)
+    e.register_host_range("path_join", 1, 16, "join path parts with '/'", true)
+    e.register_host_range("path_dir", 1, 1, "everything before the last '/'", true)
+    e.register_host_range("path_base", 1, 1, "everything after the last '/'", true)
+    e.register_host_range("path_ext", 1, 1, "extension including its dot, or empty", true)
+    e.register_host_range("path_normalize", 1, 1, "collapse '.', '..' and repeated '/'", true)
 }
 
 fn parent_dir_of(p: str) -> str {

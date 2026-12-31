@@ -278,7 +278,8 @@ The CLI also provides host functions through `bloodscript.Host` (full signatures
 `print(...)` (space-separated args), `eprint(x)`, `input()` or `input("prompt: ")`, `args()`, `env(name)`,
 `exit(code)` (never caught), `read_file`, `write_file`, `append_file`, `list_dir`, `exists`, `make_dir`,
 `remove_file`, `run(cmd)` (shell command string) or `run(program, ["arg1", "arg2"])` (**no shell**, runs
-program directly with argument array), `now()`, `sleep(ms)`, `random(n)` and `rand_float()`. Both return
+program directly with argument array), `now()`, `sleep(ms)`, `random(n)`, `rand_float()`, `is_dir`, `is_file`,
+`rename`, `cwd` and the pure `path_join`, `path_dir`, `path_base`, `path_ext`, `path_normalize`. Both return
 `#{stdout, stderr, code, ok}` for `run`; file and process I/O failures are **catchable** script errors.
 
 ```bs

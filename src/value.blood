@@ -466,12 +466,15 @@ pub struct Native<C> {
     pub run: Option<fn(mut C, mut Call) -> ()> = .None,
     pub doc: str = "",
     pub is_service: bool = false,
+    /// A script's own `fn` or variable of this name takes precedence, and `x.name()` is not this function.
+    pub yields: bool = false,
 }
 
 pub struct NativeInfo {
     pub name: str,
     pub arity: u64,
     pub max_arity: u64 = 0,
+    pub yields: bool = false,
 }
 
 pub fn native_max_of(min_a: u64, max_a: u64) -> u64 {

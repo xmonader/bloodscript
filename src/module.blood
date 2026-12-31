@@ -390,7 +390,7 @@ pub fn Engine.compile_modules<C>(e: Engine<C>, src: str, importer_name: str) -> 
         wvals.push(g.topo_paths[ti].clone())
     }
     let nts: Vec<NativeInfo> = []
-    for ni in 0..e.natives.len() { nts.push(NativeInfo { name: e.natives[ni].name.clone(), arity: e.natives[ni].arity, max_arity: e.natives[ni].max_arity }) }
+    for ni in 0..e.natives.len() { nts.push(NativeInfo { name: e.natives[ni].name.clone(), arity: e.natives[ni].arity, max_arity: e.natives[ni].max_arity, yields: e.natives[ni].yields }) }
     let fp = native_registry_fp(e.natives)
     let res = compile_full(merged, nts, e.limits, fp, e.consts, empty_scope_append(), importer_name, wkeys, wvals) catch { ce => {
         let cerr2 = ce.clone()

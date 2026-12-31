@@ -53,6 +53,8 @@ struct FnUnit {
     vis: Vec<u64> = [],
     module_root: bool = false,
     live_tops: bool = false,
+    /// On the main unit: host functions that scripts' own names take precedence over.
+    yielding: Vec<str> = [],
 }
 
 struct FnSig {
@@ -328,8 +330,14 @@ fn is_shadowable_name(name: str) -> bool {
 
 const NAME_WORDS: u64 = 4
 
-/// A small fixed set of built-in names: built-in ids below 192, then higher-order ids, then PI.
-fn name_bit(name: str) -> Option<u64> {
+/// A small set of names: built-in ids below 192, then higher-order ids, then PI, then the
+/// host functions that yield to script names.
+fn name_bit(units: [FnUnit], name: str) -> Option<u64> {
+    if units.len() > 0 {
+        for i in 0..units[0].yielding.len() {
+            if units[0].yielding[i] == name { return .Some(NAME_WORDS * 64 + i) }
+        }
+    }
     if name == "PI" { return .Some(255) }
     if builtin_by_name(name) is .Some(bid) { return .Some(bid % 192) }
     if hof_by_name(name) is .Some(hid) { return .Some(192 + hid % 63) }
@@ -342,12 +350,16 @@ fn has_bit(set: [u64], bit: u64) -> bool {
 
 fn set_bit(mut set: Vec<u64>, bit: u64) {
     if set.len() < NAME_WORDS { set = Vec.filled<u64>(NAME_WORDS, 0) }
+    if set.len() <= bit / 64 {
+        set.reserve(bit / 64 + 1 - set.len())
+        while set.len() <= bit / 64 { set.push(0) }
+    }
     set[bit / 64] = set[bit / 64] | (1 << (bit % 64))
 }
 
 fn note_decl(mut units: Vec<FnUnit>, u: u64, name: str) {
     if u >= units.len() { return }
-    if name_bit(name) is .Some(bit) { set_bit(mut units[u].vis, bit) }
+    if name_bit(units.view_of(), name) is .Some(bit) { set_bit(mut units[u].vis, bit) }
 }
 
 fn unit_vis(units: [FnUnit], u: u64) -> Vec<u64> {
@@ -366,14 +378,14 @@ fn open_unit_scope(mut units: Vec<FnUnit>, u: u64) {
     units[u].vis = outer.clone()
     units[u].outer = move outer
     for i in 0..units[u].params.len() {
-        if name_bit(units[u].params[i].name) is .Some(bit) { set_bit(mut units[u].vis, bit) }
+        if name_bit(units.view_of(), units[u].params[i].name) is .Some(bit) { set_bit(mut units[u].vis, bit) }
     }
 }
 
 fn declared_outside(ui: u64, name: str, units: [FnUnit], init_names: [str], unit_top_names: [std.SecureMap<str, u64>]) -> bool {
     for i in 0..init_names.len() { if init_names[i] == name { return true } }
     if ui >= units.len() { return false }
-    if name_bit(name) is .Some(bit) {
+    if name_bit(units, name) is .Some(bit) {
         if has_bit(units[ui].outer.view_of(), bit) { return true }
     }
     // Inside a top-level function, every top-level variable is live, wherever it is declared.
@@ -1187,10 +1199,15 @@ fn emit_make_closure(ui: u64, sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: C
     emit_c(mut code, move mop, sp, mut c, tables, places)
 }
 
+fn is_yielding_native(tables: LookupTables, name: str) -> bool {
+    tables.units.len() > 0 && tables.units[0].yielding.contains(name)
+}
+
 fn compile_method_call(target: u64, mname: str, args: [u64], sp: Span, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables: LookupTables, mut places: Vec<PlaceSpec>) fails { ScriptError } {
     let added = is_added_name(mname)
     // A user function or native of an added name keeps taking its method calls.
-    let user_fn = added && (tables.sigs_by_name.contains(mname) || tables.native_by_name.contains(mname))
+    let method_native = tables.native_by_name.contains(mname) && !is_yielding_native(tables, mname)
+    let user_fn = added && (tables.sigs_by_name.contains(mname) || method_native)
     if !user_fn && added {
         // Arity is checked at run time: the receiver may be a map whose field takes these arguments.
         if build_place(target, ast, c) is .Some(pb) {
@@ -1237,7 +1254,7 @@ fn compile_method_call(target: u64, mname: str, args: [u64], sp: Span, ast: Ast,
         emit_c(mut code, Op.CallBuiltinValue(bid, args.len()), sp, mut c, tables, places)
         return
     }
-    if tables.sigs_by_name.contains(mname) || tables.native_by_name.contains(mname) {
+    if tables.sigs_by_name.contains(mname) || method_native {
         let combined: Vec<u64> = [target]
         for i in 0..args.len() { combined.push(args[i]) }
         if combined.len() > tables.limits.max_args {
@@ -2232,7 +2249,7 @@ fn validate_unit_decl(ui: u64, units: [FnUnit], limits: Limits, native_by_name: 
     if !units[ui].is_closure {
         let uname = units[ui].name
         if !units[ui].is_global {
-            if native_by_name.contains(uname) {
+            if native_by_name.contains(uname) && !units[0].yielding.contains(uname) {
                 fail cerr("function name '${uname}' conflicts with a native", units[ui].name_span)
             }
         }
@@ -2350,13 +2367,21 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
     let native_arities: Vec<u64> = []
     let native_max_arities: Vec<u64> = []
     let native_name_set = new_str_u64_map()
+    let yielding: Vec<str> = []
+    let yielding_set = new_str_u64_map()
     for i in 0..natives.len() {
         native_arities.push(natives[i].arity)
         native_max_arities.push(natives[i].max_arity)
-        native_name_set.insert(natives[i].name.clone(), i)
+        if natives[i].yields {
+            yielding.push(natives[i].name.clone())
+            yielding_set.insert(natives[i].name.clone(), i)
+        } else {
+            native_name_set.insert(natives[i].name.clone(), i)
+        }
     }
 
     let units: Vec<FnUnit> = [FnUnit { name: "<main>", name_span: Span { line: 1, col: 1 }, params: [], body: ast.root.clone(), span: Span { line: 1, col: 1 }, is_global: false, is_closure: false, is_main: true, parent_unit: 18_446_744_073_709_551_615, captures: [] }]
+    units[0].yielding = move yielding
     let global_fn_names = new_str_u64_map()
     let stmt_units = new_u64_map()
     let expr_units = new_u64_map()
@@ -2371,7 +2396,7 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
                     if global_fn_names.contains(name) {
                         fail cerr("duplicate function '$name'", nspan)
                     }
-                    if native_by_name.contains(name) {
+                    if native_by_name.contains(name) && !yielding_set.contains(name) {
                         fail cerr("function name '${name}' conflicts with a native", nspan)
                     }
                     units.push(FnUnit { name: name.clone(), name_span: nspan, params: params.clone(), body: body.clone(), span: ast.stmts[sid].span, is_global: true, is_closure: false, is_main: false, parent_unit: 18_446_744_073_709_551_615, captures: [], module_root: name.starts_with("__bs_mod_init_"), live_tops: true })
@@ -2439,7 +2464,7 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
         let free = compute_free_names_for_unit(ui, units, ast, stmt_units, expr_units, ns)
         let caps: Vec<str> = []
         for cn in free {
-            if !is_shadowable_name(cn) || declared_outside(ui, cn, units, app.init_names, unit_top_names.view_of()) { caps.push(cn.clone()) }
+            if !(is_shadowable_name(cn) || yielding_set.contains(cn)) || declared_outside(ui, cn, units, app.init_names, unit_top_names.view_of()) { caps.push(cn.clone()) }
         }
         if units[ui].live_tops {
             let utm = unit_top_names[ui]

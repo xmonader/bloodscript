@@ -61,7 +61,8 @@ pub fn Engine.register_range<C>(mut e: Engine<C>, name: str, min_arity: u64, max
     e.natives.push(Native { name: name.clone(), arity: min_arity, max_arity: hi, run: .Some(run), doc: doc.clone(), is_service: false })
 }
 
-pub fn Engine.register_host_range<C>(mut e: Engine<C>, name: str, min_arity: u64, max_arity: u64, doc: str = "") {
+/// `yields` is for a name added after scripts may already use it: see `Native.yields`.
+pub fn Engine.register_host_range<C>(mut e: Engine<C>, name: str, min_arity: u64, max_arity: u64, doc: str = "", yields: bool = false) {
     let hi = if max_arity < min_arity { min_arity } else { max_arity }
     for i in 0..e.natives.len() {
         if e.natives[i].name == name {
@@ -70,10 +71,11 @@ pub fn Engine.register_host_range<C>(mut e: Engine<C>, name: str, min_arity: u64
             e.natives[i].run = .None
             e.natives[i].doc = doc.clone()
             e.natives[i].is_service = true
+            e.natives[i].yields = yields
             return
         }
     }
-    e.natives.push(Native { name: name.clone(), arity: min_arity, max_arity: hi, run: .None, doc: doc.clone(), is_service: true })
+    e.natives.push(Native { name: name.clone(), arity: min_arity, max_arity: hi, run: .None, doc: doc.clone(), is_service: true, yields: yields })
 }
 
 pub fn Engine.set_const<C>(mut e: Engine<C>, name: str, v: Val) {
@@ -106,6 +108,7 @@ pub fn native_registry_fp<C>(natives: [Native<C>]) -> u64 {
         h = fnv_mix(h, natives[i].arity)
         h = fnv_mix(h, natives[i].max_arity)
         h = fnv_mix(h, if natives[i].is_service { 7 } else { 3 })
+        if natives[i].yields { h = fnv_mix(h, 11) }
         h = fnv_mix(h, 0xFF)
     }
     h = fnv_mix(h, natives.len())
@@ -115,7 +118,7 @@ pub fn native_registry_fp<C>(natives: [Native<C>]) -> u64 {
 pub fn Engine.compile<C>(e: Engine<C>, src: str) -> Script fails { ScriptError } {
     let infos: Vec<NativeInfo> = []
     for i in 0..e.natives.len() {
-        infos.push(NativeInfo { name: e.natives[i].name.clone(), arity: e.natives[i].arity, max_arity: e.natives[i].max_arity })
+        infos.push(NativeInfo { name: e.natives[i].name.clone(), arity: e.natives[i].arity, max_arity: e.natives[i].max_arity, yields: e.natives[i].yields })
     }
     let fp = native_registry_fp(e.natives)
     compile_script(src, infos, e.limits, fp, e.consts)?
@@ -334,7 +337,7 @@ pub fn Engine.create_scope<C>(e: Engine<C>) -> Scope {
 fn scope_native_infos<C>(e: Engine<C>) -> Vec<NativeInfo> {
     let infos: Vec<NativeInfo> = []
     for i in 0..e.natives.len() {
-        infos.push(NativeInfo { name: e.natives[i].name.clone(), arity: e.natives[i].arity, max_arity: e.natives[i].max_arity })
+        infos.push(NativeInfo { name: e.natives[i].name.clone(), arity: e.natives[i].arity, max_arity: e.natives[i].max_arity, yields: e.natives[i].yields })
     }
     infos
 }
