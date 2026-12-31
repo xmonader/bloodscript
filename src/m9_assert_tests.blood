@@ -1,0 +1,16 @@
+namespace bloodscript
+
+test "m9 assert" {
+    assert m9_show("[assert(true), assert(1 < 2, \"m\"), true.assert()]")? == "[(), (), ()]"
+    assert m9_err_is("assert(false)", "assertion failed", 1, 1)
+    assert m9_err_is(r#"let x = 1
+  assert(x > 1, "x was ${x}")"#, "assertion failed: x was 1", 2, 3)
+    assert m9_err_is("assert(false, \"\")", "assertion failed: ", 1, 1)
+    assert m9_err_is("(1 > 2).assert(\"é\")", "assertion failed: é", 1, 9)
+    assert m9_err_is("assert(1)", "assert requires a bool condition", 1, 1)
+    assert m9_err_is("assert(true, 2)", "assert message must be a string", 1, 1)
+    assert m9_show("try { assert(false, \"no\") } catch (e) { [e.message, e.line, e.col] }")? == r#"["assertion failed: no", 1, 7]"#
+    assert run_plain_int("fn assert(x) { x + 1 }\nassert(1) + 2.assert()")? == 5
+    assert run_plain_int("const assert = 2\nassert")? == 2
+    assert run_plain_int("let m = #{ assert: { a, b, c => a + b + c } }\nm.assert(1, 2, 3)")? == 6
+}

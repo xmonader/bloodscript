@@ -43,6 +43,16 @@ and `m[k] += 1` do `O(log n)` search and bounded leaf moves regardless of map si
 | `to_int`, `to_float` | Numeric conversion. `to_int` on NaN, infinity or outside `i64` range is a script error (never traps or clamps). `parse_int` parses strings. |
 | `get` (`m.get(k)` or `m.get(k, d)`) | Map value for string key `k`; default `d` when absent (default `()` for 1-arg form). Never inserts. |
 | `has` (`m.has(k)`) | `true` iff string key `k` exists in map `m`. |
+| `assert(cond[, message])` *(added)* | Returns `()` when `cond` is `true`; `false` raises a catchable error `"assertion failed"` or `"assertion failed: MESSAGE"` at the call. A non-bool condition or non-string message is an error. |
+
+```bs
+assert(1 + 1 == 2)
+print(try { assert([].len() > 0, "need items") } catch (e) { e.message })
+```
+
+```out
+assertion failed: need items
+```
 
 ## Strings
 

@@ -40,6 +40,7 @@ pub fn all_builtin_names() -> Vec<str> {
         "ord", "chr", "is_digit", "is_alpha", "is_alnum", "is_space", "is_upper", "is_lower", "trim_start", "trim_end", "rfind", "split_once", "to_radix",
         "exp", "log2", "log10", "asin", "acos", "atan", "atan2", "trunc", "sign", "is_nan",
         "take", "skip", "chunks", "is_empty",
+        "assert",
         "map", "filter", "reduce", "each", "any", "all", "find", "sort", "sort_by", "map_values", "group_by",
         "count", "flat_map", "find_index", "sort_by_key", "min_by", "max_by", "partition",
     ]

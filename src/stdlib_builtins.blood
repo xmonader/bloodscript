@@ -75,6 +75,7 @@ pub const B_TAKE: u64 = 90
 pub const B_SKIP: u64 = 91
 pub const B_CHUNKS: u64 = 92
 pub const B_IS_EMPTY: u64 = 93
+pub const B_ASSERT: u64 = 94
 
 /// The name of a built-in that existing scripts may already use for their own things, else `.None`.
 pub fn added_builtin_name(bid: u64) -> Option<str> {
@@ -105,6 +106,7 @@ pub fn added_builtin_name(bid: u64) -> Option<str> {
     if bid == B_SKIP { return .Some("skip") }
     if bid == B_CHUNKS { return .Some("chunks") }
     if bid == B_IS_EMPTY { return .Some("is_empty") }
+    if bid == B_ASSERT { return .Some("assert") }
     .None
 }
 
@@ -217,12 +219,13 @@ pub fn stdlib_builtin_by_name(name: str) -> Option<u64> {
     if name == "skip" { return .Some(B_SKIP) }
     if name == "chunks" { return .Some(B_CHUNKS) }
     if name == "is_empty" { return .Some(B_IS_EMPTY) }
+    if name == "assert" { return .Some(B_ASSERT) }
     .None
 }
 
 pub fn stdlib_args_ok(bid: u64, total: u64) -> bool {
     if bid == B_FORMAT { return total >= 1 && total <= 256 }
-    if bid == B_MIN || bid == B_MAX || bid == B_PARSE_INT || bid == B_JSON_STRINGIFY { return total == 1 || total == 2 }
+    if bid == B_MIN || bid == B_MAX || bid == B_PARSE_INT || bid == B_JSON_STRINGIFY || bid == B_ASSERT { return total == 1 || total == 2 }
     if bid == B_ARR_SLICE || bid == B_PAD_LEFT || bid == B_PAD_RIGHT { return total == 2 || total == 3 }
     total == stdlib_want_total(bid)
 }
@@ -242,7 +245,7 @@ pub fn stdlib_want_total(bid: u64) -> u64 {
 }
 
 pub fn stdlib_bad_arity_msg(bid: u64, name: str, total: u64) -> str {
-    if bid == B_MIN || bid == B_MAX || bid == B_PARSE_INT || bid == B_JSON_STRINGIFY { return "wrong arity for '${name}': expected 1 or 2, got ${total}" }
+    if bid == B_MIN || bid == B_MAX || bid == B_PARSE_INT || bid == B_JSON_STRINGIFY || bid == B_ASSERT { return "wrong arity for '${name}': expected 1 or 2, got ${total}" }
     if bid == B_ARR_SLICE || bid == B_PAD_LEFT || bid == B_PAD_RIGHT {
         return "wrong arity for '${name}': expected 2 or 3 (including receiver), got ${total}"
     }
@@ -254,6 +257,10 @@ pub fn stdlib_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
     if id >= B_ORD && id <= B_TO_RADIX { return text_builtin_step_cost(id, recv) }
     if id >= B_EXP && id <= B_IS_NAN { return 4 }
     if id >= B_TAKE && id <= B_IS_EMPTY { return seq_builtin_step_cost(id, recv) }
+    if id == B_ASSERT {
+        let ml = if args.len() > 0 && args[0] is .Text(m) { m.len() } else { 0 }
+        return cost_add(4, ml / 16)
+    }
     if id >= B_ABS && id <= B_FORMAT { return num_builtin_step_cost(id, recv, args) }
     if id >= B_ARR_SLICE && id <= B_ENTRIES { return array_builtin_step_cost(id, recv, args) }
     if id == B_JSON_PARSE {
@@ -283,6 +290,10 @@ pub fn run_stdlib_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: L
         let out = run_seq_builtin(id, recv, args, limits, headroom, sp)?
         return (out, Val.Unit, 0)
     }
+    if id == B_ASSERT {
+        run_assert(recv, args, limits, headroom, sp)?
+        return (Val.Unit, Val.Unit, 0)
+    }
     if id >= B_ABS && id <= B_FORMAT {
         let out = run_num_builtin(id, recv, args, limits, headroom, sp)?
         return (out, Val.Unit, 0)
@@ -308,4 +319,20 @@ pub fn run_stdlib_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: L
     }
     let out = run_string_builtin(id, recv, args, limits, headroom, sp)?
     (out, Val.Unit, 0)
+}
+
+/// `assert(cond[, message])`: a false condition is a catchable error at the call.
+fn run_assert(cond: Val, args: [Val], limits: Limits, headroom: u64, sp: Span) fails { ScriptError } {
+    let message: str = if args.len() > 0 {
+        if !(args[0] is .Text(_)) { fail b_err("assert message must be a string", sp) }
+        let prefix = "assertion failed: "
+        let len = if args[0] is .Text(m) { m.len() } else { 0 }
+        if len > limits.max_string_len { fail b_limit("string length limit exceeded", sp) }
+        need_mem(sat_add_u64(len, 64), headroom, sp)?
+        if args[0] is .Text(m) { std.text.concat(prefix, m) } else { "" }
+    } else {
+        "assertion failed"
+    }
+    if !(cond is .Bool(_)) { fail b_err("assert requires a bool condition", sp) }
+    if cond is .Bool(ok) && !ok { fail b_err(message, sp) }
 }
