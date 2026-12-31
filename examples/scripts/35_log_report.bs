@@ -1,0 +1,49 @@
+// Log report: pick fields out of log lines with regular expressions and work with their timestamps.
+let log = `2024-02-28T23:59:58.500+00:00 INFO  GET /health 200 3ms
+2024-02-29T00:00:01.250Z WARN  GET /orders/17 404 12ms user=ana
+2024-02-29T08:15:30.000+02:00 ERROR POST /orders 500 841ms user=bo
+not a log line
+2024-02-29T12:00:00.000Z INFO  GET /orders/18 200 27ms user=ana
+2024-03-01T00:30:00.000+01:00 ERROR GET /orders/19 503 1200ms user=cy`
+
+let line_pat = "^(\\S+) +(INFO|WARN|ERROR) +(GET|POST) (\\S+) (\\d{3}) (\\d+)ms(?: user=(\\w+))?$$"
+
+let entries = []
+let skipped = 0
+for line in log.lines() {
+    let m = line.regex_find(line_pat)
+    if m == () {
+        skipped += 1
+        continue
+    }
+    let g = m.groups
+    let when = parse_time(g[0], "%FT%T.%L%z")
+    entries.push(#{
+        at: when,
+        level: g[1],
+        route: g[3].regex_replace("/\\d+$$", "/:id"),
+        status: parse_int(g[4]),
+        ms: parse_int(g[5]),
+        user: if g[6] == () { "-" } else { g[6] },
+    })
+}
+print("parsed", entries.len(), "skipped", skipped)
+
+for e in entries {
+    print(format_time(e.at, "%F %T.%L"), e.level, e.route, e.status, e.user)
+}
+
+let by_day = #{}
+for e in entries {
+    let day = format_time(e.at, "%a %d %b")
+    by_day[day] = by_day.get(day, 0) + 1
+}
+for day, n in by_day { print(day + ":", n) }
+
+let errors = entries.filter({ e => e.status >= 500 })
+print("errors by:", errors.map({ e => e.user }))
+print("slowest ms:", entries.map({ e => e.ms }).sort_desc()[0])
+let span = entries[entries.len() - 1].at - entries[0].at
+let parts = time_parts(span)
+print("span:", parts.day - 1, "days", parts.hour, "h", parts.minute, "min")
+print("words:", "GET /orders/17".regex_split("[ /]+"))

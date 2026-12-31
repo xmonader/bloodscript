@@ -10,6 +10,7 @@ Website and live playground: https://xmonader.github.io/bloodscript/
 - Rich language: `i64`, `f64`, bool, unit, UTF-8 strings, arrays, maps, closures, higher-order methods,
   `match`, `throw`/`try/catch`, `const`, labels, bit operations, string slicing and string interpolation.
 - Standard library and JSON: string, array, map, numeric and JSON built-ins, all step- and memory-charged.
+- Regular expressions with bounded matching and UTC date formatting, parsing and calendar parts.
 - Modules (`import "path" as name`) with a pluggable `ModuleLoader` service and run-once module execution.
 - Batteries-included CLI: file/stdin/`-e` runs, shebang scripts, flags, teaching errors and a persistent REPL.
 - Optional host I/O via the abstract `Host` service: embedders choose `run` (pure, no effects) or
@@ -91,10 +92,10 @@ test "embedding example in README" {
 
 - `package.blood`, `src/`: library `bloodscript` (`src: "src"`, `caps: []`, pure). `cli/`: `bloodscript_cli`
   package with host natives and filesystem module loader. `bench/`: `blood bench` vs `pkg/lua`.
-  `examples/embed/`: order-rules host embedding example. `examples/scripts/`: **34** runnable scripts
+  `examples/embed/`: order-rules host embedding example. `examples/scripts/`: **35** runnable scripts
   with expected outputs computed independently in Python (`scripts/derive_examples.py`).
 - Checks: `make check` runs `blood check`, `blood lint`, `blood test`, fuzz/seed sweeps, hostile-input
-  smoke tests, CLI integration tests, all 34 golden examples, and every `blood`, `bs` and `sh` block in docs
+  smoke tests, CLI integration tests, all 35 golden examples, and every `blood`, `bs` and `sh` block in docs
   in parallel waves. `make fuzz` runs larger fuzz/seed sweeps.
 - Docs: [Tutorial](docs/tutorial.md) · [Language reference & grammar](docs/language.md) ·
   [Standard library](docs/stdlib.md) · [Embedding guide](docs/embedding.md) ·

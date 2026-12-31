@@ -9,6 +9,7 @@ import datetime
 import json
 import math
 import pathlib
+import re
 import shutil
 import subprocess
 from collections import deque, Counter
@@ -592,6 +593,29 @@ def derive():
         "literal marker string -> /* not a comment */",
     ]
     res["34_live_maps_comments_shifts"] = "\n".join(out34) + "\n"
+
+    # 35 - independent Python reference for the regex and date log report (`re` and `datetime`).
+    text35 = (EX / "35_log_report.bs").read_text().split("`")[1]
+    pat35 = re.compile(r"^(\S+) +(INFO|WARN|ERROR) +(GET|POST) (\S+) (\d{3}) (\d+)ms(?: user=(\w+))?$", re.ASCII)
+    rows35, skipped35 = [], 0
+    for line in text35.split("\n"):
+        m = pat35.match(line)
+        if not m:
+            skipped35 += 1
+            continue
+        stamp = datetime.datetime.fromisoformat(m[1].replace("Z", "+00:00")).astimezone(datetime.timezone.utc)
+        rows35.append((stamp, m[2], re.sub(r"/\d+$", "/:id", m[4]), int(m[5]), int(m[6]), m[7] or "-"))
+    out35 = [f"parsed {len(rows35)} skipped {skipped35}"]
+    for at, level, route, status, _, user in rows35:
+        out35.append(f"{at:%Y-%m-%d %H:%M:%S}.{at.microsecond // 1000:03d} {level} {route} {status} {user}")
+    days35 = Counter(f"{r[0]:%a %d %b}" for r in rows35)
+    out35 += [f"{day}: {days35[day]}" for day in sorted(days35)]
+    out35.append("errors by: " + bs_display([r[5] for r in rows35 if r[3] >= 500]))
+    out35.append(f"slowest ms: {max(r[4] for r in rows35)}")
+    span35 = rows35[-1][0] - rows35[0][0]
+    out35.append(f"span: {span35.days} days {span35.seconds // 3600} h {span35.seconds % 3600 // 60} min")
+    out35.append("words: " + bs_display(re.split(r"[ /]+", "GET /orders/17")))
+    res["35_log_report"] = "\n".join(out35) + "\n"
 
     EXP.mkdir(parents=True, exist_ok=True)
     bs_names = {p.stem for p in EX.glob("*.bs")}

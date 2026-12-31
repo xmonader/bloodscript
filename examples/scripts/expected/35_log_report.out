@@ -1,0 +1,12 @@
+parsed 5 skipped 1
+2024-02-28 23:59:58.500 INFO /health 200 -
+2024-02-29 00:00:01.250 WARN /orders/:id 404 ana
+2024-02-29 06:15:30.000 ERROR /orders 500 bo
+2024-02-29 12:00:00.000 INFO /orders/:id 200 ana
+2024-02-29 23:30:00.000 ERROR /orders/:id 503 cy
+Thu 29 Feb: 4
+Wed 28 Feb: 1
+errors by: ["bo", "cy"]
+slowest ms: 1200
+span: 0 days 23 h 30 min
+words: ["GET", "orders", "17"]
