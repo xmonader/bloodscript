@@ -206,7 +206,7 @@ fn jparse_value(mut p: JParser, depth: u64) -> Val fails { ScriptError } {
     if b == '"' { return Val.Text(jparse_string(mut p)?) }
     if b == '{' {
         p.pos += 1
-        let fs: Vec<MapField> = []
+        let fs = ScriptMap.new()
         jskip_ws(mut p)
         if jbyte(p.s, p.pos) == '}' {
             p.pos += 1
@@ -220,7 +220,7 @@ fn jparse_value(mut p: JParser, depth: u64) -> Val fails { ScriptError } {
             if jbyte(p.s, p.pos) != ':' { fail jfail(p, "expected ':' after object key") }
             p.pos += 1
             let v = jparse_value(mut p, depth + 1)?
-            map_set_in_place(mut fs, k, move v)
+            fs.set(k, move v)
             jskip_ws(mut p)
             let sep = jbyte(p.s, p.pos)
             if sep == ',' { p.pos += 1; continue }
@@ -356,11 +356,18 @@ fn jstringify_into(mut out: str, v: Val, depth: u64, cap: u64, budget: u64, sp: 
         },
         .Obj(fs) => {
             jpush_str_checked(mut out, "{", budget, sp)?
-            for i in 0..fs.len() {
-                if i > 0 { jpush_str_checked(mut out, ",", budget, sp)? }
-                jescape_into(mut out, fs[i].key, budget, sp)?
-                jpush_str_checked(mut out, ":", budget, sp)?
-                jstringify_into(mut out, fs[i].val, depth + 1, cap, budget, sp)?
+            let leaves = map_leaf_list(fs)
+            let wn: u64 = 0
+            for lni in leaves {
+                if lni >= fs.nodes.len() { continue }
+                for ei in 0..fs.nodes[lni].items.len() {
+                    if ei >= fs.nodes[lni].items.len() { break }
+                    if wn > 0 { jpush_str_checked(mut out, ",", budget, sp)? }
+                    jescape_into(mut out, fs.nodes[lni].items[ei].key, budget, sp)?
+                    jpush_str_checked(mut out, ":", budget, sp)?
+                    jstringify_into(mut out, fs.nodes[lni].items[ei].val, depth + 1, cap, budget, sp)?
+                    wn += 1
+                }
             }
             jpush_str_checked(mut out, "}", budget, sp)?
         },
@@ -389,7 +396,14 @@ fn json_supported_type(v: Val, cap: u64, depth: u64) -> bool {
             true
         },
         .Obj(fs) => {
-            for i in 0..fs.len() { if !json_supported_type(fs[i].val, cap, depth + 1) { return false } }
+            for ni in 0..fs.nodes.len() {
+                if fs.nodes[ni].children.len() != 0 { continue }
+                for ei in 0..fs.nodes[ni].items.len() {
+                    if ei < fs.nodes[ni].items.len() {
+                        if !json_supported_type(fs.nodes[ni].items[ei].val, cap, depth + 1) { return false }
+                    }
+                }
+            }
             true
         },
         _ => false,

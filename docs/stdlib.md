@@ -15,8 +15,10 @@ receiver (a variable or nested field/index path, e.g. `a.push(1)` or `m.items.pu
 that place in place. Calling those on a non-place value computes on a temporary value.
 
 String `.len()` and string indexing/slicing count **characters** (Unicode code points), not bytes; `max_string_len`
-budgets string **bytes**. Map keys are strings and stored sorted by key, so `keys()`, `values()`,
-`entries()` and `for k, v in m` iterate in sorted key order and `json_stringify` emits sorted keys.
+budgets string **bytes**. Map keys are strings stored sorted by key in a hash-free B+ tree (`ScriptMap`,
+no hashing so hash flooding cannot occur), so `keys()`, `values()`, `entries()` and `for k, v in m`
+iterate in sorted key order and `json_stringify` emits sorted keys. Map insert, remove, key assignment
+and `m[k] += 1` do `O(log n)` search and bounded leaf moves regardless of map size.
 
 ## Core built-ins
 

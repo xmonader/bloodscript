@@ -323,18 +323,31 @@ fn op_for_in_seq(mut vm: Vm, ti: u64, aslot: u64, kslot: u64, mslot: u64, sp: Sp
         }
         ForInSeqVals { a: Val.Arr(chars), b: Val.Unit, c: Val.Int(2) }
     } else if rv is .Obj(fs) {
+        let leaves = map_leaf_list(fs)
         let need: u64 = 128
-        for fi in 0..fs.len() {
-            need = sat_add(need, val_mem(fs[fi].val) + fs[fi].key.len() + 160)
+        for lni in leaves {
+            if lni < fs.nodes.len() {
+                for ei in 0..fs.nodes[lni].items.len() {
+                    if ei < fs.nodes[lni].items.len() {
+                        need = sat_add(need, sat_add(val_mem(fs.nodes[lni].items[ei].val), fs.nodes[lni].items[ei].key.len() + 160))
+                    }
+                }
+            }
         }
         check_mem_fits(vm, need, sp)?
         let fsteps = sat_add(4, sat_add(fs.len() * 3, need / 32))
         charge_steps(mut vm, fsteps, sp)?
-        let keys: Vec<Val> = Vec.with_capacity(fs.len())
-        let vals: Vec<Val> = Vec.with_capacity(fs.len())
-        for fi in 0..fs.len() {
-            keys.push(Val.Text(fs[fi].key.clone()))
-            vals.push(fs[fi].val.clone())
+        let keys: Vec<Val> = []
+        let vals: Vec<Val> = []
+        for lni in leaves {
+            if lni < fs.nodes.len() {
+                for ei in 0..fs.nodes[lni].items.len() {
+                    if ei < fs.nodes[lni].items.len() {
+                        keys.push(Val.Text(fs.nodes[lni].items[ei].key.clone()))
+                        vals.push(fs.nodes[lni].items[ei].val.clone())
+                    }
+                }
+            }
         }
         ForInSeqVals { a: Val.Arr(vals), b: Val.Arr(keys), c: Val.Int(1) }
     } else {
@@ -802,11 +815,11 @@ fn op_make_map(mut vm: Vm, keys: Vec<str>, ti: u64, sp: Span) fails { ScriptErro
                 if j < keys.len() { mb = sat_add_u64(mb, keys[j].len() + 24) }
             }
             let vals = pop_vec_in_order(mut vm, n, sp)?
-            let fields: Vec<MapField> = []
+            let fields = ScriptMap.new()
             for i in 0..n {
                 if i < vals.len() && i < keys.len() {
-                    charge_steps(mut vm, 2 + fields.len() + keys[i].len() / 16, sp)?
-                    map_set_in_place(mut fields, keys[i], std.mem.replace(mut vals[i], Val.Unit))
+                    charge_steps(mut vm, 4 + map_btree_step_cost(fields.len(), keys[i].len()) + keys[i].len() / 16, sp)?
+                    fields.set(keys[i], std.mem.replace(mut vals[i], Val.Unit))
                 }
             }
             push_val_known(mut vm, Val.Obj(fields), mb, sp)?
@@ -1568,10 +1581,10 @@ fn unwind_last_handler(mut vm: Vm, move payload: Val) -> bool {
 }
 
 fn build_error_map(msg: str, line: u64, col: u64) -> Val {
-    let fs: Vec<MapField> = []
-    let _ = map_set_in_place(mut fs, "message", .Text(msg.clone()))
-    let _ = map_set_in_place(mut fs, "line", .Int(line.to_i64()))
-    let _ = map_set_in_place(mut fs, "col", .Int(col.to_i64()))
+    let fs = ScriptMap.new()
+    fs.set("message", .Text(msg.clone()))
+    fs.set("line", .Int(line.to_i64()))
+    fs.set("col", .Int(col.to_i64()))
     Val.Obj(fs)
 }
 

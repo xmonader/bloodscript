@@ -1,5 +1,11 @@
 namespace bloodscript
 
+fn run_err_on_with_limits(l: Limits, src: str) -> ScriptError {
+    let e = Engine.create<TestHost>()
+    e.limits = l
+    run_err_on(e, src)
+}
+
 test "p3 array insert shift work is charged before doing it" {
     let e = Engine.create<TestHost>()
     e.limits.max_steps = 30_000
@@ -8,21 +14,29 @@ test "p3 array insert shift work is charged before doing it" {
     assert err.msg == "step limit exceeded"
 }
 
-test "p3 sorted map insert shift and key work charged" {
-    // Review pricing: O(log n) key search plus cheap per-moved-element shift (1 step per 64 moved).
+test "p3 btree map insert charged logarithmically without linear shift" {
+    // B+ tree pricing: O(log n) search plus bounded leaf split/shift; 40 inserts cost about the same
+    // on a 5,000-entry map and a 50,000-entry map (unlike the retired O(n) shift charge).
     let base_src = "let m=#{}\nfor i in 0..5000 { m[\"k$$i\"] = i }\n0"
+    let base_big = "let m=#{}\nfor i in 0..50000 { m[\"k$$i\"] = i }\n0"
     let ins_tail = "for j in 0..40 { m.insert(\"extra_$$j\", j) }\n0"
-    let full_src = "let m=#{}\nfor i in 0..5000 { m[\"k$$i\"] = i }\n${ins_tail}"
+    let full_src = "${base_src}\n${ins_tail}"
+    let full_big = "${base_big}\n${ins_tail}"
     let e_hi = Engine.create<TestHost>()
-    e_hi.limits.max_steps = 50_000_000
+    e_hi.limits.max_steps = 100_000_000
     let base_script = e_hi.compile(base_src)?
     let full_script = e_hi.compile(full_src)?
     let h1 = TestHost { hits: 0, acc: 0 }
     let (_, bst) = e_hi.run_with_stats(base_script, mut h1, e_hi.limits)?
     let h2 = TestHost { hits: 0, acc: 0 }
     let (_, fst) = e_hi.run_with_stats(full_script, mut h2, e_hi.limits)?
+    let (_, bbt) = e_hi.run_with_stats(e_hi.compile(base_big)?, mut h1, e_hi.limits)?
+    let (_, fbt) = e_hi.run_with_stats(e_hi.compile(full_big)?, mut h1, e_hi.limits)?
     let ins_steps = fst.steps - bst.steps
-    assert ins_steps > 2_500
+    let ins_big = fbt.steps - bbt.steps
+    assert ins_steps > 0
+    assert ins_big < ins_steps * 2 + 200
+    assert ins_steps < 20_000
     let budget = bst.steps + ins_steps / 2
 
     let e = Engine.create<TestHost>()
@@ -47,18 +61,23 @@ test "p3 contains equality keys values work charged before loops" {
     e2.limits.max_steps = 20_000
     assert run_err_on(e2, src2).msg == "step limit exceeded"
 
-    // values() copies map values each call
+    // values() and keys() copy map entries each call: charge loop steps independently of literal setup.
     let map_src = build_big_map(200)
-    let src3 = "let m = #{ ${map_src} }\nfor i in 0..50 { m.values() }"
-    let e3 = Engine.create<TestHost>()
-    e3.limits.max_steps = 30_000
-    assert run_err_on(e3, src3).msg == "step limit exceeded"
-
-    // map keys() repeated
-    let e4 = Engine.create<TestHost>()
-    e4.limits.max_steps = 30_000
-    let src4 = "let m = #{ ${map_src} }\nfor i in 0..50 { m.keys() }"
-    assert run_err_on(e4, src4).msg == "step limit exceeded"
+    for tail in ["m.values()", "m.keys()"] {
+        let setup = "let m = #{ ${map_src} }\n0"
+        let full = "let m = #{ ${map_src} }\nfor i in 0..50 { ${tail} }\n0"
+        let e_hi = Engine.create<TestHost>()
+        e_hi.limits.max_steps = 10_000_000
+        let hs1 = TestHost { hits: 0, acc: 0 }
+        let (_, bst) = e_hi.run_with_stats(e_hi.compile(setup)?, mut hs1, e_hi.limits)?
+        let hs2 = TestHost { hits: 0, acc: 0 }
+        let (_, fst) = e_hi.run_with_stats(e_hi.compile(full)?, mut hs2, e_hi.limits)?
+        let loop_steps = fst.steps - bst.steps
+        assert loop_steps > 5_000
+        let lim = Limits.default()
+        lim.max_steps = bst.steps + loop_steps / 2
+        assert run_err_on_with_limits(lim, full).msg == "step limit exceeded"
+    }
 }
 
 fn build_big_map(n: u64) -> str {
@@ -125,5 +144,6 @@ test "p3 default limits bound steps for map growth insert loop deterministically
     let r2 = run_loop_charge(lm, "let m = #{}\nlet i = 0\nwhile i < 2000 { m.insert(\"k$$i\", i)\n i += 1 }\ni")?
     let r4 = run_loop_charge(lm, "let m = #{}\nlet i = 0\nwhile i < 4000 { m.insert(\"k$$i\", i)\n i += 1 }\ni")?
     assert r2.completed && r4.completed
-    assert r4.steps > r2.steps * 2 + 50_000 && r4.steps < r2.steps * 4
+    // B+ tree insert is O(log n) steps per insert (Decision 4 replaced sorted-Vec shifts): 4k inserts cost ~2x 2k.
+    assert r4.steps >= r2.steps * 2 && r4.steps < r2.steps * 3
 }

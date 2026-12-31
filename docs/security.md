@@ -45,9 +45,9 @@ code. `PLAN.md` records the trap-source audit and hardening decisions.
   hard ceiling 512 even if `max_value_depth` is raised higher). Native `c.err` error messages larger
   than `max_string_len` become non-catchable limit errors rather than unbounded error maps. Uncaught
   `throw` messages are formatted through `val_to_string_limited` with the configured string cap.
-- Map keys are strings stored in a **sorted `Vec<MapField>`** (`O(log n)` binary search, `O(n)` shift on
-  insert). No hashing is used on script map keys, so hash-flooding from untrusted keys is impossible by
-  construction.
+- Map keys are strings stored in a **hash-free B+ tree** (`ScriptMap`: leaf capacity 32, `O(log n)` search,
+  bounded leaf shifts of at most 32 entries on insert/remove, always iterated in sorted key order). No
+  hashing is used on script map keys, so hash-flooding from untrusted keys is impossible by construction.
 
 ### 4. Scripts cannot trap the host through arithmetic, indexing or UTF-8
 
@@ -105,10 +105,10 @@ code. `PLAN.md` records the trap-source audit and hardening decisions.
    so already-compiled scripts fail `native registry mismatch` on `Engine.run`. Keeping the same arity
    changes the function body used by subsequent native calls (including between `Runner` slices); a native
    cannot mutate the borrowed `Engine` mid-run through the safe `fn(mut C, mut Call)` ABI.
-7. **Sorted-map shift and linear collection costs still cost CPU within budget.** A 1M-step budget
-   permits bounded but non-trivial work (for example up to ~64M element-shifts worth of sorted-map
-   insert shift steps, or large array copies charged by byte size). Choose tighter limits for strict
-   latency targets (see below).
+7. **Linear collection costs still cost CPU within budget.** A 1M-step budget permits bounded but
+   non-trivial work (map insert/remove/search steps grow only `O(log n)` with small bounded leaf shifts,
+   while copying, equality, display, `keys()`/`values()`/`entries()` and array copies are linear and
+   charged by size). Choose tighter limits for strict latency targets (see below).
 8. **Timing side channels and nondeterminism from hosts.** Script wall-clock time can depend on host
    native results or `Host` service behavior; language semantics themselves are deterministic given
    the same host responses and limit settings (except host-provided values).

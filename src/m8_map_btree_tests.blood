@@ -1,0 +1,106 @@
+namespace bloodscript
+
+fn btm_run_steps(src: str, cap: u64) -> (Val, u64) fails { ScriptError } {
+    let e = Engine.create<TestHost>()
+    let s = e.compile(src)?
+    let l = e.limits
+    l.max_steps = cap
+    l.max_memory = 536_870_912
+    let h = TestHost { hits: 0, acc: 0 }
+    let (v, st) = e.run_with_stats(s, mut h, l)?
+    (v, st.steps)
+}
+
+fn btm_plain_cap(src: str, cap: u64) -> Val fails { ScriptError } {
+    let (v, _) = btm_run_steps(src, cap)?
+    v
+}
+
+fn btm_delta(setup: str, tail: str) -> (u64, Val) fails { ScriptError } {
+    let cap: u64 = 600_000_000
+    let (_, s1) = btm_run_steps(setup, cap)?
+    let (v2, s2) = btm_run_steps("${setup}\n${tail}", cap)?
+    (s2 - s1, v2)
+}
+
+test "m8 map insert remove and store steps do not grow linearly with map size" {
+    let setup_s = "let m = #{}\nfor i in 0..8000 { m[\"k$$i\"] = i }\n0"
+    let setup_l = "let m = #{}\nfor i in 0..48000 { m[\"k$$i\"] = i }\n0"
+    let cases: Vec<str> = [
+        "for i in 0..500 { m.insert(\"ins$$i\", i) }\nm.len()",
+        "for i in 0..500 { m[\"idx$$i\"] = i }\nm.len()",
+        "for i in 0..500 { m.remove(\"k$$i\") }\nm.len()",
+        "for i in 0..500 { m[\"k$$i\"] = i * 2 }\nm.len()",
+        "for i in 0..500 { m[\"k$$i\"] += 1 }\nm.len()",
+    ]
+    let wants: Vec<i64> = [48500, 48500, 47500, 48000, 48000]
+    for i in 0..cases.len() {
+        let (ds, _) = btm_delta(setup_s, cases[i])?
+        let (dl, vl) = btm_delta(setup_l, cases[i])?
+        let wi: i64 = wants[i]
+        assert val_eq(vl, Val.Int(wi))
+        assert dl < ds * 2 + 2_000
+    }
+}
+
+test "m8 map sorted iteration independent of insert order and churn" {
+    let asc = "let m = #{}\nfor i in 0..2000 { m[\"k$$i\"] = i * 3 }\nm"
+    let desc = "let m = #{}\nfor i in 0..2000 { m[\"k$${1999 - i}\"] = (1999 - i) * 3 }\nm"
+    let perm = "let m = #{}\nfor i in 0..2000 { let k = (i * 7919) % 2000\nm[\"k$$k\"] = k * 3 }\nm"
+    let va = btm_plain_cap(asc, 50_000_000)?
+    assert val_eq(va, btm_plain_cap(desc, 50_000_000)?)
+    assert val_eq(va, btm_plain_cap(perm, 50_000_000)?)
+    let ks = val_display(btm_plain_cap("let m = #{}\nfor i in 0..2000 { let k = (i * 7919) % 2000\nm[\"k$$k\"] = k * 3 }\nlet ks = m.keys()\n[ks[0], ks[1], ks[10], ks[1999], ks.len()]", 50_000_000)?)
+    assert ks == "[\"k0\", \"k1\", \"k1006\", \"k999\", 2000]"
+
+    let churn = "let m = #{}\nfor i in 0..2000 { m[\"k$$i\"] = i * 3 }\nfor i in 0..1500 { let k = (i * 7919) % 2000\nm.remove(\"k$$k\") }\nfor i in 0..1000 { let k = (i * 7919) % 2000\nm[\"k$$k\"] = k * 3 }\nm"
+    let refsrc = "let rem = []\nfor k in 0..2000 { rem.push(0) }\nfor i in 0..1500 { rem[(i * 7919) % 2000] = 1 }\nfor i in 0..1000 { rem[(i * 7919) % 2000] = 0 }\nlet refm = #{}\nfor k in 0..2000 { if rem[k] == 0 { refm[\"k$$k\"] = k * 3 } }\nrefm"
+    let vc = btm_plain_cap(churn, 50_000_000)?
+    let vr = btm_plain_cap(refsrc, 50_000_000)?
+    assert val_eq(vc, vr)
+
+    let src = "let m = #{}\ntry {\n for i in 0..4000 { m[\"k$$i\"] = [i, i+1] }\n for i in 0..3000 { m.remove(\"k$$i\") }\n for i in 0..500 { m[\"k$$i\"][1] += 100 }\n 1 / 0\n} catch (e) { () }\nm.len()"
+    let e = Engine.create<TestHost>()
+    let l = e.limits
+    l.max_steps = 50_000_000
+    let s = e.compile(src)?
+    let vm = Vm.create(l, s)
+    let mut_done = false
+    loop {
+        let out = vm.run(s)
+        assert vm.recount_mem() == vm.memory_used()
+        match out {
+            .Done(v) => { assert val_eq(v, Val.Int(1000)); mut_done = true },
+            .HostCall => { mut_done = false },
+            .Failed(_) => { mut_done = false },
+            _ => { mut_done = false },
+        }
+        break
+    }
+    assert mut_done
+}
+
+test "m8 map 100k entries insert remove store compound steps stay near 10k per-op cost" {
+    let comb_tail = "for i in 0..1000 { m.insert(\"n$$i\", i) }\nlet l1 = m.len()\nfor i in 0..1000 { m[\"idx$$i\"] = i }\nlet l2 = m.len()\nfor i in 0..1000 { m.remove(\"k$$i\") }\nlet l3 = m.len()\nfor i in 0..1000 { m[\"k$${i+5000}\"] = i * 5 }\nlet l4 = m.len()\nfor i in 0..1000 { m[\"k$${i+9000}\"] += 1 }\nlet l5 = m.len()\n[l1, l2, l3, l4, l5, m[\"k5000\"]]"
+    let setup_s = "let m = #{}\nfor i in 0..10000 { m[\"k$$i\"] = i }\n0"
+    let (ds10, _) = btm_delta(setup_s, comb_tail)?
+
+    let setups_l: Vec<str> = [
+        "let m = #{}\nfor i in 0..100000 { m[\"k$$i\"] = i }\n0",
+        "let m = #{}\nfor i in 0..100000 { m[\"k$${99999 - i}\"] = i }\n0",
+        "let m = #{}\nfor i in 0..100000 { let k = (i * 7919) % 100000\nm[\"k$$k\"] = i }\n0",
+    ]
+    for sl in setups_l {
+        let (dl, vl) = btm_delta(sl, comb_tail)?
+        assert val_eq(vl, .Arr([Val.Int(101000), Val.Int(102000), Val.Int(101000), Val.Int(101000), Val.Int(101000), Val.Int(0)]))
+        assert dl < ds10 * 2 + 20_000
+    }
+
+    let (ds4, _) = btm_delta("let m = #{a:1,b:2,c:3,d:4}\n0", "for i in 0..200 { m[\"z$$i\"] = i }\nm.len()")?
+    let (ds100k, _) = btm_delta(setups_l[0].clone(), "for i in 0..200 { m[\"z$$i\"] = i }\nm.len()")?
+    assert ds4 < ds100k && ds4 < 30_000
+
+    let big_check = "let m = #{}\nfor i in 0..100000 { m[\"k$$i\"] = i }\nfor i in 0..50000 { m.remove(\"k$${i * 2}\") }\nfor i in 0..50000 { m[\"k$${i * 2}\"] = i }\n[m.len(), m[\"k0\"], m[\"k1\"], m[\"k99999\"], m.keys()[0], m.keys()[99999]]"
+    let bv = btm_plain_cap(big_check, 300_000_000)?
+    assert val_display(bv) == "[100000, 0, 1, 99999, \"k0\", \"k99999\"]"
+}

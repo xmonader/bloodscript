@@ -68,14 +68,14 @@ test "FromVal and IntoVal roundtrip scalars Vec Option and string-keyed Map" {
     m.insert("b", 2)
     m.insert("a", 1)
     let mv = to_val(m)
-    assert val_eq(mv, Val.Obj([MapField { key: "a", val: .Int(1) }, MapField { key: "b", val: .Int(2) }]))
+    assert val_eq(mv, Val.Obj(map_of([MapField { key: "a", val: .Int(1) }, MapField { key: "b", val: .Int(2) }])))
     if from_val<Map<str, i64>>(mv) is .Some(back) {
         assert back.get_cloned_str("a") is .Some(1)
         assert back.get_cloned_str("b") is .Some(2)
     } else {
         assert false
     }
-    assert from_val<Map<str, i64>>(Val.Obj([MapField { key: "a", val: .Text("no") }])) is .None
+    assert from_val<Map<str, i64>>(Val.Obj(map_of([MapField { key: "a", val: .Text("no") }]))) is .None
 }
 
 fn conv_err(src: str) -> ScriptError fails { ScriptError } {

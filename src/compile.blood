@@ -2029,15 +2029,13 @@ fn eval_const_expr(eid: u64, ast: Ast, const_index: std.SecureMap<str, u64>, con
             .Arr(out)
         },
         .MapLit(entries) => {
-            let fs: Vec<MapField> = Vec.with_capacity(entries.len())
+            let fs = ScriptMap.new()
             for i in 0..entries.len() {
                 let k = entries[i].key
                 if k.len() > limits.max_string_len { fail limit_script_err("string length limit exceeded", entries[i].span.line, entries[i].span.col) }
                 let kv = eval_const_expr(entries[i].val, ast, const_index, const_vals, limits, depth + 1)?
-                let (idx, found) = map_search(fs, k)
-                if found { fail cerr("duplicate map key '$k'", entries[i].span) }
-                let _ = idx
-                map_set_in_place(mut fs, k, move kv)
+                if fs.contains(k) { fail cerr("duplicate map key '$k'", entries[i].span) }
+                fs.set(k, move kv)
             }
             .Obj(fs)
         },

@@ -1,0 +1,648 @@
+namespace bloodscript
+
+// Sorted map backed by a flat-arena B+ tree. No hashing: hash flooding is impossible by construction.
+// Leaf nodes hold up to BT_MAX (32) sorted unique MapField entries; internal nodes hold up to
+// BT_MAX_CHILD (32) child node indices and BT_MAX_CHILD - 1 separator keys (min key of right subtree).
+// Node indices are u64 positions in `nodes`; freed nodes are cleared and reused through `free`.
+// Leaves at non-root positions keep >= BT_MIN (16) entries (or >= 16 children for internal nodes).
+// Iteration order is strictly sorted by key. Logical val_mem formula is unchanged (base 64 plus
+// val_mem(value) + key.len() + 24 per entry), so cached slot byte deltas stay exact.
+
+const BT_MAX_LEAF: u64 = 32
+const BT_MIN: u64 = 16
+const BT_MAX_CHILD: u64 = 32
+const BT_MAX_HOPS: u64 = 64
+
+struct BNode {
+    items: Vec<MapField>,
+    children: Vec<u64>,
+    count: u64,
+    min_key: str,
+}
+
+pub struct ScriptMap {
+    nodes: Vec<BNode>,
+    root: u64,
+    free: Vec<u64>,
+    count: u64,
+}
+
+fn bt_sat_add(a: u64, b: u64) -> u64 {
+    a.checked_add(b) catch { std.Overflow {} => return 18_446_744_073_709_551_615 }
+}
+
+fn bt_empty_field() -> MapField {
+    MapField { key: "", val: Val.Unit }
+}
+
+fn bt_bt_node() -> BNode {
+    BNode { items: [], children: [], count: 0, min_key: "" }
+}
+
+pub fn ScriptMap.new() -> ScriptMap {
+    ScriptMap { nodes: [bt_bt_node()], root: 0, free: [], count: 0 }
+}
+
+pub fn map_of(fields: [MapField]) -> ScriptMap {
+    let m = ScriptMap.new()
+    for f in fields {
+        let _ = m.insert(f.key, f.val.clone())
+    }
+    m
+}
+
+pub fn ScriptMap.of(fields: [MapField]) -> ScriptMap {
+    map_of(fields)
+}
+
+pub fn ScriptMap.len(m: ScriptMap) -> u64 {
+    m.count
+}
+
+pub fn ScriptMap.is_empty(m: ScriptMap) -> bool {
+    m.count == 0
+}
+
+@inline
+fn bt_leaf_pos(items: [MapField], key: str) -> (u64, bool) {
+    let lo: u64 = 0
+    let hi: u64 = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if mid >= items.len() { break }
+        if items[mid].key < key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < items.len() && items[lo].key == key { return (lo, true) }
+    (lo, false)
+}
+
+@inline
+fn bt_child_slot(m: ScriptMap, ni: u64, key: str) -> u64 {
+    if ni >= m.nodes.len() { return 0 }
+    let items = m.nodes[ni].items.view_of()
+    let lo: u64 = 0
+    let hi: u64 = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if items[mid].key <= key {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+@inline
+pub fn bt_lookup(m: ScriptMap, key: str) -> (u64, u64, bool) {
+    let ni = m.root
+    let hops: u64 = 0
+    while hops < BT_MAX_HOPS && ni < m.nodes.len() {
+        hops += 1
+        if m.nodes[ni].children.len() == 0 {
+            let (p, f) = bt_leaf_pos(m.nodes[ni].items.view_of(), key)
+            return (ni, p, f)
+        }
+        let nch = m.nodes[ni].children.len()
+        let c = bt_child_slot(m, ni, key)
+        if c >= nch || nch == 0 { break }
+        ni = m.nodes[ni].children[c]
+    }
+    (m.root, 0, false)
+}
+
+struct BtFind {
+    leaf: u64,
+    pos: u64,
+    found: bool,
+    path: Vec<u64>,
+    cslot: Vec<u64>,
+}
+
+fn bt_find(m: ScriptMap, key: str) -> BtFind {
+    let ni = m.root
+    let path: Vec<u64> = []
+    let cslot: Vec<u64> = []
+    let hops: u64 = 0
+    while hops < BT_MAX_HOPS && ni < m.nodes.len() {
+        hops += 1
+        if m.nodes[ni].children.len() == 0 {
+            let (p, f) = bt_leaf_pos(m.nodes[ni].items.view_of(), key)
+            return BtFind { leaf: ni, pos: p, found: f, path: path, cslot: cslot }
+        }
+        let c = bt_child_slot(m, ni, key)
+        let nch = m.nodes[ni].children.len()
+        if nch == 0 || c >= nch { break }
+        path.push(ni)
+        cslot.push(c)
+        ni = m.nodes[ni].children[c]
+    }
+    BtFind { leaf: m.root, pos: 0, found: false, path: [], cslot: [] }
+}
+
+fn bt_alloc_node(mut m: ScriptMap) -> u64 {
+    while m.free.len() > 0 {
+        let ni = m.free.pop() catch { std.NotFound {} => break }
+        if ni < m.nodes.len() {
+            m.nodes[ni].items.clear()
+            m.nodes[ni].children.clear()
+            m.nodes[ni].count = 0
+            m.nodes[ni].min_key = ""
+            return ni
+        }
+    }
+    let idx = m.nodes.len()
+    m.nodes.push(bt_bt_node())
+    idx
+}
+
+fn bt_free_node(mut m: ScriptMap, ni: u64) {
+    if ni >= m.nodes.len() || ni == m.root { return }
+    m.nodes[ni].items.clear()
+    m.nodes[ni].children.clear()
+    m.nodes[ni].count = 0
+    m.nodes[ni].min_key = ""
+    m.free.push(ni)
+}
+
+fn bt_refresh_node(mut m: ScriptMap, ni: u64) {
+    if ni >= m.nodes.len() { return }
+    let nch = m.nodes[ni].children.len()
+    if nch == 0 {
+        m.nodes[ni].count = m.nodes[ni].items.len()
+        if m.nodes[ni].items.len() > 0 {
+            m.nodes[ni].min_key = m.nodes[ni].items[0].key.clone()
+        } else {
+            m.nodes[ni].min_key = ""
+        }
+        return
+    }
+    let want_sep = nch - 1
+    while m.nodes[ni].items.len() < want_sep {
+        m.nodes[ni].items.push(bt_empty_field())
+    }
+    if m.nodes[ni].items.len() > want_sep {
+        m.nodes[ni].items.truncate(want_sep)
+    }
+    let tot: u64 = 0
+    let first_key: str = ""
+    for j in 0..nch {
+        if j >= m.nodes[ni].children.len() { break }
+        let cj = m.nodes[ni].children[j]
+        if cj < m.nodes.len() {
+            tot = bt_sat_add(tot, m.nodes[cj].count)
+            let ck = m.nodes[cj].min_key.clone()
+            if j == 0 {
+                first_key = ck
+            } else if j - 1 < m.nodes[ni].items.len() {
+                m.nodes[ni].items[j - 1].key = ck
+            }
+        }
+    }
+    m.nodes[ni].count = tot
+    m.nodes[ni].min_key = first_key
+}
+
+fn bt_split_node(mut m: ScriptMap, ni: u64) -> u64 {
+    if ni >= m.nodes.len() { return std.u64.MAX }
+    let is_leaf = m.nodes[ni].children.len() == 0
+    if is_leaf {
+        let n = m.nodes[ni].items.len()
+        if n <= BT_MAX_LEAF { return std.u64.MAX }
+        let rni = bt_alloc_node(mut m)
+        let all_items = std.mem.replace(mut m.nodes[ni].items, [])
+        let total = all_items.len()
+        let mid = total / 2
+        let ritems: Vec<MapField> = []
+        let j = mid
+        while j < total {
+            if j < all_items.len() { ritems.push(std.mem.replace(mut all_items[j], bt_empty_field())) }
+            j += 1
+        }
+        all_items.truncate(mid)
+        m.nodes[ni].items = all_items
+        m.nodes[rni].items = ritems
+        bt_refresh_node(mut m, ni)
+        bt_refresh_node(mut m, rni)
+        return rni
+    }
+    let nch = m.nodes[ni].children.len()
+    if nch <= BT_MAX_CHILD { return std.u64.MAX }
+    let rni = bt_alloc_node(mut m)
+    let ch = std.mem.replace(mut m.nodes[ni].children, [])
+    let total = ch.len()
+    let mid = total / 2
+    let rch: Vec<u64> = []
+    let j = mid
+    while j < total {
+        if j < ch.len() { rch.push(ch[j]) }
+        j += 1
+    }
+    ch.truncate(mid)
+    m.nodes[ni].children = ch
+    m.nodes[rni].children = rch
+    bt_refresh_node(mut m, ni)
+    bt_refresh_node(mut m, rni)
+    rni
+}
+
+fn bt_vec_insert_field(mut a: Vec<MapField>, pos: u64, move entry: MapField) {
+
+    let old_n = a.len()
+    let at = if pos > old_n { old_n } else { pos }
+    a.push(bt_empty_field())
+    let carry = entry
+    let k = at
+    while k <= old_n {
+        if k >= a.len() { break }
+        carry = std.mem.replace(mut a[k], carry)
+        k += 1
+    }
+    let _ = carry
+}
+
+fn bt_vec_insert_u64(mut a: Vec<u64>, pos: u64, item: u64) {
+
+    let old_n = a.len()
+    let at = if pos > old_n { old_n } else { pos }
+    a.push(0)
+    let carry = item
+    let k = at
+    while k <= old_n {
+        if k >= a.len() { break }
+        carry = std.mem.replace(mut a[k], carry)
+        k += 1
+    }
+}
+
+pub fn ScriptMap.insert(mut m: ScriptMap, key: str, move val: Val) -> Option<Val> {
+    let f = bt_find(m, key)
+    if f.leaf >= m.nodes.len() { return .None }
+    if f.found {
+        if f.pos >= m.nodes[f.leaf].items.len() { return .None }
+        let old = std.mem.replace(mut m.nodes[f.leaf].items[f.pos].val, val)
+        return .Some(old)
+    }
+    if f.pos > m.nodes[f.leaf].items.len() { return .None }
+    bt_vec_insert_field(mut m.nodes[f.leaf].items, f.pos, MapField { key: key.clone(), val: val })
+    let cur_right = bt_split_node(mut m, f.leaf)
+    bt_refresh_node(mut m, f.leaf)
+    let level = f.path.len()
+    while level > 0 {
+        level -= 1
+        let pni = f.path[level]
+        if level >= f.cslot.len() || pni >= m.nodes.len() { break }
+        if cur_right != std.u64.MAX {
+            bt_vec_insert_u64(mut m.nodes[pni].children, f.cslot[level] + 1, cur_right)
+        }
+        bt_refresh_node(mut m, pni)
+        cur_right = bt_split_node(mut m, pni)
+    }
+    if cur_right != std.u64.MAX {
+        let old_root = m.root
+        let nr = bt_alloc_node(mut m)
+        m.nodes[nr].children.push(old_root)
+        m.nodes[nr].children.push(cur_right)
+        bt_refresh_node(mut m, nr)
+        m.root = nr
+    }
+    if m.root < m.nodes.len() { m.count = m.nodes[m.root].count }
+    .None
+}
+
+pub fn ScriptMap.set(mut m: ScriptMap, key: str, move val: Val) {
+    let _ = m.insert(key, move val)
+}
+
+fn bt_child_min(m: ScriptMap, ni: u64) -> u64 {
+    if ni >= m.nodes.len() { return 0 }
+    if m.nodes[ni].children.len() == 0 { m.nodes[ni].items.len() } else { m.nodes[ni].children.len() }
+}
+
+fn bt_borrow_left(mut m: ScriptMap, src: u64, dst: u64, is_leaf: bool) -> bool {
+    if src >= m.nodes.len() || dst >= m.nodes.len() { return false }
+    if is_leaf {
+        let n = m.nodes[src].items.len()
+        if n == 0 { return false }
+        let it = m.nodes[src].items.remove(n - 1) catch { std.NotFound {} => return false }
+        m.nodes[dst].items.insert(0, it) catch { std.NotFound {} => return false }
+    } else {
+        let n = m.nodes[src].children.len()
+        if n == 0 { return false }
+        let c = m.nodes[src].children.remove(n - 1) catch { std.NotFound {} => return false }
+        m.nodes[dst].children.insert(0, c) catch { std.NotFound {} => return false }
+    }
+    bt_refresh_node(mut m, src)
+    bt_refresh_node(mut m, dst)
+    true
+}
+
+fn bt_borrow_right(mut m: ScriptMap, src: u64, dst: u64, is_leaf: bool) -> bool {
+    if src >= m.nodes.len() || dst >= m.nodes.len() { return false }
+    if is_leaf {
+        if m.nodes[src].items.len() == 0 { return false }
+        let it = m.nodes[src].items.remove(0) catch { std.NotFound {} => return false }
+        m.nodes[dst].items.push(it)
+    } else {
+        if m.nodes[src].children.len() == 0 { return false }
+        let c = m.nodes[src].children.remove(0) catch { std.NotFound {} => return false }
+        m.nodes[dst].children.push(c)
+    }
+    bt_refresh_node(mut m, src)
+    bt_refresh_node(mut m, dst)
+    true
+}
+
+pub fn ScriptMap.remove(mut m: ScriptMap, key: str) -> Option<Val> {
+    let f = bt_find(m, key)
+    if !f.found || f.leaf >= m.nodes.len() || f.pos >= m.nodes[f.leaf].items.len() { return .None }
+    let rem = m.nodes[f.leaf].items.remove(f.pos) catch { std.NotFound {} => return .None }
+    let out_v = std.mem.replace(mut rem.val, Val.Unit)
+    bt_refresh_node(mut m, f.leaf)
+
+    let level = f.path.len()
+    while level > 0 {
+        level -= 1
+        if level >= f.cslot.len() { break }
+        let pni = f.path[level]
+        if pni >= m.nodes.len() { break }
+        let child_ni = if level + 1 < f.path.len() { f.path[level + 1] } else { f.leaf }
+        if child_ni >= m.nodes.len() || child_ni == pni { child_ni = f.leaf }
+        let nch = m.nodes[pni].children.len()
+        let cs = f.cslot[level]
+        if cs >= nch || m.nodes[pni].children[cs] != child_ni {
+            cs = 0
+            while cs < nch {
+                if m.nodes[pni].children[cs] == child_ni { break }
+                cs += 1
+            }
+        }
+        if cs >= nch { break }
+        let is_leaf = m.nodes[child_ni].children.len() == 0
+        let sz = bt_child_min(m, child_ni)
+        if sz < BT_MIN {
+            let handled = false
+            if cs > 0 {
+                let ls = m.nodes[pni].children[cs - 1]
+                if ls < m.nodes.len() && bt_child_min(m, ls) > BT_MIN {
+                    handled = bt_borrow_left(mut m, ls, child_ni, is_leaf)
+                }
+            }
+            if !handled && cs + 1 < nch {
+                let rs = m.nodes[pni].children[cs + 1]
+                if rs < m.nodes.len() && bt_child_min(m, rs) > BT_MIN {
+                    handled = bt_borrow_right(mut m, rs, child_ni, is_leaf)
+                }
+            }
+            if !handled {
+                if cs > 0 {
+                    let ls = m.nodes[pni].children[cs - 1]
+                    if ls < m.nodes.len() && ls != child_ni {
+                        // Merge child into left sibling without cloning values.
+                        if is_leaf {
+                            let src_items = std.mem.replace(mut m.nodes[child_ni].items, [])
+                            let cnt = src_items.len()
+                            for idx in 0..cnt {
+                                if idx < src_items.len() {
+                                    m.nodes[ls].items.push(std.mem.replace(mut src_items[idx], bt_empty_field()))
+                                }
+                            }
+                        } else {
+                            let src_ch = std.mem.replace(mut m.nodes[child_ni].children, [])
+                            let cnt = src_ch.len()
+                            for idx in 0..cnt {
+                                if idx < src_ch.len() { m.nodes[ls].children.push(src_ch[idx]) }
+                            }
+                        }
+                        bt_refresh_node(mut m, ls)
+                        m.nodes[pni].children.remove(cs) catch { std.NotFound {} => 0 }
+                        bt_free_node(mut m, child_ni)
+                    }
+                } else if cs + 1 < nch {
+                    let rs = m.nodes[pni].children[cs + 1]
+                    if rs < m.nodes.len() && rs != child_ni {
+                        if is_leaf {
+                            let src_items = std.mem.replace(mut m.nodes[rs].items, [])
+                            let cnt = src_items.len()
+                            for idx in 0..cnt {
+                                if idx < src_items.len() {
+                                    m.nodes[child_ni].items.push(std.mem.replace(mut src_items[idx], bt_empty_field()))
+                                }
+                            }
+                        } else {
+                            let src_ch = std.mem.replace(mut m.nodes[rs].children, [])
+                            let cnt = src_ch.len()
+                            for idx in 0..cnt {
+                                if idx < src_ch.len() { m.nodes[child_ni].children.push(src_ch[idx]) }
+                            }
+                        }
+                        bt_refresh_node(mut m, child_ni)
+                        m.nodes[pni].children.remove(cs + 1) catch { std.NotFound {} => 0 }
+                        bt_free_node(mut m, rs)
+                    }
+                }
+            }
+        }
+        bt_refresh_node(mut m, pni)
+    }
+
+    let root_guard: u64 = 0
+    while root_guard < BT_MAX_HOPS {
+        root_guard += 1
+        let r = m.root
+        if r >= m.nodes.len() { break }
+        let nch = m.nodes[r].children.len()
+        if nch == 1 {
+            let only = m.nodes[r].children[0]
+            if only >= m.nodes.len() { break }
+            m.root = only
+            bt_free_node(mut m, r)
+            continue
+        }
+        if nch == 0 { break }
+        break
+    }
+    bt_refresh_node(mut m, m.root)
+    if m.root < m.nodes.len() { m.count = m.nodes[m.root].count }
+    .Some(out_v)
+}
+
+pub fn ScriptMap.get(m: ScriptMap, key: str) -> Option<Val> {
+    let (lni, pos, found) = bt_lookup(m, key)
+    if found && lni < m.nodes.len() && pos < m.nodes[lni].items.len() {
+        return .Some(m.nodes[lni].items[pos].val.clone())
+    }
+    .None
+}
+
+pub fn ScriptMap.contains(m: ScriptMap, key: str) -> bool {
+    let (_, _, found) = bt_lookup(m, key)
+    found
+}
+
+pub fn map_leaf_list(m: ScriptMap) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let stack: Vec<u64> = [m.root]
+    let max_pops = m.nodes.len() + 1
+    let pops: u64 = 0
+    while stack.len() > 0 && pops < max_pops {
+        pops += 1
+        let ni = stack.pop() catch { std.NotFound {} => break }
+        if ni >= m.nodes.len() { continue }
+        let nch = m.nodes[ni].children.len()
+        if nch == 0 {
+            if m.nodes[ni].items.len() > 0 { out.push(ni) }
+        } else {
+            let k = nch
+            while k > 0 {
+                k -= 1
+                if k < m.nodes[ni].children.len() { stack.push(m.nodes[ni].children[k]) }
+            }
+        }
+    }
+    out
+}
+
+pub fn ScriptMap.keys(m: ScriptMap) -> Vec<str> {
+    let out: Vec<str> = []
+    let leaves = map_leaf_list(m)
+    for lni in leaves {
+        if lni < m.nodes.len() {
+            for i in 0..m.nodes[lni].items.len() {
+                if i < m.nodes[lni].items.len() { out.push(m.nodes[lni].items[i].key.clone()) }
+            }
+        }
+    }
+    out
+}
+
+pub fn ScriptMap.values(m: ScriptMap) -> Vec<Val> {
+    let out: Vec<Val> = []
+    let leaves = map_leaf_list(m)
+    for lni in leaves {
+        if lni < m.nodes.len() {
+            for i in 0..m.nodes[lni].items.len() {
+                if i < m.nodes[lni].items.len() { out.push(m.nodes[lni].items[i].val.clone()) }
+            }
+        }
+    }
+    out
+}
+
+pub fn ScriptMap.entries(m: ScriptMap) -> Vec<MapField> {
+    let out: Vec<MapField> = []
+    let leaves = map_leaf_list(m)
+    for lni in leaves {
+        if lni < m.nodes.len() {
+            for i in 0..m.nodes[lni].items.len() {
+                if i < m.nodes[lni].items.len() {
+                    out.push(MapField { key: m.nodes[lni].items[i].key.clone(), val: m.nodes[lni].items[i].val.clone() })
+                }
+            }
+        }
+    }
+    out
+}
+
+// Step cost for a map key lookup/insert/remove at size n: O(log n), independent of linear n shifts.
+pub fn map_btree_step_cost(n: u64, key_len: u64) -> u64 {
+    let probes: u64 = 0
+    let span: u64 = 1
+    while span < n && probes < 32 {
+        span *= 2
+        probes += 1
+    }
+    4 + probes * (key_len / 16 + 1)
+}
+
+// Internal structural invariant check (used by model/property tests): unique reachable nodes,
+// bounded occupancy, parent separator/count/min_key agreement, uniform leaf depth, global strict key order.
+pub fn map_invariants_ok(m: ScriptMap) -> bool {
+    if m.root >= m.nodes.len() { return false }
+    if m.count != m.nodes[m.root].count { return false }
+    let n = m.nodes.len()
+    let seen: Vec<bool> = []
+    for i in 0..n { seen.push(false) }
+    let stack: Vec<u64> = [m.root]
+    let depths: Vec<u64> = []
+    for i in 0..n { depths.push(0) }
+    let pops: u64 = 0
+    let leaf_depth: u64 = 0
+    let first_leaf_seen = false
+    let total_entries: u64 = 0
+    while stack.len() > 0 {
+        pops += 1
+        if pops > n + 1 { return false }
+        let ni = stack.pop() catch { std.NotFound {} => return false }
+        if ni >= n || seen[ni] { return false }
+        seen[ni] = true
+        let d = if ni < depths.len() { depths[ni] } else { return false }
+        let is_root = ni == m.root
+        let nch = m.nodes[ni].children.len()
+        let nitems = m.nodes[ni].items.len()
+        if is_root {
+            if nch > 0 && (nch < 2 || nch > BT_MAX_CHILD) { return false }
+            if nch == 0 && nitems > BT_MAX_LEAF { return false }
+        } else {
+            if nch == 0 && (nitems < BT_MIN || nitems > BT_MAX_LEAF) { return false }
+            if nch > 0 && (nch < BT_MIN || nch > BT_MAX_CHILD) { return false }
+        }
+        if nch == 0 {
+            if !first_leaf_seen { first_leaf_seen = true; leaf_depth = d } else if leaf_depth != d { return false }
+            if m.nodes[ni].count != nitems { return false }
+            let want_min = if nitems > 0 { m.nodes[ni].items[0].key } else { "" }
+            if m.nodes[ni].min_key != want_min { return false }
+            total_entries += nitems
+            for i in 0..nitems {
+                if i > 0 && !(m.nodes[ni].items[i - 1].key < m.nodes[ni].items[i].key) { return false }
+            }
+        } else {
+            if nitems != nch - 1 { return false }
+            let csum: u64 = 0
+            for j in 0..nch {
+                let cj = m.nodes[ni].children[j]
+                if cj >= n { return false }
+                depths[cj] = d + 1
+                stack.push(cj)
+            }
+            for j in 0..nch {
+                let cj = m.nodes[ni].children[j]
+                csum += m.nodes[cj].count
+            }
+            if m.nodes[ni].count != csum { return false }
+        }
+    }
+    if m.count != total_entries { return false }
+    // Separator keys and min_key checks (parents after children so children min_key valid already, order irrelevant here)
+    for ni in 0..n {
+        if !seen[ni] { continue }
+        let nch = m.nodes[ni].children.len()
+        if nch == 0 { continue }
+        if m.nodes[ni].min_key != m.nodes[m.nodes[ni].children[0]].min_key { return false }
+        for j in 1..nch {
+            if m.nodes[ni].items[j - 1].key != m.nodes[m.nodes[ni].children[j]].min_key { return false }
+            if !(m.nodes[m.nodes[ni].children[j - 1]].min_key < m.nodes[m.nodes[ni].children[j]].min_key) { return false }
+        }
+    }
+    // Global strict order across leaves via map_leaf_list
+    let leaves = map_leaf_list(m)
+    let have_prev = false
+    let prev_key: str = ""
+    let flat_cnt: u64 = 0
+    for lni in leaves {
+        if lni >= n { return false }
+        for i in 0..m.nodes[lni].items.len() {
+            if i >= m.nodes[lni].items.len() { return false }
+            let k: str = m.nodes[lni].items[i].key.clone()
+            if have_prev && !(prev_key < k) { return false }
+            prev_key = k
+            have_prev = true
+            flat_cnt += 1
+        }
+    }
+    flat_cnt == m.count
+}

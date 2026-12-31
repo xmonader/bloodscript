@@ -75,7 +75,7 @@ test "m6 array and map builtins exact values" {
     assert val_eq(run_plain("let a = [1,2,3]\nlet f = a.fill(9)\na[0]")?, .Int(1))
     assert val_eq(run_plain("[1,2,3].fill(0)")?, .Arr([Val.Int(0), Val.Int(0), Val.Int(0)]))
     assert val_eq(run_plain("let m = #{ b: 2, a: 1 }\nm.merge(#{ b: 20, c: 30 })")?,
-        .Obj([MapField { key: "a", val: Val.Int(1) }, MapField { key: "b", val: Val.Int(20) }, MapField { key: "c", val: Val.Int(30) }]))
+        .Obj(map_of([MapField { key: "a", val: Val.Int(1) }, MapField { key: "b", val: Val.Int(20) }, MapField { key: "c", val: Val.Int(30) }])))
     assert val_eq(run_plain("#{ b: 2, a: 1 }.entries()")?, .Arr([Val.Arr([Val.Text("a"), Val.Int(1)]), Val.Arr([Val.Text("b"), Val.Int(2)])]))
 
     let e1 = run_plain_err("min(\"b\", \"a\")")
@@ -86,13 +86,13 @@ test "m6 array and map builtins exact values" {
 
 test "m6 map_values, map filter and group_by HOF methods" {
     let mv = run_plain("let m = #{ a: 1, b: 2 }\nm.map_values({ v => v * 10 })")?
-    assert val_eq(mv, .Obj([MapField { key: "a", val: Val.Int(10) }, MapField { key: "b", val: Val.Int(20) }]))
-    assert val_eq(run_plain("#{ }.map_values({ v => v })")?, .Obj([]))
+    assert val_eq(mv, .Obj(map_of([MapField { key: "a", val: Val.Int(10) }, MapField { key: "b", val: Val.Int(20) }])))
+    assert val_eq(run_plain("#{ }.map_values({ v => v })")?, .Obj(map_of([])))
     let mf = run_plain("#{ a: 1, b: 5, c: 8 }.filter({ v => v > 2 })")?
-    assert val_eq(mf, .Obj([MapField { key: "b", val: Val.Int(5) }, MapField { key: "c", val: Val.Int(8) }]))
-    assert val_eq(run_plain("#{ a: 1 }.filter({ v => v > 9 })")?, .Obj([]))
+    assert val_eq(mf, .Obj(map_of([MapField { key: "b", val: Val.Int(5) }, MapField { key: "c", val: Val.Int(8) }])))
+    assert val_eq(run_plain("#{ a: 1 }.filter({ v => v > 9 })")?, .Obj(map_of([])))
     let gb = run_plain(r#"[1,2,3,4,5].group_by({ x => if x % 2 == 0 { "even" } else { "odd" } })"#)?
-    assert val_eq(gb, .Obj([MapField { key: "even", val: .Arr([Val.Int(2), Val.Int(4)]) }, MapField { key: "odd", val: .Arr([Val.Int(1), Val.Int(3), Val.Int(5)]) }]))
+    assert val_eq(gb, .Obj(map_of([MapField { key: "even", val: .Arr([Val.Int(2), Val.Int(4)]) }, MapField { key: "odd", val: .Arr([Val.Int(1), Val.Int(3), Val.Int(5)]) }])))
 
     let e1 = run_plain_err(r#"[1,2].group_by({ x => 5 })"#)
     assert e1.msg == "group_by callback must return a string key"
@@ -140,10 +140,10 @@ test "m6 numeric and format builtins exact values" {
 test "m6 JSON parse and stringify roundtrip and errors" {
     let src = r#"json_parse("{\"b\":[1,2.5,true,null,\"x\\ny\",\"\\u00e9\",\"\\uD83D\\uDE00\"],\"a\":-3}")"#
     let v = run_plain(src)?
-    let want = Val.Obj([
+    let want = Val.Obj(map_of([
         MapField { key: "a", val: Val.Int(-3) },
         MapField { key: "b", val: Val.Arr([Val.Int(1), Val.Float(2.5), Val.Bool(true), Val.Unit, Val.Text("x\ny"), Val.Text("é"), Val.Text("😀")]) },
-    ])
+    ]))
     assert val_eq(v, want)
     assert val_eq(run_plain(r#"json_stringify(#{ b: [1, "x\"y"], a: true, c: () })"#)?, .Text("{\"a\":true,\"b\":[1,\"x\\\"y\"],\"c\":null}"))
     assert val_eq(run_plain("json_stringify(1.0)")?, .Text("1.0"))

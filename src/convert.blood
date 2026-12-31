@@ -124,10 +124,9 @@ impl<T: FromVal> FromVal for Map<str, T> {
     fn from_val(v: Val) -> Option<Map<str, T>> {
         if v is .Obj(fields) {
             let m: Map<str, T> = Map.new<str, T>()
-            for i in 0..fields.len() {
-                if T.from_val(fields[i].val) is .Some(item) {
-                    let k = fields[i].key.clone()
-                    m.insert(move k, move item)
+            for mf in fields.entries() {
+                if T.from_val(mf.val) is .Some(item) {
+                    m.insert(mf.key.clone(), move item)
                 } else {
                     return .None
                 }
@@ -140,10 +139,10 @@ impl<T: FromVal> FromVal for Map<str, T> {
 
 impl<T: IntoVal + std.Clone> IntoVal for Map<str, T> {
     fn into_val(v: Map<str, T>) -> Val {
-        let fields: Vec<MapField> = []
+        let fields = ScriptMap.new()
         for (k, item) in v.entries() {
             let val = IntoVal.into_val<T>(item)
-            let _ = map_set_in_place(mut fields, k, move val)
+            fields.set(k, move val)
         }
         Val.Obj(fields)
     }

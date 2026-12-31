@@ -19,7 +19,7 @@ pub enum Val {
     Bool(bool),
     Text(str),
     Arr(Vec<Val>),
-    Obj(Vec<MapField>),
+    Obj(ScriptMap),
     Func(FnValue),
     Handle { kind: str, id: u64 },
 }
@@ -59,6 +59,39 @@ pub fn map_set_in_place(mut fields: Vec<MapField>, key: str, move val: Val) -> b
     false
 }
 
+fn bt_maps_eq_depth(am: ScriptMap, bm: ScriptMap, depth: u64) -> bool {
+    if depth > 513 { return false }
+    let la = map_leaf_list(am)
+    let lb = map_leaf_list(bm)
+    let i1: u64 = 0
+    let e1: u64 = 0
+    let i2: u64 = 0
+    let e2: u64 = 0
+    loop {
+        while i1 < la.len() && la[i1] < am.nodes.len() && e1 >= am.nodes[la[i1]].items.len() {
+            i1 += 1
+            e1 = 0
+        }
+        while i2 < lb.len() && lb[i2] < bm.nodes.len() && e2 >= bm.nodes[lb[i2]].items.len() {
+            i2 += 1
+            e2 = 0
+        }
+        let done1 = i1 >= la.len()
+        let done2 = i2 >= lb.len()
+        if done1 || done2 { return done1 && done2 }
+        let l1 = la[i1]
+        let l2 = lb[i2]
+        if l1 >= am.nodes.len() || l2 >= bm.nodes.len() { return false }
+        if e1 >= am.nodes[l1].items.len() || e2 >= bm.nodes[l2].items.len() { return false }
+        let ka = am.nodes[l1].items[e1].key
+        let kb = bm.nodes[l2].items[e2].key
+        if ka != kb { return false }
+        if !val_eq_depth(am.nodes[l1].items[e1].val, bm.nodes[l2].items[e2].val, depth) { return false }
+        e1 += 1
+        e2 += 1
+    }
+}
+
 fn val_eq_depth(a: Val, b: Val, depth: u64) -> bool {
     if depth > 512 { return false }
     if a is .Int(ix) && b is .Float(fy) { return compare_int_f64(ix, fy) == 0 }
@@ -93,11 +126,7 @@ fn val_eq_depth(a: Val, b: Val, depth: u64) -> bool {
         .Obj(fs) => {
             if b is .Obj(gs) {
                 if fs.len() != gs.len() { return false }
-                for i in 0..fs.len() {
-                    if fs[i].key != gs[i].key { return false }
-                    if !val_eq_depth(fs[i].val, gs[i].val, depth + 1) { return false }
-                }
-                return true
+                return bt_maps_eq_depth(fs, gs, depth + 1)
             }
             false
         },
@@ -197,11 +226,18 @@ fn display_into(mut out: str, v: Val, max_len: u64, depth: u64, line: u64, col: 
         },
         .Obj(fs) => {
             push_limited(mut out, "#{", max_len, line, col)?
-            for i in 0..fs.len() {
-                if i > 0 { push_limited(mut out, ", ", max_len, line, col)? }
-                push_quoted_str(mut out, fs[i].key, max_len, line, col)?
-                push_limited(mut out, ": ", max_len, line, col)?
-                display_into(mut out, fs[i].val, max_len, depth + 1, line, col, true)?
+            let leaves = map_leaf_list(fs)
+            let wn: u64 = 0
+            for lni in leaves {
+                if lni >= fs.nodes.len() { continue }
+                for ei in 0..fs.nodes[lni].items.len() {
+                    if ei >= fs.nodes[lni].items.len() { break }
+                    if wn > 0 { push_limited(mut out, ", ", max_len, line, col)? }
+                    push_quoted_str(mut out, fs.nodes[lni].items[ei].key, max_len, line, col)?
+                    push_limited(mut out, ": ", max_len, line, col)?
+                    display_into(mut out, fs.nodes[lni].items[ei].val, max_len, depth + 1, line, col, true)?
+                    wn += 1
+                }
             }
             push_limited(mut out, "}", max_len, line, col)?
         },
@@ -255,8 +291,12 @@ fn val_mem_depth(v: Val, depth: u64) -> u64 {
         },
         .Obj(fs) => {
             let total: u64 = 64
-            for i in 0..fs.len() {
-                total = sat_add(total, sat_add(val_mem_depth(fs[i].val, depth + 1), sat_add(fs[i].key.len(), 24)))
+            for ni in 0..fs.nodes.len() {
+                if fs.nodes[ni].children.len() != 0 { continue }
+                for ei in 0..fs.nodes[ni].items.len() {
+                    if ei >= fs.nodes[ni].items.len() { break }
+                    total = sat_add(total, sat_add(val_mem_depth(fs.nodes[ni].items[ei].val, depth + 1), sat_add(fs.nodes[ni].items[ei].key.len(), 24)))
+                }
             }
             total
         },
@@ -281,9 +321,13 @@ fn val_depth_bounded(v: Val, cap: u64, depth: u64) -> u64 {
         },
         .Obj(fs) => {
             let d = depth
-            for i in 0..fs.len() {
-                let cd = val_depth_bounded(fs[i].val, cap, depth + 1)
-                if cd > d { d = cd }
+            for ni in 0..fs.nodes.len() {
+                if fs.nodes[ni].children.len() != 0 { continue }
+                for ei in 0..fs.nodes[ni].items.len() {
+                    if ei >= fs.nodes[ni].items.len() { break }
+                    let cd = val_depth_bounded(fs.nodes[ni].items[ei].val, cap, depth + 1)
+                    if cd > d { d = cd }
+                }
             }
             d
         },
@@ -351,9 +395,13 @@ fn val_within_depth(v: Val, max_string_len: u64, cap: u64, depth: u64) -> bool {
             true
         },
         .Obj(fs) => {
-            for i in 0..fs.len() {
-                if fs[i].key.len() > max_string_len { return false }
-                if !val_within_depth(fs[i].val, max_string_len, cap, depth + 1) { return false }
+            for ni in 0..fs.nodes.len() {
+                if fs.nodes[ni].children.len() != 0 { continue }
+                for ei in 0..fs.nodes[ni].items.len() {
+                    if ei >= fs.nodes[ni].items.len() { break }
+                    if fs.nodes[ni].items[ei].key.len() > max_string_len { return false }
+                    if !val_within_depth(fs.nodes[ni].items[ei].val, max_string_len, cap, depth + 1) { return false }
+                }
             }
             true
         },
@@ -421,9 +469,17 @@ pub fn Call.array(mut c: Call, i: u64) -> Option<Vec<Val>> {
     .None
 }
 
-pub fn Call.map(mut c: Call, i: u64) -> Option<Vec<MapField>> {
+pub fn Call.script_map(mut c: Call, i: u64) -> Option<ScriptMap> {
     if i < c.args.len() {
         if c.args[i] is .Obj(fs) { return .Some(fs.clone()) }
+    }
+    call_type_err(mut c, i, "a map")
+    .None
+}
+
+pub fn Call.map(mut c: Call, i: u64) -> Option<Vec<MapField>> {
+    if i < c.args.len() {
+        if c.args[i] is .Obj(fs) { return .Some(fs.entries()) }
     }
     call_type_err(mut c, i, "a map")
     .None

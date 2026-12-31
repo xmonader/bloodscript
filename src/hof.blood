@@ -128,13 +128,20 @@ fn prep_hof_input(kind: u64, move recv: Val, sp: Span) -> HofInp fails { ScriptE
     }
     if kind == H_MAP_VALUES || kind == H_FILTER {
         if recv is .Obj(_) {
-            let fs = match move recv { .Obj(mfs) => mfs, _ => [] }
+            let fs = match move recv { .Obj(mfs) => mfs, _ => ScriptMap.new() }
             let items: Vec<Val> = []
             let keys: Vec<Val> = []
-            for i in 0..fs.len() {
-                let v = std.mem.replace(mut fs[i].val, Val.Unit)
-                items.push(v)
-                keys.push(Val.Text(fs[i].key.clone()))
+            let leaves = map_leaf_list(fs)
+            for lni in leaves {
+                if lni >= fs.nodes.len() { continue }
+                let n_it = fs.nodes[lni].items.len()
+                for i in 0..n_it {
+                    if i < fs.nodes[lni].items.len() {
+                        let v = std.mem.replace(mut fs.nodes[lni].items[i].val, Val.Unit)
+                        items.push(v)
+                        keys.push(Val.Text(fs.nodes[lni].items[i].key.clone()))
+                    }
+                }
             }
             return HofInp { items: items, pivot: Val.Arr(keys) }
         }
@@ -148,15 +155,15 @@ fn finish_map_kv(mut vm: Vm, mut hs: HofState, sp: Span) -> Val fails { ScriptEr
     charge_steps(mut vm, ch, sp)?
     let vals = std.mem.replace(mut hs.out, [])
     let keys = std.mem.replace(mut hs.out_keys, [])
-    let fields: Vec<MapField> = []
+    let sm = ScriptMap.new()
     for i in 0..vals.len() {
         if i >= keys.len() { break }
         let k = match std.mem.replace(mut keys[i], Val.Unit) { .Text(ks) => ks, _ => "" }
         let v = std.mem.replace(mut vals[i], Val.Unit)
-        fields.push(MapField { key: k, val: v })
+        sm.set(k, move v)
     }
     release_mem(mut vm, old_m)
-    Val.Obj(fields)
+    Val.Obj(sm)
 }
 
 struct GroupBox { key: str, items: Vec<Val> }
@@ -198,7 +205,11 @@ fn finish_group_by(mut vm: Vm, mut hs: HofState, sp: Span) -> Val fails { Script
     }
     fields.sort_by(|a, b| std.text.cmp(a.key, b.key))
     release_mem(mut vm, old_m)
-    Val.Obj(fields)
+    let sm = ScriptMap.new()
+    for i in 0..fields.len() {
+        if i < fields.len() { sm.set(fields[i].key, fields[i].val.clone()) }
+    }
+    Val.Obj(sm)
 }
 
 fn build_hof_state(mut vm: Vm, kind: u64, move recv: Val, move args: Vec<Val>, script: Script, sp: Span) -> (HofState, u64) fails { ScriptError } {

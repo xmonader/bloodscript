@@ -131,8 +131,8 @@ Later: optional optimiser passes and `lsp` (script modules are delivered in mile
   remains a fallback if shared array reuse still dominates.
 - **Traps:** a Blood trap in the interpreter kills the host. All script arithmetic, indexing and
   string slicing must use checked forms; the fuzzing in milestone 5 checks this.
-- **Map keys from untrusted input:** resolved in milestone 2 with a sorted `Vec<MapField>` (no hashing
-  at all, so hash flooding is impossible; measured lookup tradeoff below).
+- **Map keys from untrusted input:** resolved with a hash-free balanced B+ tree (`ScriptMap`, originally a
+  sorted `Vec<MapField>` in milestone 2; no hashing at all so hash flooding is impossible).
 - **Blood is pre-1.0** and breaks compatibility. Pin `toolchain: "0.0.25"`.
 
 ## Decisions made
@@ -161,12 +161,18 @@ Later: optional optimiser passes and `lsp` (script modules are delivered in mile
      error** (`to_int on NaN or infinity` / `to_int out of i64 range`), never `0` or a clamped value, and
      never traps. `to_float` converts `i64` to `f64` and passes `f64` through.
 4. Maps, places and value depth (milestone 2):
-   - Map representation is a **sorted `Vec<MapField>`** kept ordered by key (`map_search` binary search).
-     Lookup is `O(log n)` and insert/delete `O(n)`. It uses **no hashing at all**, so hash flooding from
-     untrusted keys is impossible by construction and `SecureMap.new()`'s `std.sys.Random` requirement is
-     avoided in a `caps: []` library (a hardcoded SipKey would be offline-attackable in a public library,
-     and `now_ns()` seeding is unnecessary when there is no hash table). Keys iterate in sorted order, so
-     `keys` and `values` are deterministic and aligned. Measured against `pkg/lua` tables below.
+   - Map representation (updated round 9 item 2, superseding the milestone-2 sorted `Vec<MapField>`): a
+     **hash-free B+ tree** in `pub struct ScriptMap` (leaf capacity 32 entries, flat `Vec<BNode>` arena of
+     node-index links, free-list node reuse, root promotion on merge, non-root occupancy >= 16), carried in
+     `Val.Obj(ScriptMap)`. Search is `O(log n)` via binary search per node; insert, `m[k] = v`, `m[k] += 1`
+     and remove shift at most 32 entries per affected leaf plus bounded node splits/borrows/merges, so real
+     work and charged steps are `O(log n)` rather than `O(n)` shifts. It uses **no hashing at all**, so hash
+     flooding from untrusted keys remains impossible and no RNG/`std.sys.Random` cap is needed in a
+     `caps: []` library. Keys iterate in sorted order; `val_eq` compares leaf streams in `O(n)` without
+     cloning values. `val_mem` logical formula stays `64 + sum(val_mem(val) + key.len() + 24)` so cached slot
+     byte deltas remain exact and `recount_mem` invariants hold. Small maps (<= 32 entries) are a single
+     root leaf node (`nodes` Vec of 1 element plus one `items` Vec). Embedder API and `Call.script_map` are
+     documented in `docs/embedding.md`; historical sorted-Vec benchmark numbers below are kept as records.
    - Indexing: `a[i]` on arrays requires an `i64` index in `0..a.len()`, else `index out of range` at the
      `[` span. `m.key` and `m["key"]` read map fields; a missing key is a `missing key '...'` script error
      at the field/index span. Indexing non-containers is a positioned script error.
@@ -424,7 +430,7 @@ every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_dep
      passed as arg 0 by value). Handle field/method without a matching native fails positioned script error
      (`LoadPlace` path and `LoadField` path both name the field).
    - `Call` carries `fn_name` (populated by engine drivers; direct `Call` construction without it falls back
-     to the old unprefixed messages). Helpers `int`, `float`, `text`, `bool`, `array`, `map` (`Vec<MapField>`),
+     to the old unprefixed messages). Helpers `int`, `float`, `text`, `bool`, `array`, `map` (`Vec<MapField>` sorted snapshot), `script_map` (`ScriptMap`),
      `function` (`FnValue`), `handle`, `handle_id`, `check_handle` (`HandleTable` liveness + kind) and generic
      `arg<T: FromVal>(i, what)` / `set<T: IntoVal>(v)` return `Option` and set `c.err` naming function and
      argument index. `FromVal`/`IntoVal` implemented for `i64`, `f64`, `bool`, `str`, `Val`, `Vec<T>`,
@@ -462,7 +468,7 @@ every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_dep
      extracting every `blood` block into standalone package files and running `blood check` and `blood test`.
 
 11. Container memory byte cache and step-cost rules (round-4 Part 1):
-   - Design choice: keep `Val` variants unchanged (`Val.Arr(Vec<Val>)`, `Val.Obj(Vec<MapField>)`) so the public
+   - Design choice (map payload `Val.Obj` later updated to `ScriptMap` B+ tree in round 9 item 2): keep `Val` variants unchanged at that round so the public
      host API is untouched, and cache each value's exact `val_mem` **inside the VM frame** in parallel arrays
      `Frame.slot_bytes` (`slot_bytes[i] == val_mem(slots[i])`) and `Frame.stack_bytes`
      (`stack_bytes[i] == val_mem(stack[i])`), maintained at every slot/stack write, move, push, pop and frame
@@ -488,7 +494,7 @@ every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_dep
        addition to place work steps) plus cheap shift charge of `fs.len() / 64` steps (1 step per 64 moved
        `MapField`s, matching prompt's example), pre-charged before `fields.insert`. Array `insert`/`remove`
        keep `~1 step` per shifted `Val` (`4 + xs.len()`) because moving a `Val` slot is real O(n) work that
-       must stay bounded; `m.insert` builtin map branch uses `fs.len()/64` plus `key_search_cost`.
+       must stay bounded; `m.insert` map branch used `fs.len()/64` then (superseded by `map_btree_step_cost` in round 9 item 2).
      * HOF `map`/`filter`/`reduce` are O(n) charged steps (`map` of 10k ~57k steps, full loop with push setup
        ~157k steps < 300k default). `sort` replaced O(n²) insertion sort with bottom-up merge sort: native
        `sort` merges one pass per VM turn charging per-compare and per-move steps (`O(n log n)` real work and
@@ -675,8 +681,8 @@ What works now (tested across the workspace including `spikes/embedding` and ben
   (default 1 MiB source bytes, checked before lexing/parsing), all on `Limits`. The CLI accepts
   `--max-steps N` anywhere alongside `-e EXPR` or a file path.
 - Move-on-last-use for last-use variables in non-loop top-level statements; benchmark numbers above.
-- Benchmark suite in `bench/` (`blood bench`) compared with pure-Blood `pkg/lua`; sorted-Vec map choice
-  benchmarked and justified. `README.md` documents usage.
+- Benchmark suite in `bench/` (`blood bench`) compared with pure-Blood `pkg/lua`; hash-free map choice
+  benchmarked and justified (map structure later updated to B+ tree `ScriptMap` in round 9). `README.md` documents usage.
 
 Historical milestone-2 deferrals are all closed by milestones 3–6 (labelled loops, map iteration, HOF and
 numeric library, fuzzing, REPL and examples are all delivered). Still-true design choices: maps have string
@@ -963,7 +969,7 @@ runs files, `-e EXPR`, stdin, scripts with shebangs and an interactive/piped REP
   strings, hex/binary/`1_000` literals, bitwise ops and compound bit assignments, and labelled
   `break`/`continue` (with label values). Nothing from the milestone 6 language list was left out.
 - Full built-in set delivered and step-charged (string, array, map, number, `format`, JSON). `len` on strings
-  counts characters; maps use string keys in sorted `Vec<MapField>`.
+  counts characters; maps use string keys in a sorted hash-free B+ tree (`ScriptMap`).
 - Modules via `ModuleLoader` (`compile_modules`, `run_modules`) with file/line/column errors, cycle and
   missing-module errors, nested relative loader resolution and run-once-per-script-run semantics; CLI file
   loader and `examples/scripts/17_modules_demo.bs` with nested relative module imports tested on real FS.
@@ -987,7 +993,7 @@ runs files, `-e EXPR`, stdin, scripts with shebangs and an interactive/piped REP
 - Docs delivered: one-screen `README.md` with Apache-2.0 license note, install/embed/run steps; `docs/tutorial.md`,
   `docs/language.md` (complete reference with EBNF grammar), `docs/stdlib.md`, updated `docs/security.md` and
   `docs/embedding.md` (including exact Git `Dep` manifest and `blood pkg add` command). `scripts/check_docs.py`
-  compiles and tests all **11** `blood` blocks (`docs/embedding.md` + `README.md`), executes all **18** `bs`
+  compiles and tests all **12** `blood` blocks (`docs/embedding.md` + `README.md`), executes all **18** `bs`
   blocks paired with `out` blocks asserting exact stdout and exit code 0, and runs all **3** `sh` blocks
   against the built CLI asserting exact output; it runs in `make check`.
 - **License: Apache-2.0** — decided and committed in `LICENSE`. No open license question remains.
@@ -1013,8 +1019,9 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
 
 ### Known gaps and deliberate tradeoffs after milestone 6
 
-- Map insert/remove on sorted `Vec<MapField>` still shift elements in `O(n)` real moves (`O(n/64)` shift steps
-  plus key search charged). This is the documented hash-flood-free map tradeoff (reviewed and accepted in M2/M5).
+- Maps use hash-free `ScriptMap` (B+ tree) since round 9: insert/remove/`m[k] = v`/`m[k] += 1` are `O(log n)`
+  real work and steps with bounded leaf shifts, no longer the old `O(n)` Vec-shift tradeoff. Copying, equality,
+  display and materializing `keys()`/`values()`/`entries()`/`for` snapshots remain linear and charged linearly.
 - `import` is top-level only (static module graph resolved at compile time); modules run once per script run,
   not cached across separate `Engine.run` invocations of the same `Script`. Module `fn`s compile as closure
   units inside their module wrapper (so calls to sibling module functions go through closure values rather
@@ -1177,3 +1184,29 @@ Instructions are not time: the least loaded of the two runs had `fib12` at 1.50x
   ones used the operator span; `compile_stmt` now passes `ast.exprs[e].span` (the operator token span) to
   `compile_assign_inner` so both point at the operator. Shift left wraps 64-bit bits and `>>` is arithmetic
   sign-extending shift per Decision bitwise rules.
+
+### Round 9 item 2 (maps scale: B+ tree `ScriptMap`): done
+
+- Replaced sorted `Vec<MapField>` in `Val.Obj` with `pub struct ScriptMap` in `src/script_map.blood`: a
+  hash-free B+ tree in a flat node arena (`nodes: Vec<BNode>` with `u64` child indices, `free` index list
+  reused before appending new nodes so churn does not grow arena unboundedly). Leaves hold at most 32 sorted
+  unique entries; non-root leaves/internal nodes hold at least 16 entries/children. Insert splits 33-entry
+  leaves into 16+17 and propagates splits bottom-up iteratively; remove borrows from a sibling above min or
+  merges and promotes single-child roots, refreshing separator keys/counts/min_key bottom-up. `map_invariants_ok`
+  verifies all invariants and is checked across randomized model comparisons (random, ascending, descending,
+  delete-heavy, 100,000-entry churn and 25 arena drain/rebuild cycles).
+- Step pricing: `map_btree_step_cost(n, key_len)` is `O(log n)` probes with no `fs.len()/64` linear term;
+  `B_INSERT`/`B_REMOVE` map costs and `place_store_delta` map insert/found extra steps use it. `op_make_map`
+  literal build charges per-entry `O(log n)` insert cost instead of the old quadratic `fields.len()` sum.
+  Logical `val_mem` formula is unchanged so `slot_bytes` deltas and `recount_mem() == memory_used()` stay exact.
+- Public embedder API: `ScriptMap.new`, `map_of`/`ScriptMap.of`, `m.len`, `m.is_empty`, `m.get`, `m.contains`,
+  `m.set`, `m.insert -> Option<Val>`, `m.remove -> Option<Val>`, `m.keys`, `m.values`, `m.entries` (sorted
+  snapshots). `Call.map` still returns `Option<Vec<MapField>>` via `entries()`; added `Call.script_map`.
+  `map_search`/`map_get_cloned`/`map_set_in_place` slice helpers remain for `Engine.consts` and `bench`.
+- Updated round-8 review asserts that assumed superlinear shift pricing: `p3` map growth now asserts
+  `r4.steps` in `[2x, 3x)` of `r2.steps` (B+ tree `O(log n)` insert), and the 40-insert budget test asserts
+  5k vs 50k map insert-batch steps within `2x + 200` (replaces `> 2_500` shift minimum). Added 10k vs 100k
+  map scaling tests for insert, `m[k]=v`, remove, overwrite and `m[k]+=1` in three insertion orders.
+- Hot path lookup uses allocation-free `bt_lookup` (no path Vecs on reads) so place reads/stores avoid
+  `BtFind` allocations; `blood bench --hw` shows `nested_store_10k` instruction ratio ~1.03x vs pre-B-tree
+  baseline (within 5%), other benchmarks ~1.00x.

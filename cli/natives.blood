@@ -51,11 +51,11 @@ fn exit_code_from_status(st: std.sys.Exit) -> i64 {
 
 fn proc_out_val(out: std.sys.Output) -> bloodscript.Val {
     let code = exit_code_from_status(out.status)
-    let fs: Vec<bloodscript.MapField> = []
-    let _ = bloodscript.map_set_in_place(mut fs, "stdout", .Text(out.stdout.clone()))
-    let _ = bloodscript.map_set_in_place(mut fs, "stderr", .Text(out.stderr.clone()))
-    let _ = bloodscript.map_set_in_place(mut fs, "code", .Int(code))
-    let _ = bloodscript.map_set_in_place(mut fs, "ok", .Bool(code == 0))
+    let fs = bloodscript.ScriptMap.new()
+    fs.set("stdout", .Text(out.stdout.clone()))
+    fs.set("stderr", .Text(out.stderr.clone()))
+    fs.set("code", .Int(code))
+    fs.set("ok", .Bool(code == 0))
     bloodscript.Val.Obj(fs)
 }
 

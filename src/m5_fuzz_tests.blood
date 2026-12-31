@@ -245,12 +245,12 @@ fn gen_disp_val(mut r: FuzzRng, depth: u64) -> Val {
             Val.Arr(arr)
         },
         _ => {
-            let fs: Vec<MapField> = []
+            let fs = ScriptMap.new()
             let n = rng_below(mut r, 4)
             for i in 0..n {
                 let k = keys[rng_below(mut r, keys.len())]
                 let v = gen_disp_val(mut r, depth + 1)
-                let _ = map_set_in_place(mut fs, k, v)
+                fs.set(k, v)
             }
             Val.Obj(fs)
         },
@@ -451,8 +451,8 @@ test "displayed containers parse back to equal values" (seed: u64) {
             assert xs.len() == 1
             assert val_eq(xs[0], v)
         }
-        let fs: Vec<MapField> = []
-        let _ = map_set_in_place(mut fs, "key \"x\"", v)
+        let fs = ScriptMap.new()
+        fs.set("key \"x\"", v)
         let om = Val.Obj(fs)
         let t2 = val_display(om)
         let sm = e.compile(t2)?

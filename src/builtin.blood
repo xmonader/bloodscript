@@ -97,7 +97,7 @@ pub fn builtin_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
         if recv is .Arr(xs) { return 4 + xs.len() }
         if recv is .Obj(fs) {
             let kl = if args.len() > 0 && args[0] is .Text(k) { k.len() } else { 0 }
-            return cost_add(cost_add(2, fs.len() / 64), key_search_cost(kl, fs.len()))
+            return cost_add(10, cost_add(map_btree_step_cost(fs.len(), kl), 6))
         }
         return 2
     }
@@ -105,7 +105,7 @@ pub fn builtin_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
         if recv is .Arr(xs) { return 4 + xs.len() }
         if recv is .Obj(fs) {
             let kl = if args.len() > 0 && args[0] is .Text(k) { k.len() } else { 0 }
-            return cost_add(cost_add(2, fs.len() / 64), key_search_cost(kl, fs.len()))
+            return cost_add(10, cost_add(map_btree_step_cost(fs.len(), kl), 6))
         }
         return 4
     }
@@ -212,8 +212,7 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
             found_arr
         } else if recv is .Obj(fs) {
             if item is .Text(ik) {
-                let (_, f) = map_search(fs, ik)
-                f
+                fs.contains(ik)
             } else {
                 fail b_err("map keys must be strings", sp)
             }
@@ -226,11 +225,24 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
     }
     if id == B_KEYS {
         let arr: Vec<Val> = if recv is .Obj(fs) {
+            let leaves = map_leaf_list(fs)
             let need: u64 = 64
-            for i in 0..fs.len() { need += fs[i].key.len() + 40 }
+            for lni in leaves {
+                if lni < fs.nodes.len() {
+                    for ei in 0..fs.nodes[lni].items.len() {
+                        if ei < fs.nodes[lni].items.len() { need += fs.nodes[lni].items[ei].key.len() + 40 }
+                    }
+                }
+            }
             need_mem(need, headroom, sp)?
-            let out: Vec<Val> = Vec.with_capacity<Val>(fs.len())
-            for i in 0..fs.len() { out.push(Val.Text(fs[i].key.clone())) }
+            let out: Vec<Val> = []
+            for lni in leaves {
+                if lni < fs.nodes.len() {
+                    for ei in 0..fs.nodes[lni].items.len() {
+                        if ei < fs.nodes[lni].items.len() { out.push(Val.Text(fs.nodes[lni].items[ei].key.clone())) }
+                    }
+                }
+            }
             out
         } else {
             fail b_err("keys() requires a map", sp)
@@ -239,11 +251,24 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
     }
     if id == B_VALUES {
         let arr: Vec<Val> = if recv is .Obj(fs) {
+            let leaves = map_leaf_list(fs)
             let need: u64 = 64
-            for i in 0..fs.len() { need += val_mem(fs[i].val) }
+            for lni in leaves {
+                if lni < fs.nodes.len() {
+                    for ei in 0..fs.nodes[lni].items.len() {
+                        if ei < fs.nodes[lni].items.len() { need += val_mem(fs.nodes[lni].items[ei].val) }
+                    }
+                }
+            }
             need_mem(need, headroom, sp)?
-            let out: Vec<Val> = Vec.with_capacity<Val>(fs.len())
-            for i in 0..fs.len() { out.push(fs[i].val.clone()) }
+            let out: Vec<Val> = []
+            for lni in leaves {
+                if lni < fs.nodes.len() {
+                    for ei in 0..fs.nodes[lni].items.len() {
+                        if ei < fs.nodes[lni].items.len() { out.push(fs.nodes[lni].items[ei].val.clone()) }
+                    }
+                }
+            }
             out
         } else {
             fail b_err("values() requires a map", sp)
@@ -301,10 +326,10 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
                 let k = string_key_arg(a0, sp)?
                 if k.len() > limits.max_string_len { fail b_limit("string length limit exceeded", sp) }
                 check_new_item(a1, limits, headroom, 160, sp)?
-                let (midx, mfound) = map_search(fs, k)
+                let old_opt = fs.get(k)
                 let new_vm = val_mem(a1).to_i64()
-                let delta: i64 = if mfound && midx < fs.len() { new_vm - val_mem(fs[midx].val).to_i64() } else { new_vm + k.len().to_i64() + 24 }
-                map_set_in_place(mut fs, k, a1)
+                let delta: i64 = if old_opt is .Some(ov) { new_vm - val_mem(ov).to_i64() } else { new_vm + k.len().to_i64() + 24 }
+                fs.set(k, move a1)
                 return (Val.Unit, Val.Obj(fs), delta)
             },
             _ => fail b_err("insert() requires an array or map", sp),
@@ -322,11 +347,11 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
             },
             .Obj(fs) => {
                 let k = string_key_arg(a0, sp)?
-                let (idx, found) = map_search(fs, k)
-                if !found || idx >= fs.len() { fail b_err("missing key '$k'", sp) }
-                let f = fs.remove(idx) catch { std.NotFound {} => fail b_err("missing key '$k'", sp) }
-                let fm = val_mem(f.val) + f.key.len() + 24
-                return (f.val, Val.Obj(fs), 0 - fm.to_i64())
+                if fs.remove(k) is .Some(rv) {
+                    let fm = val_mem(rv) + k.len() + 24
+                    return (rv, Val.Obj(fs), 0 - fm.to_i64())
+                }
+                fail b_err("missing key '$k'", sp)
             },
             _ => fail b_err("remove() requires an array or map", sp),
         }
@@ -336,7 +361,7 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
         if !(a0 is .Text(_)) { fail b_err("map keys must be strings", sp) }
         if !(recv is .Obj(_)) { fail b_err("get() requires a map", sp) }
         if recv is .Obj(fs) && a0 is .Text(k) {
-            if map_get_cloned(fs, k) is .Some(v) { return (v, recv, 0) }
+            if fs.get(k) is .Some(v) { return (v, recv, 0) }
         }
         let def_v = if args.len() > 1 { args[1].clone() } else { Val.Unit }
         return (def_v, recv, 0)
@@ -346,8 +371,7 @@ pub fn run_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, 
         if !(a0 is .Text(_)) { fail b_err("map keys must be strings", sp) }
         if !(recv is .Obj(_)) { fail b_err("has() requires a map", sp) }
         if recv is .Obj(fs) && a0 is .Text(k) {
-            let (_, found) = map_search(fs, k)
-            return (Val.Bool(found), recv, 0)
+            return (Val.Bool(fs.contains(k)), recv, 0)
         }
         return (Val.Bool(false), recv, 0)
     }
@@ -459,8 +483,7 @@ pub fn builtin_preflight(id: u64, recv: Val, args: [Val], sp: Span) -> Option<Sc
         if recv is .Obj(fs) {
             if args.len() == 0 || !(args[0] is .Text(k)) { return .Some(pre_err(sp, "map keys must be strings")) }
             if args[0] is .Text(k) {
-                let (_, found) = map_search(fs, k)
-                if !found { return .Some(pre_err(sp, "missing key '$k'")) }
+                if !fs.contains(k) { return .Some(pre_err(sp, "missing key '$k'")) }
             }
             return .None
         }

@@ -1,0 +1,152 @@
+namespace bloodscript
+
+fn smodel_eq(m: ScriptMap, model: [MapField]) -> bool {
+    if m.len() != model.len() { return false }
+    let ents = m.entries()
+    if ents.len() != model.len() { return false }
+    for i in 0..model.len() {
+        if i >= ents.len() { return false }
+        if ents[i].key != model[i].key { return false }
+        if !val_eq(ents[i].val, model[i].val) { return false }
+    }
+    true
+}
+
+test "m8 ScriptMap public API create get set insert remove len iterate" {
+    let m = ScriptMap.new()
+    assert m.len() == 0 && m.is_empty() && !m.contains("a")
+    m.set("b", .Int(2))
+    m.set("a", .Int(1))
+    let old = m.insert("b", .Int(22))
+    assert old is .Some(.Int(2)) && m.insert("c", .Int(3)) is .None
+    assert m.len() == 3 && !m.is_empty()
+    assert m.get("a") is .Some(.Int(1)) && m.get("missing") is .None
+    assert m.contains("b") && m.get("b") is .Some(.Int(22))
+    let ks = m.keys()
+    assert ks.len() == 3 && ks[0] == "a" && ks[1] == "b" && ks[2] == "c"
+    let vs = m.values()
+    assert val_eq(vs[0], .Int(1)) && val_eq(vs[1], .Int(22)) && val_eq(vs[2], .Int(3))
+    let es = m.entries()
+    assert es.len() == 3 && es[0].key == "a" && es[1].key == "b" && es[2].key == "c"
+    assert m.remove("b") is .Some(.Int(22)) && m.remove("nope") is .None
+    assert m.len() == 2 && !m.contains("b") && map_invariants_ok(m)
+    m.set("a", .Int(100))
+    assert m.get("a") is .Some(.Int(100)) && m.len() == 2
+    let small_empty = ScriptMap.of([])
+    assert small_empty.len() == 0
+}
+
+test "m8 B-tree model random ascending descending delete-heavy invariants" {
+    // Random operations against simple sorted Vec model.
+    let m = ScriptMap.new()
+    let mut_model: Vec<MapField> = []
+    let mut_s: u64 = 99991
+    for round in 0..24 {
+        // Vary phase: 0 ascending fill, 1 random mixed, 2 delete-heavy, 3 descending
+        let phase = round % 4
+        for step in 0..900 {
+            mut_s = (mut_s * 1_103_515_245 + 12_345) % 2_147_483_648
+            let su = mut_s
+            let span: u64 = if phase == 2 { 1200 } else { 600 }
+            let k = if phase == 0 { step + round * 900 } else if phase == 3 { 4000 - step } else { su % span }
+            let key = if step % 7 == 0 { "longkey_${k}_padding_to_make_keys_differ_in_length" } else { "k${k}" }
+            let do_remove = if phase == 2 { step % 5 != 0 } else { su % 100 < 38 }
+            if do_remove {
+                let (idx, found) = map_search(mut_model.view_of(), key)
+                let got = m.remove(key)
+                if found {
+                    assert got is .Some
+                    let _ = mut_model.remove(idx) catch { std.NotFound {} => MapField { key: "", val: Val.Unit } }
+                } else {
+                    assert got is .None
+                }
+            } else {
+                let v = Val.Int((su % 100000).to_i64())
+                let prev = m.insert(key, v.clone())
+                let old_model = find_old_opt(mut_model.view_of(), key)
+                assert val_opt_eq(prev, old_model)
+                let mut_mm2 = mut_model
+                let _ = map_set_in_place(mut mut_mm2, key, v)
+                mut_model = mut_mm2
+            }
+        }
+        assert map_invariants_ok(m)
+        assert smodel_eq(m, mut_model.view_of())
+        // Spot-check random get/contains on all keys in model sample
+        for qi in 0..mut_model.len() {
+            if qi % 37 == 0 && qi < m.entries().len() {
+                let k = m.keys()[qi]
+                assert m.contains(k)
+                assert m.get(k) is .Some
+            }
+        }
+    }
+}
+
+fn found_old(model: [MapField], key: str) -> bool {
+    let (_, f) = map_search(model, key)
+    f
+}
+
+fn find_model_val(model: [MapField], key: str) -> Val {
+    if map_get_cloned(model, key) is .Some(v) { return v }
+    Val.Unit
+}
+
+fn val_opt_eq(a: Option<Val>, b: Option<Val>) -> bool {
+    match a {
+        .None => b is .None,
+        .Some(x) => if b is .Some(y) { val_eq(x, y) } else { false },
+    }
+}
+
+fn find_old_opt(model: [MapField], key: str) -> Option<Val> {
+    if map_get_cloned(model, key) is .Some(v) { return .Some(v) }
+    .None
+}
+
+test "m8 ScriptMap 100k entries and arena free-list reuse bound" {
+    let m = ScriptMap.new()
+    // Ascending 100k inserts, verify len, sorted keys sample and invariants.
+    for i in 0..100_000 {
+        m.set("k${i}", .Int(i.to_i64()))
+    }
+    assert m.len() == 100_000
+    assert map_invariants_ok(m)
+    assert m.get("k0") is .Some(.Int(0)) && m.get("k99999") is .Some(.Int(99999))
+
+    // Remove half in permuted order, reinsert, verify structure.
+    for i in 0..50_000 {
+        let k = (i * 39_919) % 100_000  // gcd(39919,100000)=1 -> permutation
+        let r = m.remove("k${k}")
+        assert r is .Some
+    }
+    assert m.len() == 50_000
+    assert map_invariants_ok(m)
+    for i in 0..50_000 {
+        let k = (i * 39_919) % 100_000
+        m.set("k${k}", .Int(0 - i.to_i64()))
+    }
+    assert m.len() == 100_000
+    assert map_invariants_ok(m)
+
+    // Free-list reuse: repeated build/drain cycles must not grow arena nodes unboundedly.
+    let churn = ScriptMap.new()
+    let nodes_after_first: u64 = 0
+    for round in 0..25 {
+        for i in 0..5_000 {
+            churn.set("key_${i}", .Int((i + round).to_i64()))
+        }
+        assert map_invariants_ok(churn)
+        // Delete in pseudo-random key order via permutation (i * 7919) % 5000.
+        for i in 0..5_000 {
+            let _ = churn.remove("key_${(i * 7919) % 5000}")
+        }
+        assert churn.len() == 0 && map_invariants_ok(churn)
+        if round == 0 { nodes_after_first = churn.nodes.len() }
+    }
+    assert nodes_after_first > 0
+    assert churn.nodes.len() <= nodes_after_first + 4
+    // Free list holds the drained nodes ready for reuse; arena node array itself stayed flat.
+    assert churn.free.len() > 0
+}

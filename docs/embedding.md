@@ -45,7 +45,8 @@ are not dependencies of the root package.
 
 A native is `fn(mut C, mut Call) -> ()` (a stored function pointer cannot capture, so host state travels
 in `C`). Read arguments with helpers on `Call`: `int`, `float`, `text`, `bool`, `array` (`Vec<Val>`),
-`map` (`Vec<MapField>`), `function` (`FnValue`) and `handle`. Every helper returns `Option` and on a type
+`map` (`Vec<MapField>` sorted snapshot via `entries()`), `script_map` (`ScriptMap` copy), `function` (`FnValue`)
+and `handle`. Every helper returns `Option` and on a type
 mismatch sets `c.err` to a message naming the function and argument index, for example
 `sum2: argument 1 must be an integer`. A `c.err` error becomes a script error positioned at the call site.
 
@@ -93,6 +94,62 @@ test "pure natives and argument helpers" {
 
     let e2 = last_error(e, "add2(1, \"bad\")", mut h)
     assert e2.msg == "add2: argument 1 must be an integer" && e2.line == 1 && e2.col == 1
+}
+```
+
+
+### Map values and the `ScriptMap` API (round 9 change)
+
+What changed for embedders: `bloodscript.Val.Obj` now carries `bloodscript.ScriptMap` instead of
+`Vec<MapField>`. Maps are stored in a **hash-free B+ tree** (leaf capacity 32 entries, flat node arena with
+node-index links and a free list for reuse) rather than a sorted `Vec<MapField>`: lookup, `m[k] = v`,
+`m[k] += 1`, insert and remove take `O(log n)` comparisons and bounded leaf moves (`<= 32` entries per
+shift), never `O(n)` shifts, and still use **no hashing** (hash flooding from untrusted keys remains
+impossible). Iteration order is still strictly sorted by key, and copying, equality, display and
+`keys()`/`values()`/`entries()` materialization remain linear in entry count (and are charged linearly).
+`MapField { key, val }` is unchanged and `Engine.set_const` still uses sorted `Vec<MapField>` internally.
+
+Public `ScriptMap` API (`bloodscript` package):
+
+- Create: `bloodscript.ScriptMap.new()` (empty map), `bloodscript.map_of([...])` or
+  `bloodscript.ScriptMap.of([...])` from a `[MapField]` list (duplicate keys overwrite).
+- Read: `m.len() -> u64` (O(1)), `m.is_empty() -> bool`, `m.get(key) -> Option<Val>` (clones value),
+  `m.contains(key) -> bool`.
+- Update: `m.set(key, val)` inserts or overwrites (drops old value), `m.insert(key, val) -> Option<Val>`
+  inserts or replaces and returns the previous value when replaced, `m.remove(key) -> Option<Val>`
+  removes and returns the removed value without cloning (`.None` if missing).
+- Iterate in sorted key order: `m.keys() -> Vec<str>`, `m.values() -> Vec<Val>`,
+  `m.entries() -> Vec<MapField>` (each returns a fresh snapshot, so mutating it does not change `m`), or
+  simply `for k in m.keys() { ... }` / `for f in m.entries() { ... }`.
+- From natives: `call.map(i)` still returns `Option<Vec<MapField>>` (`m.entries()` snapshot); use
+  `call.script_map(i)` to get `Option<ScriptMap>` (a map copy) when building or updating maps without
+  re-parsing. Construct script maps for `call.ret` with `Val.Obj(m)`. `Map<str, T>` `FromVal`/`IntoVal`
+  conversions work unchanged.
+
+```blood
+namespace doc_ex_map_api
+
+test "ScriptMap create get set remove iterate and Val.Obj" {
+    let m = bloodscript.ScriptMap.new()
+    m.set("b", .Int(2))
+    m.set("a", .Int(1))
+    let prev = m.insert("a", .Int(10))
+    assert prev is .Some(.Int(1)) && m.len() == 2
+    assert m.get("a") is .Some(.Int(10)) && m.contains("b") && !m.contains("z")
+    let removed = m.remove("b")
+    assert removed is .Some(.Int(2)) && m.len() == 1
+    m.set("c", .Int(3))
+    let ks = m.keys()
+    assert ks.len() == 2 && ks[0] == "a" && ks[1] == "c"
+
+    let v = bloodscript.Val.Obj(m.clone())
+    assert bloodscript.val_display(v) == "#{\"a\": 10, \"c\": 3}"
+    let back = m.entries()
+    assert back.len() == 2 && back[0].key == "a" && bloodscript.val_eq(back[1].val, .Int(3))
+
+    // Passing a map to a native and reading it via script_map or entries.
+    let m2 = bloodscript.map_of([bloodscript.MapField { key: "x", val: .Int(7) }])
+    assert m2.get("x") is .Some(.Int(7)) && m2.entries()[0].key == "x"
 }
 ```
 
