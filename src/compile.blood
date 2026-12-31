@@ -494,7 +494,7 @@ fn op_stack_delta(op: Op, tables: LookupTables, places: [PlaceSpec]) -> i64 {
         .MakeFnRef(_) => 1,
         .LoadSelfFn => 1,
         .LoadPlaceKeep(_) => 1,
-        .LoadPlace(pid) => {
+        .LoadPlace(pid) | .LoadOwnFnRecv(pid, _) => {
             if pid < places.len() { 1 - places[pid].n_indices.to_i64() } else { 0 }
         },
         .StoreLocal(_) => -1,
@@ -1128,7 +1128,14 @@ fn compile_method_call(target: u64, mname: str, args: [u64], sp: Span, ast: Ast,
     let user_fn = added && (tables.sigs_by_name.contains(mname) || tables.native_by_name.contains(mname))
     if !user_fn && added {
         // Arity is checked at run time: the receiver may be a map whose field takes these arguments.
-        compile_expr(target, ast, mut code, mut c, tables, mut places)?
+        if build_place(target, ast, c) is .Some(pb) {
+            // Look for the field where the map lives, so a map with its own function is not copied.
+            compile_dyn_indices(pb, ast, mut code, mut c, tables, mut places)?
+            let pid = add_place_spec(move pb, mut places)
+            emit_c(mut code, Op.LoadOwnFnRecv(pid, mname.clone()), sp, mut c, tables, places)
+        } else {
+            compile_expr(target, ast, mut code, mut c, tables, mut places)?
+        }
         for i in 0..args.len() { compile_expr(args[i], ast, mut code, mut c, tables, mut places)? }
         if hof_by_name(mname) is .Some(hid) {
             emit_c(mut code, Op.StartHof(hid + METHOD_FLAG, args.len()), sp, mut c, tables, places)
@@ -2032,6 +2039,7 @@ fn op_h(h: u64, op: Op) -> u64 {
         .LoadMethodField(s) => hash_str_h(mix_h(h, 77), s),
         .LoadPlace(a) => mix_h(mix_h(h, 39), a),
         .LoadPlaceKeep(a) => mix_h(mix_h(h, 40), a),
+        .LoadOwnFnRecv(a, s) => hash_str_h(mix_h(mix_h(h, 78), a), s),
         .StorePlace(a) => mix_h(mix_h(h, 41), a),
         .Interp(n) => mix_h(mix_h(h, 42), n),
         .ArrLen => mix_h(h, 43), .IndexGet => mix_h(h, 44),

@@ -56,6 +56,9 @@ pub enum Op {
     LoadMethodField(str),
     LoadPlace(u64),
     LoadPlaceKeep(u64),
+    /// `LoadPlace` for the receiver of `m.name(..)`: a map holding a function under `name`
+    /// loads as a map of that one field.
+    LoadOwnFnRecv(u64, str),
     StorePlace(u64),
     Interp(u64),
     ArrLen,

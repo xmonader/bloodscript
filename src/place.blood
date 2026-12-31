@@ -51,6 +51,45 @@ fn read_steps(v: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val]) -> Val fai
     }
 }
 
+/// The function held under `name` by the map at this place, found without copying the map.
+/// `.None` also covers a path that does not resolve; loading it then reports why.
+pub fn place_peek_own_fn(v: Val, steps: [PlaceStep], idx_vals: [Val], name: str) -> Option<Val> {
+    peek_own_fn(v, steps, 0, idx_vals, name)
+}
+
+fn peek_own_fn(v: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val], name: str) -> Option<Val> {
+    if sidx >= steps.len() {
+        if v is .Obj(fs) {
+            if fs.get(name) is .Some(f) {
+                if f is .Func(_) { return .Some(f) }
+            }
+        }
+        return .None
+    }
+    if sidx > 1024 { return .None }
+    match steps[sidx] {
+        .Field(key, _) | .Method(key, _) => {
+            if v is .Obj(fs) { return map_peek_own_fn(fs, key, steps, sidx + 1, idx_vals, name) }
+        },
+        .At(dpos, _) => {
+            if dpos >= idx_vals.len() { return .None }
+            if v is .Arr(xs) {
+                if idx_vals[dpos] is .Int(n) && n >= 0 && n.to_u64() < xs.len() {
+                    return peek_own_fn(xs[n.to_u64()], steps, sidx + 1, idx_vals, name)
+                }
+            }
+            if v is .Obj(fs) {
+                if idx_vals[dpos] is .Text(k) { return map_peek_own_fn(fs, k, steps, sidx + 1, idx_vals, name) }
+            }
+        },
+    }
+    .None
+}
+
+pub fn peek_own_fn_from(v: Val, steps: [PlaceStep], sidx: u64, idx_vals: [Val], name: str) -> Option<Val> {
+    peek_own_fn(v, steps, sidx, idx_vals, name)
+}
+
 pub fn place_read(v: Val, steps: [PlaceStep], idx_vals: [Val]) -> Val fails { ScriptError } {
     read_steps(v, steps, 0, idx_vals)?
 }

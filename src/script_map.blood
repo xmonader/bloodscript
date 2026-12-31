@@ -1300,6 +1300,23 @@ pub fn map_place_read_step(m: ScriptMap, steps: [PlaceStep], sidx: u64, idx_vals
     }
 }
 
+/// Follows `key` without copying the value under it.
+pub fn map_peek_own_fn(m: ScriptMap, key: str, steps: [PlaceStep], sidx: u64, idx_vals: [Val], name: str) -> Option<Val> {
+    match m {
+        .Small(sm) => {
+            let (pos, found) = map_search(sm.items.view_of(), key)
+            if found && pos < sm.items.len() { return peek_own_fn_from(sm.items[pos].val, steps, sidx, idx_vals, name) }
+        },
+        .Tree(t) => {
+            let (lni, pos, found) = bt_lookup_t(t, key)
+            if found && lni < t.nodes.len() && pos < t.nodes[lni].items.len() {
+                return peek_own_fn_from(t.nodes[lni].items[pos].val, steps, sidx, idx_vals, name)
+            }
+        },
+    }
+    .None
+}
+
 pub fn map_place_delta_step(m: ScriptMap, steps: [PlaceStep], sidx: u64, idx_vals: [Val], new_bytes: u64, extra_steps: u64) -> (i64, u64) fails { ScriptError } {
     let sp = step_span_at(steps, sidx)
     let scost = map_btree_step_cost(m.len(), step_map_key_len(steps, sidx, idx_vals))

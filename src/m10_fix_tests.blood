@@ -1,0 +1,38 @@
+namespace bloodscript
+
+priv fn m10_steps(src: str) -> u64 fails { ScriptError } {
+    let e = Engine.create<TestHost>()
+    e.limits.max_steps = 100_000_000
+    let s = e.compile(src)?
+    let h = TestHost { hits: 0, acc: 0 }
+    let (_, st) = e.run_with_stats(s, mut h, e.limits)?
+    st.steps
+}
+
+/// Steps taken by `call` on a map `m` of `n` entries that holds a function under `name`.
+priv fn m10_call_cost(n: u64, name: str, call: str) -> u64 fails { ScriptError } {
+    let base = "let m = #{}\nfor i in 0..${n} { m[\"k$$i\"] = i }\nm[\"${name}\"] = { x => x }\nlet box = #{ m: m }\nlet arr = [m]\n"
+    let with_call = m10_steps("${base}${call}\n0")?
+    let without = m10_steps("${base}0")?
+    with_call - without
+}
+
+test "m10 calling a map's own function does not copy the map" {
+    for call in ["m.count(1)", "box.m.count(1)", "arr[0].count(1)", "box[\"m\"].count(1)"] {
+        let small = m10_call_cost(20, "count", call)?
+        let big = m10_call_cost(2000, "count", call)?
+        assert small == big
+        assert big < 40
+    }
+    for name in ["is_empty", "take", "partition"] {
+        assert m10_call_cost(20, name, "m.${name}(1)")? == m10_call_cost(2000, name, "m.${name}(1)")?
+    }
+}
+
+test "m10 own-function method calls keep their results and errors" {
+    assert m9_show("let m = #{ count: { x => x + 1 }, is_empty: { => 7 } }\nlet box = #{ m: m }\n[m.count(1), box.m.count(2), [m][0].is_empty(), m.count(m.count(1))]")? == "[2, 3, 7, 3]"
+    assert m9_show("let m = #{ a: 1 }\n[m.is_empty(), #{}.is_empty(), [1].count({ x => true })]")? == "[false, true, 1]"
+    assert m9_err_is("let m = #{ a: 1 }\nm.count(1)", "higher-order method requires an array receiver", 2, 3)
+    assert m9_err_is("let box = #{}\nbox.nope.count(1)", "missing key 'nope'", 2, 5)
+    assert m9_err_is("let a = []\na[3].is_empty()", "index out of range", 2, 2)
+}

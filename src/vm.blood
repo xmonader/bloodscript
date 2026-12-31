@@ -1075,6 +1075,29 @@ fn op_call_builtin_place(mut vm: Vm, script: Script, bid: u64, pid: u64, argc: u
             push_val(mut vm, move ret_v, sp)?
 }
 
+fn op_load_own_fn_recv(mut vm: Vm, script: Script, pid: u64, name: str, ti: u64, sp: Span) fails { ScriptError } {
+    if pid >= script.places.len() { fail vm_err("place id out of range", sp) }
+    let root_slot = script.places[pid].root_slot
+    let nix = script.places[pid].n_indices
+    let is_top = script.places[pid].root_top
+    if !place_root_in_bounds(vm, ti, root_slot, is_top) { fail vm_err("root place slot out of range", sp) }
+    if is_top { if root_slot >= vm.top_set.len() || !vm.top_set[root_slot] { check_top_root_set(vm, script, root_slot, sp)? } }
+    fill_indices_pop(mut vm, nix, sp)?
+    let idx_view = vm.idx_buf.view_of()
+    let ex_steps = if is_top { place_extra_text_steps(vm.top_vals[root_slot], script.places[pid].steps, idx_view) } else { place_extra_text_steps(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_view) }
+    charge_steps(mut vm, place_work_cost(script.places[pid].steps, idx_view) + ex_steps + name.len() / 16, sp)?
+    let own = if is_top { place_peek_own_fn(vm.top_vals[root_slot], script.places[pid].steps, idx_view, name) } else { place_peek_own_fn(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_view, name) }
+    let out_v = match move own {
+        .Some(f) => {
+            let only = ScriptMap.new()
+            only.set(name, move f)
+            Val.Obj(only)
+        },
+        .None => if is_top { place_read(vm.top_vals[root_slot], script.places[pid].steps, idx_view)? } else { place_read(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_view)? },
+    }
+    push_val(mut vm, move out_v, sp)?
+}
+
 fn method_arity_msg(name: str, want: u64, got: u64) -> str {
     "wrong arity for '${name}': expected ${want}, got ${got}"
 }
@@ -1644,6 +1667,7 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 let out_v = if is_top { place_read(vm.top_vals[root_slot], script.places[pid].steps, idx_view)? } else { place_read(vm.frames[ti].slots[root_slot], script.places[pid].steps, idx_view)? }
                 push_val(mut vm, move out_v, sp)?
             },
+            .LoadOwnFnRecv(pid, name) => { op_load_own_fn_recv(mut vm, script, pid, name, ti, sp)? },
             .LoadPlaceKeep(pid) => {
                 if pid >= script.places.len() { fail vm_err("place id out of range", sp) }
                 let root_slot = script.places[pid].root_slot
