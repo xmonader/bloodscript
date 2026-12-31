@@ -576,7 +576,7 @@ fn tg_emit_expr(nodes: [RNodeG], id: u64) -> str {
     match n.kind {
         0 => { return "${n.num}" },
         1 => { return n.text.clone() },
-        5 => { out.push(n.text.clone()); out.push("()"); return out },
+        5 => { out.push(n.text); out.push("()"); return out },
         2 | 3 => {
             if n.kids.len() < 2 { return "0" }
             let l = tg_emit_expr(nodes, n.kids[0])
@@ -594,7 +594,7 @@ fn tg_emit_expr(nodes: [RNodeG], id: u64) -> str {
             let body_id: u64 = if cn.kids.len() > 0 { cn.kids[0] } else { 0 }
             let body = tg_emit_expr(nodes, body_id)
             out.push("({ ")
-            out.push(cn.text.clone())
+            out.push(cn.text)
             if cn.text.len() > 0 { out.push(" ") }
             out.push("=> "); out.push(body); out.push(" })(")
             if cn.text.len() > 0 && n.kids.len() >= 2 {
@@ -623,17 +623,17 @@ fn tg_emit_stmt(nodes: [RNodeG], sid: u64, fn_param_texts: [str]) -> str {
     let out: str = ""
     if n.kind == 200 || n.kind == 202 {
         if n.kind == 202 { out.push("let ") }
-        out.push(n.text.clone()); out.push(" = ")
+        out.push(n.text); out.push(" = ")
         out.push(if n.kids.len() > 0 { tg_emit_expr(nodes, n.kids[0]) } else { "0" })
         return out
     }
     if n.kind == 201 {
-        out.push(n.text.clone()); out.push(" += ")
+        out.push(n.text); out.push(" += ")
         out.push(if n.kids.len() > 0 { tg_emit_expr(nodes, n.kids[0]) } else { "0" })
         return out
     }
     if n.kind == 203 {
-        out.push("let "); out.push(n.text.clone()); out.push(" = ")
+        out.push("let "); out.push(n.text); out.push(" = ")
         let cn = if n.kids.len() > 0 { n.kids[0] } else { 0 }
         out.push(tg_emit_closure(nodes, cn))
         return out

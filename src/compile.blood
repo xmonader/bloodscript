@@ -2123,8 +2123,7 @@ fn compute_unit_top_maps(ast: Ast, units: [FnUnit], app: ScopeAppend, limits: Li
     }
     if app.active {
         let all_map = new_str_u64_map()
-        let flat: Vec<str> = []
-        while flat.len() < app.global_count { flat.push("") }
+        let flat: Vec<str> = Vec.filled(app.global_count, "")
         for gi in 0..app.init_names.len() {
             if gi < app.init_slots.len() {
                 let sl = app.init_slots[gi]
