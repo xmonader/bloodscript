@@ -32,6 +32,9 @@ piped works
 bloodscript 0.6.0
 ```
 
+Comments run from `//` to end of line, or nested `/* ... */` for block comments anywhere whitespace fits.
+A newline inside a block comment separates statements just like a plain newline (e.g. `let a = 1 /*\n*/ let b = 2`).
+
 A script's last expression is its return value when embedded; the script CLI does not auto-print a file's
 last value, so scripts use `print(...)` for output. `-e` prints non-unit last values.
 

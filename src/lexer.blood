@@ -156,6 +156,58 @@ struct InterpEnd {
     col: u64,
 }
 
+struct BlockScan {
+    end_i: u64,
+    line: u64,
+    col: u64,
+    nls: u64,
+    first_nl_span: Span,
+}
+
+fn scan_block_comment(src: str, i0: u64, line0: u64, col0: u64) -> BlockScan fails { ScriptError } {
+    let n = src.len()
+    let mut_depth: u64 = 1
+    let mut_i = i0 + 2
+    let mut_line = line0
+    let mut_col = col0 + 2
+    let mut_nls: u64 = 0
+    let mut_fnl = Span { line: line0, col: col0 }
+    while mut_i < n {
+        let b = byte_at(src, mut_i)
+        if b == '/' && byte_at(src, mut_i + 1) == '*' {
+            mut_depth += 1
+            mut_i += 2
+            mut_col += 2
+            continue
+        }
+        if b == '*' && byte_at(src, mut_i + 1) == '/' {
+            mut_depth -= 1
+            mut_i += 2
+            mut_col += 2
+            if mut_depth == 0 {
+                return BlockScan { end_i: mut_i, line: mut_line, col: mut_col, nls: mut_nls, first_nl_span: mut_fnl }
+            }
+            continue
+        }
+        if b == '\n' {
+            if mut_nls == 0 { mut_fnl = Span { line: mut_line, col: mut_col } }
+            mut_nls += 1
+            mut_i += 1
+            mut_line += 1
+            mut_col = 1
+            continue
+        }
+        if b == '\r' {
+            mut_i += 1
+            continue
+        }
+        let step = utf8_len(b)
+        if mut_i + step > n { mut_i = n } else { mut_i += step }
+        mut_col += 1
+    }
+    fail ScriptError { msg: "unterminated block comment", line: line0, col: col0 }
+}
+
 fn find_interp_end(src: str, j0: u64, line0: u64, col0: u64, open_span: Span) -> InterpEnd fails { ScriptError } {
     let n = src.len()
     let j = j0
@@ -201,6 +253,13 @@ fn find_interp_end(src: str, j0: u64, line0: u64, col0: u64, open_span: Span) ->
                 j += utf8_len(byte_at(src, j))
                 col += 1
             }
+            continue
+        }
+        if b == '/' && byte_at(src, j + 1) == '*' {
+            let bs = scan_block_comment(src, j, line, col)?
+            j = bs.end_i
+            line = bs.line
+            col = bs.col
             continue
         }
         if b == '{' {
@@ -409,6 +468,16 @@ fn lex_at_depth(src: str, start_line: u64, start_col: u64, str_depth: u64) -> Ve
                 i += utf8_len(byte_at(src, i))
                 col += 1
             }
+            continue
+        }
+        if b == '/' && byte_at(src, i + 1) == '*' {
+            let bc = scan_block_comment(src, i, line, col)?
+            if bc.nls > 0 {
+                tokens.push(Token { kind: .Newline, span: bc.first_nl_span })
+            }
+            i = bc.end_i
+            line = bc.line
+            col = bc.col
             continue
         }
         let start = i

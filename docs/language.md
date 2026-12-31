@@ -8,7 +8,14 @@ Complete reference for the Bloodscript language (toolchain Blood `0.0.25`). Buil
 Source is UTF-8 text. Statements are separated by newlines or `;` (`;` is lexed like a newline). A newline
 is optional before `}` and after `{` or `[` or `,` in lists/blocks. A file may start with a Unix shebang
 at byte 0 (`#!/usr/bin/env bloodscript`), skipped like a comment. Line comments start with `//` and end at
-the newline.
+the newline. Block comments `/* ... */` nest (`/* outer /* inner */ outer */`), are allowed wherever
+whitespace is (including inside `${ ... }` holes and between operators), and `/*` / `*/` inside strings or
+`//` line comments is plain text. A newline inside a block comment separates statements just like a plain
+newline: `let a = 1 /*\n*/ let b = 2` is two statements, while a newline after `=` or a binary operator is
+skipped as usual. Block comments never recurse on the host stack even when nested deeply. An unterminated
+block comment is a script error (`unterminated block comment`) at the opening outer `/*`. A `}` inside a
+block comment inside `${ ... }` does not close the interpolation. The REPL keeps reading lines until every
+open block comment is closed.
 
 ## Values and types
 
@@ -268,7 +275,7 @@ the library should keep or tighten library defaults.
 
 ## Grammar (informal EBNF)
 
-`NL` is newline or `;`. `IDENT`, `LABEL` (`'name` including quote), `INT`, `FLOAT`, `STR`, `RAWSTR`,
+`NL` is newline or `;` (a newline inside a block comment also produces `NL`). Block comments `/* ... */` are whitespace-like lexical trivia anywhere outside string literals and `//` comments, and emit one `NL` if their text contains a newline. `IDENT`, `LABEL` (`'name` including quote), `INT`, `FLOAT`, `STR`, `RAWSTR`,
 `INTERP_STR` are lexer tokens. `{}` means repetition zero or more times, `[]` option, `|` alternatives.
 
 ```text

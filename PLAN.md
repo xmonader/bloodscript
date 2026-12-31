@@ -1023,7 +1023,7 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
   value at creation, so callback reassignment does not write back to outer variables. Native/user `x.f(y)`
   method sugar passes the receiver by value (handle methods additionally require a matching registered native arity).
 - `<<=` and `>>=` compound assignment tokens are not included (use `x = x << n`); `&=`, `|=`, `^=` are included.
-  Block comments `/* ... */` are not supported (comments are `//` to end of line).
+  Block comments `/* ... */` are supported, nested and iterative (round 9 item 3).
 - `group_by` requires a callback returning string keys (maps have string keys only). `flatten` is one-level
   and keeps non-array scalars rather than rejecting them (documented in `docs/stdlib.md`).
 - `json_parse` error line/col fields are relative to the JSON input string (with script call position in the
@@ -1153,3 +1153,15 @@ gave the same instruction ratios. `pkg/lua` is the Lua interpreter written in Bl
 | `array_iter_1500` | 1.35x |
 
 Instructions are not time: the least loaded of the two runs had `fib12` at 1.50x and `array_iter_1500` at 1.63x by wall time.
+
+### Round 9 item 3 (block comments): done
+
+- `/* ... */` block comments nest to arbitrary depth via an explicit `u64` depth counter in
+  `scan_block_comment` (no host recursion). Allowed wherever whitespace is allowed, including inside
+  `${ ... }` interpolation holes (`find_interp_end` also skips block comments so `}` inside a comment does
+  not close the hole, and reports unterminated block comments at the opening outer `/*`).
+- A newline inside a block comment emits one `.Newline` token (span of first newline in comment), so it
+  separates statements like a plain newline. Unterminated `/*` fails with `unterminated block comment`
+  at the outer opening `/*` line/col. Markers inside strings and `//` comments are plain text.
+- REPL `needs_more_input` tracks nested block comment depth iteratively (ignoring strings/brackets inside
+  comments) so piped and interactive REPL wait for the closing `*/` and report unterminated comments at EOF.

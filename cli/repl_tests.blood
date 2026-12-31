@@ -1,0 +1,14 @@
+namespace bloodscript_cli
+
+test "cli repl needs_more_input with nested block comments" {
+    assert needs_more_input("/* open")
+    assert needs_more_input("/* outer /* inner */ still")
+    assert !needs_more_input("/* outer /* inner */ still */")
+    assert needs_more_input("/* open\nlet x = (1 + 2")
+    assert !needs_more_input("/* { ( [ \" quotes */ let x = 1")
+    assert !needs_more_input("let s = \"/* in string\"")
+    assert !needs_more_input("// /* in line comment\nlet x = 1")
+    assert !needs_more_input("let s = \"/* not comment\"")
+    assert needs_more_input("\"unterminated")
+    assert !needs_more_input("let x = 1 /* closed */")
+}

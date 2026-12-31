@@ -1,0 +1,62 @@
+namespace bloodscript
+
+test "m8 block comments basic nested and operators" {
+    assert run_plain_int("let a = 1 /* inline */ + 2\na")? == 3
+    assert run_plain_int("let a = 10 /* outer /* inner */ still outer */ + 5\na")? == 15
+    assert run_plain_int("/* l1 /* l2 /* l3 */ l2 */ l1 */ 40 + 2")? == 42
+    assert run_plain_int("8 / 2 /*c*/")? == 4
+    assert run_plain_int("8/*c*/ / 2")? == 4
+    assert run_plain_int("let a = [1, 2 /* two */, 3]\na[1]")? == 2
+    assert run_plain_int("let m = #{ a /* k */ : 1, /* m */ b: 2 }\nm.a + m.b")? == 3
+
+    let mut_s: str = "7 "
+    let mut_n: u64 = 25_000
+    for i in 0..mut_n { mut_s.push("/*") }
+    mut_s.push(" 99 ")
+    for i in 0..mut_n { mut_s.push("*/") }
+    mut_s.push(" + 1")
+    assert run_plain_int(mut_s)? == 8
+
+    let _ = mut_s
+}
+
+test "m8 block comment newline separates statements" {
+    assert run_plain_int("let a = 1 /* first\nsecond */ let b = 2\na + b")? == 3
+    assert run_plain_int("let a = 5 /*\n*/\nlet b = 6\na * b")? == 30
+    assert run_plain_int("let a = /*\n*/ 42\na")? == 42
+    assert run_plain_int("let a = 1 /* one\n two\n three */ \n a")? == 1
+    let e = run_plain_err("let a = 1 /*\n*/ + 2\na")
+    assert e.msg.len() > 0
+    let plain_nl_err = run_plain_err("let a = 1\n+ 2\na")
+    assert e.msg == plain_nl_err.msg && e.msg == "expected expression"
+}
+
+test "m8 unterminated block comment position at outer opening" {
+    let e1 = run_plain_err("let a = 1\n/* never closed\n /* nested still open */")
+    assert e1.msg == "unterminated block comment" && e1.line == 2 && e1.col == 1
+    let e2 = run_plain_err("/* outer\n /* inner\n   /* innermost */")
+    assert e2.msg == "unterminated block comment" && e2.line == 1 && e2.col == 1
+    let e3 = run_plain_err("let x = 1\nlet y = 2 /*")
+    assert e3.msg == "unterminated block comment" && e3.line == 2 && e3.col == 11
+    let e4 = run_plain_err("\"$${ 1 /* unclosed }\"")
+    assert e4.msg == "unterminated block comment" && e4.line == 1 && e4.col == 7
+}
+
+test "m8 block markers inside strings line comments and interpolation" {
+    assert val_eq(run_plain("let s = \"/* not a comment */\"\ns")?, .Text("/* not a comment */"))
+    assert val_eq(run_plain("let s = \"*/\"\ns")?, .Text("*/"))
+    assert run_plain_int("// /* not open\n40 + 2")? == 42
+    assert run_plain_int("let a = 1 // /* still line comment\na + 41")? == 42
+    assert val_eq(run_plain("\"$${ /* } */ 1 + /* { */ 2 }\"")?, .Text("3"))
+    assert val_eq(run_plain("\"$${ (/* } \n */ 20) + 22 }\"")?, .Text("42"))
+    assert val_eq(run_plain("\"$${ /*\n*/ 21 * 2 }\"")?, .Text("42"))
+    assert val_eq(run_plain("\"a$${/*x*/1/*y*/}b$${/*z*/2}c\"")?, .Text("a1b2c"))
+
+    let e_in = run_plain_err("\"$${ /* c1\nc2 */ missing_v_in }\"")
+    let e_ref = run_plain_err("\"$${ \n missing_v_in }\"")
+    assert e_ref.msg.contains("missing_v_in")
+    assert e_in.msg.contains("missing_v_in") && e_in.line == 2 && e_in.col == 7
+
+    let e_after = run_plain_err("let s = \"😀\" /* 😀 */ \nlet ok = 1\nmissing_after_bc")
+    assert e_after.line == 3 && e_after.col == 1 && e_after.msg.contains("missing_after_bc")
+}

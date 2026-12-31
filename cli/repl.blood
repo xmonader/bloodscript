@@ -4,11 +4,22 @@ pub fn needs_more_input(src: str) -> bool {
     let in_str = false
     let in_raw = false
     let in_comment = false
+    let mut_bc: u64 = 0
     let depth: u64 = 0
     let i: u64 = 0
     while i < src.len() {
         let b = src.byte(i)
-        if in_comment {
+        if mut_bc > 0 {
+            if b == 47 && i + 1 < src.len() && src.byte(i + 1) == 42 {
+                mut_bc += 1
+                i += 2
+            } else if b == 42 && i + 1 < src.len() && src.byte(i + 1) == 47 {
+                mut_bc -= 1
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if in_comment {
             if b == 10 { in_comment = false }
             i += 1
         } else if in_raw {
@@ -31,6 +42,9 @@ pub fn needs_more_input(src: str) -> bool {
             } else if b == 47 && i + 1 < src.len() && src.byte(i + 1) == 47 {
                 in_comment = true
                 i += 2
+            } else if b == 47 && i + 1 < src.len() && src.byte(i + 1) == 42 {
+                mut_bc = 1
+                i += 2
             } else if b == 123 || b == 91 || b == 40 {
                 depth += 1
                 i += 1
@@ -42,11 +56,11 @@ pub fn needs_more_input(src: str) -> bool {
             }
         }
     }
-    in_str || in_raw || depth > 0
+    in_str || in_raw || mut_bc > 0 || depth > 0
 }
 
 pub fn repl_help_text() -> str {
-    "Bloodscript REPL commands:\n  :help  show this help\n  :quit  exit the REPL (also :q)\n  :vars  list global variables and their values\nMulti-line blocks and strings are read until braces/quotes close. Results are printed automatically."
+    "Bloodscript REPL commands:\n  :help  show this help\n  :quit  exit the REPL (also :q)\n  :vars  list global variables and their values\nMulti-line blocks, strings and /* ... */ comments are read until they close. Results are printed automatically."
 }
 
 fn code_to_u8(n: i64) -> u8 {

@@ -155,6 +155,15 @@ print(p.stdout + ":" + p.code.to_string() + ":" + p.ok.to_string())
     check("12\n" in out and "x = 5\n" in out and "105\n" in out and "NOPE" not in out, "REPL stdout", out)
     check("division by zero" in err and "^" in err, "REPL survived error on stderr", err)
 
+    # REPL block comments: waits for closing */, ignores brackets/quotes inside, nested and unterminated EOF.
+    bc_repl = "/* start\n{ ( [ \" still comment /* nested */\n*/ let x = 40\nx + /* c1\nc2 */ 2\n"
+    rc, out, err = run([], bc_repl)
+    check(rc == 0 and "42\n" in out and "unterminated" not in err, "REPL block comment wait", (rc, out, err))
+    rc, out, err = run([], "let s = \"/* text */\"\ns\n")
+    check(rc == 0 and "/* text */" in out, "REPL /* in string", (rc, out, err))
+    rc, out, err = run([], "/* never closed\n")
+    check(rc == 0 and "unterminated block comment" in err, "REPL unterminated block comment at EOF", (rc, out, err))
+
     # REPL exit code from exit() and blank EOF piped input.
     check(run([], "exit(9)\n")[0] == 9, "REPL exit(9)")
 
