@@ -222,7 +222,7 @@ pub fn stdlib_builtin_by_name(name: str) -> Option<u64> {
 
 pub fn stdlib_args_ok(bid: u64, total: u64) -> bool {
     if bid == B_FORMAT { return total >= 1 && total <= 256 }
-    if bid == B_MIN || bid == B_MAX || bid == B_PARSE_INT { return total == 1 || total == 2 }
+    if bid == B_MIN || bid == B_MAX || bid == B_PARSE_INT || bid == B_JSON_STRINGIFY { return total == 1 || total == 2 }
     if bid == B_ARR_SLICE || bid == B_PAD_LEFT || bid == B_PAD_RIGHT { return total == 2 || total == 3 }
     total == stdlib_want_total(bid)
 }
@@ -242,7 +242,7 @@ pub fn stdlib_want_total(bid: u64) -> u64 {
 }
 
 pub fn stdlib_bad_arity_msg(bid: u64, name: str, total: u64) -> str {
-    if bid == B_MIN || bid == B_MAX || bid == B_PARSE_INT { return "wrong arity for '${name}': expected 1 or 2, got ${total}" }
+    if bid == B_MIN || bid == B_MAX || bid == B_PARSE_INT || bid == B_JSON_STRINGIFY { return "wrong arity for '${name}': expected 1 or 2, got ${total}" }
     if bid == B_ARR_SLICE || bid == B_PAD_LEFT || bid == B_PAD_RIGHT {
         return "wrong arity for '${name}': expected 2 or 3 (including receiver), got ${total}"
     }
@@ -260,7 +260,13 @@ pub fn stdlib_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
         let sl = if recv is .Text(s) { s.len() } else { 0 }
         return cost_add(8, sl / 2)
     }
-    if id == B_JSON_STRINGIFY { return cost_add(8, val_mem(recv) / 4) }
+    if id == B_JSON_STRINGIFY {
+        let base = cost_add(8, val_mem(recv) / 4)
+        if args.len() > 0 && args[0] is .Int(n) && n > 0 && n <= 16 {
+            return cost_add(base, json_indent_bytes(recv, n.to_u64(), 0) / 16)
+        }
+        return base
+    }
     string_builtin_step_cost(id, recv, args)
 }
 
@@ -291,7 +297,14 @@ pub fn run_stdlib_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: L
         return (Val.Unit, Val.Unit, 0)
     }
     if id == B_JSON_STRINGIFY {
-        return (json_stringify_value(recv, limits, headroom, sp)?, Val.Unit, 0)
+        let indent: u64 = if args.len() == 0 {
+            0
+        } else if args[0] is .Int(n) && n >= 0 && n <= 16 {
+            n.to_u64()
+        } else {
+            fail b_err("json_stringify indent must be an integer in 0..=16", sp)
+        }
+        return (json_stringify_value(recv, indent, limits, headroom, sp)?, Val.Unit, 0)
     }
     let out = run_string_builtin(id, recv, args, limits, headroom, sp)?
     (out, Val.Unit, 0)

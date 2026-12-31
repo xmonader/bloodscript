@@ -1453,56 +1453,6 @@ fn map_val_within_depth(m: ScriptMap, max_string_len: u64, cap: u64, depth: u64)
     }
 }
 
-fn json_map_fields_into(mut out: str, m: ScriptMap, depth: u64, cap: u64, budget: u64, sp: Span) fails { ScriptError } {
-    let wn: u64 = 0
-    match m {
-        .Small(sm) => {
-            for i in 0..sm.items.len() {
-                if i >= sm.items.len() { break }
-                if wn > 0 { jpush_str_checked(mut out, ",", budget, sp)? }
-                jescape_into(mut out, sm.items[i].key, budget, sp)?
-                jpush_str_checked(mut out, ":", budget, sp)?
-                jstringify_into(mut out, sm.items[i].val, depth + 1, cap, budget, sp)?
-                wn += 1
-            }
-        },
-        .Tree(t) => {
-            let leaves = bt_leaf_list_t(t)
-            for lni in leaves {
-                if lni >= t.nodes.len() { continue }
-                for ei in 0..t.nodes[lni].items.len() {
-                    if ei >= t.nodes[lni].items.len() { break }
-                    if wn > 0 { jpush_str_checked(mut out, ",", budget, sp)? }
-                    jescape_into(mut out, t.nodes[lni].items[ei].key, budget, sp)?
-                    jpush_str_checked(mut out, ":", budget, sp)?
-                    jstringify_into(mut out, t.nodes[lni].items[ei].val, depth + 1, cap, budget, sp)?
-                    wn += 1
-                }
-            }
-        },
-    }
-}
-
-fn json_map_supported(m: ScriptMap, cap: u64, depth: u64) -> bool {
-    match m {
-        .Small(sm) => {
-            for i in 0..sm.items.len() { if i < sm.items.len() { if !json_supported_type(sm.items[i].val, cap, depth + 1) { return false } } }
-            true
-        },
-        .Tree(t) => {
-            for ni in 0..t.nodes.len() {
-                if t.nodes[ni].children.len() != 0 { continue }
-                for ei in 0..t.nodes[ni].items.len() {
-                    if ei < t.nodes[ni].items.len() {
-                        if !json_supported_type(t.nodes[ni].items[ei].val, cap, depth + 1) { return false }
-                    }
-                }
-            }
-            true
-        },
-    }
-}
-
 pub fn map_for_in_snapshot(m: ScriptMap) -> (Vec<Val>, Vec<Val>) {
     let keys: Vec<Val> = []
     let vals: Vec<Val> = []

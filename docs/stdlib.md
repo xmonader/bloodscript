@@ -233,7 +233,9 @@ book costs 19.50
   Parse errors are catchable script errors whose `line`/`col` are **1-based line/column inside the JSON text**
   and whose message contains `"json parse error: ... (at line L, col C)"`. Nesting is capped at
   `min(max_value_depth, 128)` and depth/string/memory limits are checked before allocation.
-- `json_stringify(value)` produces compact JSON with sorted object keys and minimal separators (no
+- `json_stringify(value[, indent])`: `indent` is an integer `0..=16`. A positive value puts every element
+  and entry on its own line, indented by that many spaces per level, with `": "` after keys (empty
+  containers stay `[]` and `{}`). Without it, or with `0`, it produces compact JSON with sorted object keys and minimal separators (no
   spaces). `()` becomes `null`; finite `Float`s keep a decimal point (e.g. `1.0`); strings escape control
   characters (`\u00XX`) and quotes/backslashes. Non-finite floats (NaN/inf), functions and handles cannot
   be represented and raise positioned script errors; nesting beyond `min(max_value_depth, 128)` is a
@@ -244,12 +246,20 @@ let v = json_parse("{\"b\": [1, 2.5, null, true], \"a\": \"hi\\n\"}")
 print(json_stringify(v))
 print(v["b"][2] == ())
 print(try { json_parse("{bad}") } catch (e) { "caught json error" })
+print(json_stringify(#{ a: [1, 2], b: #{} }, 2))
 ```
 
 ```out
 {"a":"hi\n","b":[1,2.5,null,true]}
 true
 caught json error
+{
+  "a": [
+    1,
+    2
+  ],
+  "b": {}
+}
 ```
 
 ## CLI host natives (only in the `bloodscript` CLI or a host that registers them)

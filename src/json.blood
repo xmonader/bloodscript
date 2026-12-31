@@ -330,7 +330,34 @@ fn jescape_into(mut out: str, s: str, budget: u64, sp: Span) fails { ScriptError
     out.push("\"")
 }
 
-fn jstringify_into(mut out: str, v: Val, depth: u64, cap: u64, budget: u64, sp: Span) fails { ScriptError } {
+/// A newline and `indent * depth` spaces when pretty-printing, nothing when compact.
+fn jpush_break(mut out: str, indent: u64, depth: u64, budget: u64, sp: Span) fails { ScriptError } {
+    if indent == 0 { return }
+    jpush_str_checked(mut out, "\n", budget, sp)?
+    for _ in 0..indent * depth { jpush_str_checked(mut out, " ", budget, sp)? }
+}
+
+/// The bytes that line breaks and indentation add to the compact form, for step charging.
+pub fn json_indent_bytes(v: Val, indent: u64, depth: u64) -> u64 {
+    if depth > JSON_HARD_DEPTH { return 0 }
+    let inner = 1 + indent * (depth + 1)
+    let closing = 1 + indent * depth
+    match v {
+        .Arr(xs) => {
+            let t: u64 = if xs.len() > 0 { closing } else { 0 }
+            for i in 0..xs.len() { t = sat_add_u64(t, sat_add_u64(inner, json_indent_bytes(xs[i], indent, depth + 1))) }
+            t
+        },
+        .Obj(fs) => {
+            let t: u64 = if fs.len() > 0 { closing } else { 0 }
+            for e in fs.entries() { t = sat_add_u64(t, sat_add_u64(inner + 1, json_indent_bytes(e.val, indent, depth + 1))) }
+            t
+        },
+        _ => 0,
+    }
+}
+
+fn jstringify_into(mut out: str, v: Val, indent: u64, depth: u64, cap: u64, budget: u64, sp: Span) fails { ScriptError } {
     if depth > cap { fail limit_script_err("json nesting limit exceeded", sp.line, sp.col) }
     match v {
         .Unit => jpush_str_checked(mut out, "null", budget, sp)?,
@@ -350,8 +377,10 @@ fn jstringify_into(mut out: str, v: Val, depth: u64, cap: u64, budget: u64, sp: 
             jpush_str_checked(mut out, "[", budget, sp)?
             for i in 0..xs.len() {
                 if i > 0 { jpush_str_checked(mut out, ",", budget, sp)? }
-                jstringify_into(mut out, xs[i], depth + 1, cap, budget, sp)?
+                jpush_break(mut out, indent, depth + 1, budget, sp)?
+                jstringify_into(mut out, xs[i], indent, depth + 1, cap, budget, sp)?
             }
+            if xs.len() > 0 { jpush_break(mut out, indent, depth, budget, sp)? }
             jpush_str_checked(mut out, "]", budget, sp)?
         },
         .Obj(fs) => {
@@ -360,24 +389,26 @@ fn jstringify_into(mut out: str, v: Val, depth: u64, cap: u64, budget: u64, sp: 
             for ei in 0..ents.len() {
                 if ei >= ents.len() { break }
                 if ei > 0 { jpush_str_checked(mut out, ",", budget, sp)? }
+                jpush_break(mut out, indent, depth + 1, budget, sp)?
                 jescape_into(mut out, ents[ei].key, budget, sp)?
-                jpush_str_checked(mut out, ":", budget, sp)?
-                jstringify_into(mut out, ents[ei].val, depth + 1, cap, budget, sp)?
+                jpush_str_checked(mut out, if indent > 0 { ": " } else { ":" }, budget, sp)?
+                jstringify_into(mut out, ents[ei].val, indent, depth + 1, cap, budget, sp)?
             }
+            if ents.len() > 0 { jpush_break(mut out, indent, depth, budget, sp)? }
             jpush_str_checked(mut out, "}", budget, sp)?
         },
         _ => fail b_err("cannot stringify function or handle to JSON", sp),
     }
 }
 
-pub fn json_stringify_value(v: Val, limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+pub fn json_stringify_value(v: Val, indent: u64, limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
     let budget = if limits.max_string_len < headroom { limits.max_string_len } else { headroom }
     let cap = if limits.max_value_depth < JSON_HARD_DEPTH { limits.max_value_depth } else { JSON_HARD_DEPTH }
     if !json_supported_type(v, cap, 0) {
         fail b_err("value cannot be represented as JSON (function, handle or excessive depth)", sp)
     }
     let out = ""
-    jstringify_into(mut out, v, 0, cap, budget, sp)?
+    jstringify_into(mut out, v, indent, 0, cap, budget, sp)?
     Val.Text(out)
 }
 
