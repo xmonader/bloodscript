@@ -2,6 +2,7 @@ const MAX_STEPS = 1_000_000;
 const EXAMPLES = [
   ["rules", "Pricing rules"],
   ["json", "Text and JSON"],
+  ["log", "Regex and dates"],
   ["closures", "Closures"],
   ["errors", "Catching errors"],
   ["copies", "Copies"],
