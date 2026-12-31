@@ -1,0 +1,200 @@
+namespace bloodscript
+
+test "pt join of parts" {
+    let none: Vec<str> = Vec.new()
+    assert pt_join(none.view_of()) == ""
+    let one: Vec<str> = Vec.new()
+    one.push("a")
+    assert pt_join(one.view_of()) == "a"
+    let mixed: Vec<str> = Vec.new()
+    mixed.push("/a")
+    mixed.push("b")
+    mixed.push("/c")
+    mixed.push("d")
+    assert pt_join(mixed.view_of()) == "/c/d"
+    let slashes: Vec<str> = Vec.new()
+    slashes.push("a/")
+    slashes.push("b")
+    slashes.push("")
+    assert pt_join(slashes.view_of()) == "a/b/"
+    let empties: Vec<str> = Vec.new()
+    empties.push("")
+    empties.push("")
+    assert pt_join(empties.view_of()) == ""
+    let leading: Vec<str> = Vec.new()
+    leading.push("")
+    leading.push("b")
+    assert pt_join(leading.view_of()) == "b"
+}
+
+test "pt dirname and basename split at the last slash" {
+    assert pt_dirname("") == ""
+    assert pt_dirname("a") == ""
+    assert pt_dirname("/a") == "/"
+    assert pt_dirname("/") == "/"
+    assert pt_dirname("//") == "//"
+    assert pt_dirname("a//b") == "a"
+    assert pt_dirname("a/b/") == "a/b"
+    assert pt_dirname("é/中/x") == "é/中"
+    assert pt_basename("") == ""
+    assert pt_basename("a") == "a"
+    assert pt_basename("a/b/") == ""
+    assert pt_basename("/") == ""
+    assert pt_basename("é/中") == "中"
+}
+
+test "pt ext ignores leading dots and directories" {
+    assert pt_ext("") == ""
+    assert pt_ext("a") == ""
+    assert pt_ext("a.tar.gz") == ".gz"
+    assert pt_ext(".bashrc") == ""
+    assert pt_ext("..") == ""
+    assert pt_ext("...a.b") == ".b"
+    assert pt_ext("a/.bashrc") == ""
+    assert pt_ext("x/y.z/") == ""
+    assert pt_ext("a..") == "."
+    assert pt_ext("é.ö") == ".ö"
+}
+
+test "pt normalize collapses dots and parent references" {
+    assert pt_normalize("") == "."
+    assert pt_normalize(".") == "."
+    assert pt_normalize("/") == "/"
+    assert pt_normalize("//") == "//"
+    assert pt_normalize("///") == "/"
+    assert pt_normalize("a//b/../c") == "a/c"
+    assert pt_normalize("a/./b/") == "a/b"
+    assert pt_normalize("../../x") == "../../x"
+    assert pt_normalize("/../x") == "/x"
+    assert pt_normalize("a/../..") == ".."
+    assert pt_normalize("é/中/../文") == "é/文"
+}
+
+// Rows picked from a table generated with Python 3.12 posixpath, outside the code under test.
+test "pt helpers agree with posixpath on the hardest strings" {
+    let data = r#"
+dirname|//..//|//..
+basename|//..//|
+ext|//..//|
+normalize|//..//|//
+dirname|ß.ext|
+basename|ß.ext|ß.ext
+ext|ß.ext|.ext
+normalize|ß.ext|ß.ext
+dirname|//...a|//
+basename|//...a|...a
+ext|//...a|
+normalize|//...a|//...a
+dirname|...🙂.hida.hid/|...🙂.hida.hid
+basename|...🙂.hida.hid/|
+ext|...🙂.hida.hid/|
+normalize|...🙂.hida.hid/|...🙂.hida.hid
+dirname|...中dir/..|...中dir
+basename|...中dir/..|..
+ext|...中dir/..|
+normalize|...中dir/..|.
+dirname|x.tar.gz.hid🙂...hidß//|x.tar.gz.hid🙂...hidß
+basename|x.tar.gz.hid🙂...hidß//|
+ext|x.tar.gz.hid🙂...hidß//|
+normalize|x.tar.gz.hid🙂...hidß//|x.tar.gz.hid🙂...hidß
+dirname|🙂x.tar.gz__|
+basename|🙂x.tar.gz__|🙂x.tar.gz__
+ext|🙂x.tar.gz__|.gz__
+normalize|🙂x.tar.gz__|🙂x.tar.gz__
+dirname|🙂中.. _//|🙂中.. _
+basename|🙂中.. _//|
+ext|🙂中.. _//|
+normalize|🙂中.. _//|🙂中.. _
+dirname|bdir/.hid中|bdir
+basename|bdir/.hid中|.hid中
+ext|bdir/.hid中|
+normalize|bdir/.hid中|bdir/.hid中
+dirname|_....🙂🙂/.hid|_....🙂🙂
+basename|_....🙂🙂/.hid|.hid
+ext|_....🙂🙂/.hid|
+normalize|_....🙂🙂/.hid|_....🙂🙂/.hid
+dirname|a🙂_x.tar.gzb//🙂|a🙂_x.tar.gzb
+basename|a🙂_x.tar.gzb//🙂|🙂
+ext|a🙂_x.tar.gzb//🙂|
+normalize|a🙂_x.tar.gzb//🙂|a🙂_x.tar.gzb/🙂
+dirname|.//// |.
+basename|.//// | 
+ext|.//// |
+normalize|.//// | 
+dirname|_.hid__a🙂_|
+basename|_.hid__a🙂_|_.hid__a🙂_
+ext|_.hid__a🙂_|.hid__a🙂_
+normalize|_.hid__a🙂_|_.hid__a🙂_
+dirname|///.x.tar.gz..|///
+basename|///.x.tar.gz..|.x.tar.gz..
+ext|///.x.tar.gz..|.
+normalize|///.x.tar.gz..|/.x.tar.gz..
+dirname|../x.tar.gzaß.🙂|..
+basename|../x.tar.gzaß.🙂|x.tar.gzaß.🙂
+ext|../x.tar.gzaß.🙂|.🙂
+normalize|../x.tar.gzaß.🙂|../x.tar.gzaß.🙂
+join|.//// |...中dir/..|.//// /...中dir/..
+join|...🙂.hida.hid/|a/|...🙂.hida.hid/a/
+join|a🙂_x.tar.gzb//🙂|a b/c.txt|a🙂_x.tar.gzb//🙂/a b/c.txt
+join|../x.tar.gzaß.🙂|a/|../x.tar.gzaß.🙂/a/
+join|../x.tar.gzaß.🙂|aß.é..dir/🙂|../x.tar.gzaß.🙂/aß.é..dir/🙂
+join|//...a|//b|//b
+join|🙂中.. _//|x.tar.gz/a_|🙂中.. _//x.tar.gz/a_
+join|...中dir/..|cdir/...ca|...中dir/../cdir/...ca
+join|_.hid__a🙂_|a/édir/中|_.hid__a🙂_/a/édir/中
+join|_....🙂🙂/.hid|/a/b/|/a/b/
+join|_.hid__a🙂_|éß_c////c|_.hid__a🙂_/éß_c////c
+join|//...a|cdir/...ca|//...a/cdir/...ca
+join|///.x.tar.gz..|a/b/c/../../d|///.x.tar.gz../a/b/c/../../d
+join|_.hid__a🙂_|a/.hidéx.tar.gz_ß|_.hid__a🙂_/a/.hidéx.tar.gz_ß
+join|...🙂.hida.hid/|ac |...🙂.hida.hid/ac 
+join|🙂x.tar.gz__|//中_|//中_
+join|_....🙂🙂/.hid| ß.hid.hid🙂|_....🙂🙂/.hid/ ß.hid.hid🙂
+join|.//// |中éa|.//// /中éa
+join3|//...a|b_.x.tar.gzaß|a b/c.txt|//...a/b_.x.tar.gzaß/a b/c.txt
+join3|x.tar.gz.hid🙂...hidß//| _éb..édir/|中..中🙂.hid|x.tar.gz.hid🙂...hidß// _éb..édir/中..中🙂.hid
+join3|bdir/.hid中|//x.tar.gzc|a.|//x.tar.gzc/a.
+join3|🙂中.. _//|_🙂a|a/b.c/d|🙂中.. _//_🙂a/a/b.c/d
+join3|x.tar.gz.hid🙂...hidß//|x.tar.gz|c🙂a |x.tar.gz.hid🙂...hidß//x.tar.gz/c🙂a 
+join3|ß.ext|a.b/c.d/e|/é/.ß|/é/.ß
+join3|🙂x.tar.gz__|🙂dir///_b中..|中.a//|🙂x.tar.gz__/🙂dir///_b中../中.a//
+join3|ß.ext|_| /🙂|ß.ext/_/ /🙂
+"#
+    let count: u64 = 0
+    let first_bad = ""
+    for line in data.lines() {
+        if line.len() == 0 { continue }
+        let f = line.split("|")
+        let op = f[0]
+        let got = ""
+        let want = f[f.len() - 1]
+        if op == "dirname" {
+            got = pt_dirname(f[1])
+        } else if op == "basename" {
+            got = pt_basename(f[1])
+        } else if op == "ext" {
+            got = pt_ext(f[1])
+        } else if op == "normalize" {
+            got = pt_normalize(f[1])
+        } else if op == "join" {
+            let parts: Vec<str> = Vec.new()
+            parts.push(f[1].clone())
+            parts.push(f[2].clone())
+            got = pt_join(parts.view_of())
+        } else if op == "join3" {
+            let parts: Vec<str> = Vec.new()
+            parts.push(f[1].clone())
+            parts.push(f[2].clone())
+            parts.push(f[3].clone())
+            got = pt_join(parts.view_of())
+        } else {
+            assert false
+        }
+        if got != want && first_bad.len() == 0 {
+            first_bad = line.clone()
+        }
+        count += 1
+    }
+    assert first_bad == ""
+    assert count == 86
+}
