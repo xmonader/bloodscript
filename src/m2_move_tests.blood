@@ -2,13 +2,17 @@ namespace bloodscript
 
 test "move on last use emits MoveLocal only when slot never read again" {
     let e = Engine.create<TestHost>()
-    let s1 = e.compile("let a = [1, 2, 3]\nlet b = a\nb[0]")?
+    // Top var read by fn is never moved out by top-level move-on-last-use.
+    let s_fn_read = e.compile("let a = [1, 2, 3]\nfn r() { a.len() }\nlet b = a\nr()")?
+    assert !script_has_move_top(s_fn_read)
+    assert run_plain_int("let a = [1, 2, 3]\nfn r() { a.len() }\nlet b = a\nr()")? == 3
+    assert run_plain_int("let a = [1, 2, 3]\nlet b = a\nb[0]")? == 1
+    let s1 = e.compile("fn f() {\n let a = [1, 2, 3]\n let b = a\n b[0]\n}\nf()")?
     let mv_count: u64 = 0
     for i in 0..s1.code.len() {
         if s1.code[i].op is .MoveLocal(_) { mv_count += 1 }
     }
     assert mv_count >= 1
-    assert run_plain_int("let a = [1, 2, 3]\nlet b = a\nb[0]")? == 1
 
     // `a` read again later: must NOT move
     let s2 = e.compile("let a = [7, 8]\nlet b = a\na[0] + b[0]")?
@@ -35,4 +39,11 @@ test "move on last use preserves semantics in branches loops and reassignments" 
     assert val_eq(run_plain("let a = \"hello\"\nlet b = a\nb + \"!\"")?, .Text("hello!"))
     // assignment target of same name later blocks move conservatively and stays correct
     assert run_plain_int("let a = [1]\nlet b = a\na = [9]\na[0] + b[0]")? == 10
+}
+
+fn script_has_move_top(s: Script) -> bool {
+    for i in 0..s.code.len() {
+        if s.code[i].op is .MoveLocal(sl) && sl >= TOP_SLOT_FLAG { return true }
+    }
+    false
 }

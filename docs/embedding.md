@@ -322,7 +322,15 @@ test "mixed pure and Host service natives with catchable errors" {
 returned from `e.run`) keeping its captures. Both run each call on a fresh VM frame stack, so repeated
 calls do not accumulate memory accounting, and return a `Val` (or fail with a positioned
 `bloodscript.ScriptError` on unknown function, wrong arity, wrong type or uncaught script failure). A
-compiled `Script` can be reused across many calls, `run`s and contexts.
+compiled `Script` can be reused across many calls, `run`s and contexts. Because `e.call` and `e.call_val`
+start a fresh VM whose top-level `let` slots have not run their `let` statements, a called function that
+reads a top-level `let` fails with the catchable positioned error `variable 'x' is used before it is set`
+(never traps). To call a function against live, persistent top-level variables use a `Scope`:
+`e.call_in_scope(mut scope, script, "name", args, mut ctx)?` and
+`e.call_val_in_scope(mut scope, script, fn_val, args, mut ctx)?` share the `Scope`'s variables with chunks
+run via `e.run_scope`/`e.eval_scope` and write updates back to the `Scope` on normal completion. Like
+`run_scope`, an uncaught error in `call_in_scope` leaves `Scope` globals at their pre-call values (script
+`try/catch` inside the called function catches errors internally and keeps completed assignments).
 
 ```blood
 namespace doc_ex_5
@@ -356,8 +364,11 @@ compiles and runs a script chunk against the scope; `e.compile_in_scope(mut scop
 `Script` chunk and `e.run_scope(mut scope, script, mut ctx)?` runs it. Top-level `let` names become persistent
 global slots, and top-level `fn` functions remain callable by name in later chunks (redefining a function
 name makes later calls use the newer function). Host-set globals are visible to scripts without declaring them
-first. Top-level `fn` functions are non-capturing (they can use parameters, host constants and other global
-`fn`s); for state shared with closures, store a closure in a global slot.
+first. Top-level `fn` functions share `Scope` top-level `let` variables **live** across chunks and host
+calls (`call_in_scope`), while closures and nested `fn`s capture values by value at creation. Error behavior
+matches earlier `Scope` runs: assignments made before an error caught inside the script persist into `Scope`;
+if a chunk fails with an **uncaught** error, `Scope` keeps its pre-chunk values (that chunk's uncommitted
+global writes are discarded).
 
 ```blood
 namespace doc_ex_6
@@ -374,6 +385,16 @@ test "persistent scope across chunks and host globals" {
     if scope.get_global("count") is .Some(cv) {
         assert bloodscript.val_eq(cv, .Int(11))
     } else { assert false }
+
+    // Top-level fns and chunks share live top variables in Scope; call_in_scope updates Scope.
+    let sb = e.compile_in_scope(mut scope, "let shared = 100\nfn add_s(n) { shared += n\nshared }")?
+    let _ = e.run_scope(mut scope, sb, mut h)?
+    assert bloodscript.val_eq(e.call_in_scope(mut scope, sb, "add_s", [.Int(5)], mut h)?, .Int(105))
+    assert bloodscript.val_eq(e.eval_scope(mut scope, "shared", mut h)?, .Int(105))
+    // Uncaught chunk error discards uncommitted writes, matching Scope run semantics.
+    let _bad = try e.eval_scope(mut scope, "shared = 777\n1 / 0", mut h)
+    assert _bad is .Err
+    assert bloodscript.val_eq(scope.get_global("shared") ?? .Unit, .Int(105))
 }
 ```
 

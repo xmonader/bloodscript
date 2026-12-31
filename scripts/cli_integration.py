@@ -164,6 +164,11 @@ print(p.stdout + ":" + p.code.to_string() + ":" + p.ok.to_string())
     rc, out, err = run([], "/* never closed\n")
     check(rc == 0 and "unterminated block comment" in err, "REPL unterminated block comment at EOF", (rc, out, err))
 
+    # REPL top-level fn and top-level let share live variables across chunks (multi-line fn too).
+    lt_repl = "let shared = 0\nfn inc_shared() { shared += 1 }\ninc_shared()\ninc_shared()\nfn inc2() {\n shared += 2\n}\ninc2()\nshared\n:vars\n"
+    rc, out, err = run([], lt_repl)
+    check(rc == 0 and out == "4\nshared = 4\n" and err == "", "REPL live top fn sharing", (rc, out, err))
+
     # REPL exit code from exit() and blank EOF piped input.
     check(run([], "exit(9)\n")[0] == 9, "REPL exit(9)")
 

@@ -138,7 +138,8 @@ Later: optional optimiser passes and `lsp` (script modules are delivered in mile
 ## Decisions made
 
 1. Syntax is Blood-like, not Rhai-compatible.
-2. Closures capture by value; there is no garbage collector.
+2. Closures and nested `fn`s capture by value at creation; there is no garbage collector. (Round 9 item 1:
+   top-level `fn`s read/write top-level `let` variables live; see Round 9 item 1 decision update below.)
 3. Milestone 2 numeric rules (`f64` alongside `i64`):
    - Literals: digits with a fractional part (`1.5`, `0.25`) or exponent (`1e3`, `2.5e-1`). A `.` must be
      followed by a digit to belong to a float, so `0..n` stays an integer range start. Unparseable or
@@ -332,7 +333,8 @@ every `Expr` and `Stmt` (checked in `add_expr`/`add_stmt` against `max_parse_dep
      stored in callee frame slots `arity .. arity+n_captures-1` per call frame; each call frame is fresh so
      assigning a captured variable inside a closure mutates only that call frame's slot and never an outer
      variable. Multi-level and nested named function captures are resolved by lexical free-name sets
-     pre-computed per function unit. Top-level script `fn` declarations are non-capturing global functions;
+     pre-computed per function unit. Top-level script `fn` declarations are global named functions sharing
+     live top-level `let` slots (updated round 9 item 1, replacing non-capturing global functions);
      nested named `fn` statements bind closure values into local slots and support self and mutual recursion
      (named nested-function calls compile to `CallCode`, passing current frame variable captures without
      capturing sibling function values and so never forming capture cycles).
@@ -993,7 +995,7 @@ runs files, `-e EXPR`, stdin, scripts with shebangs and an interactive/piped REP
 - Docs delivered: one-screen `README.md` with Apache-2.0 license note, install/embed/run steps; `docs/tutorial.md`,
   `docs/language.md` (complete reference with EBNF grammar), `docs/stdlib.md`, updated `docs/security.md` and
   `docs/embedding.md` (including exact Git `Dep` manifest and `blood pkg add` command). `scripts/check_docs.py`
-  compiles and tests all **12** `blood` blocks (`docs/embedding.md` + `README.md`), executes all **18** `bs`
+  compiles and tests all **12** `blood` blocks (`docs/embedding.md` + `README.md`), executes all **19** `bs`
   blocks paired with `out` blocks asserting exact stdout and exit code 0, and runs all **3** `sh` blocks
   against the built CLI asserting exact output; it runs in `make check`.
 - **License: Apache-2.0** — decided and committed in `LICENSE`. No open license question remains.
@@ -1023,9 +1025,10 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
   real work and steps with bounded leaf shifts, no longer the old `O(n)` Vec-shift tradeoff. Copying, equality,
   display and materializing `keys()`/`values()`/`entries()`/`for` snapshots remain linear and charged linearly.
 - `import` is top-level only (static module graph resolved at compile time); modules run once per script run,
-  not cached across separate `Engine.run` invocations of the same `Script`. Module `fn`s compile as closure
-  units inside their module wrapper (so calls to sibling module functions go through closure values rather
-  than global direct-call slots). Plain script top-level `fn`s still do not read top-level `let` locals by design (use `const`, parameters or closures).
+  not cached across separate `Engine.run` invocations of the same `Script`. Module top-level `fn`s are `live_tops` closure units inside their module
+  wrapper (they access module top `let` slots live and sibling module functions through closure values or
+  `CallCode` with zero top captures). Plain script and module top-level `fn`s share top-level `let` variables live via VM top slots (round 9 item 1);
+  closures and nested `fn`s still capture values by value at creation.
 - Higher-order methods iterate snapshot copies and leave their input array unchanged; closure captures are by
   value at creation, so callback reassignment does not write back to outer variables. Native/user `x.f(y)`
   method sugar passes the receiver by value (handle methods additionally require a matching registered native arity).
@@ -1210,3 +1213,49 @@ Instructions are not time: the least loaded of the two runs had `fib12` at 1.50x
 - Hot path lookup uses allocation-free `bt_lookup` (no path Vecs on reads) so place reads/stores avoid
   `BtFind` allocations; `blood bench --hw` shows `nested_store_10k` instruction ratio ~1.03x vs pre-B-tree
   baseline (within 5%), other benchmarks ~1.00x.
+
+### Round 9 item 1 (top-level functions see top-level variables live): done
+
+- Storage: `Script.top_names: Vec<str>` maps global top-slot index `tidx` to variable name for error messages;
+  `Vm` holds parallel `top_vals: Vec<Val>`, `top_set: Vec<bool>` (set flags distinguishing unset from a real
+  `let x = ()`) and `top_bytes: Vec<u64>` caches. `TOP_SLOT_FLAG` (`2^62`) encodes top-slot operands on existing
+  slot ops (`LoadLocal`, `StoreLocal`, `MoveLocal`, `LocalBinInt`, `LocalCompound`, `PushLocalBinInt`,
+  `LocalCmpJump`) with inline Int fast paths so top variables keep slot-superinstruction speed, while
+  `PlaceSpec.root_top` lets all place ops (`LoadPlace`, `LoadPlaceKeep`, `StorePlace`, `CallBuiltinPlace`)
+  read/write `top_vals` roots directly without cloning root containers (including a direct top-array
+  `B_PUSH` fast path). Loads/places short-circuit `top_set` checks inline and fail on cold path with catchable
+  `variable 'x' is used before it is set` at the instruction span when unset.
+- Compiler (`compile.blood`): `FnUnit` gains `module_root` and `live_tops`. `compute_unit_top_maps` maps
+  direct root `.Let` statements of `<main>` and each module wrapper body to distinct `tidx` slots and maps
+  live units (`<main>`, module wrappers, `is_global` fns, `live_tops` module fns) to their live name->tidx maps
+  (`Scope` maps `init_names`/`init_slots` into shared slots). Only root `.Let` statements emit `StoreTop`;
+  block/loop/function `let` stays local (`declare_local`). Name lookup checks `lookup_local` first (params,
+  captures and locals shadow), then `c.top_names`. Top variables never use `MoveLocal`. Root top `.Let` count
+  is capped by `max_slots` with the same `too many local slots` cap message. Captures of `live_tops` units
+  filter out top `let` names; non-live closures/nested fns keep them in `captures` and resolve capture sources
+  through `capture_src_slot` (encoded `LoadLocal` + raw temp `StoreLocal` for top sources). Nested named fn bare
+  calls that depend on a top-captured name invoke the local closure value (`CallValue`) so they keep
+  creation-time captured values. Move-on-last-use (`MoveLocal`) is disabled in units with child units to fix
+  an uncovered pre-existing bug where `MoveLocal` emptied a local before a later closure captured it.
+- Modules: module top-level `fn`s compile as `live_tops` closure units in their wrapper with 0 top captures
+  and module-specific `top_names`; wrapper direct `.Let` (including import bindings) store to module `tidx`
+  slots so sibling module fns share module live variables, disjoint from importer and other modules, running
+  once per script run (module wrappers called once in prelude). Export map `#{...}` remains a snapshot value
+  map holding value copies and `FnValue` handles that read live module slots when called.
+- Scope and host calls: `Scope` keeps persistent `top_set` alongside `slots`; `load_top_state` loads `Scope`
+  values/flags into `vm.top_vals` before running and `out_top_vals`/`out_top_set` (captured on `.Done` before
+  top memory release) write back on normal completion. Uncaught chunk/`call_in_scope` errors leave `Scope`
+  unchanged (pre-run values), matching previous `Scope` behavior; errors caught inside script keep assignments.
+  `Engine.call`/`call_val` without Scope load all-unset tops on fresh VMs (so reading top `let` gives the
+  catchable unset error, never a trap). Added `Engine.call_in_scope` and `Engine.call_val_in_scope`.
+- Memory accounting: `top_bytes` tracked on every `StoreTop` and top-root place/builtin write (exact `val_mem`
+  deltas); `recount_mem` includes `top_vals`; on `.Done` `finish_tops_done` snapshots Scope output if needed and
+  releases all top bytes so `memory_used() == 0` and `recount_mem() == memory_used()` after every run exit.
+- Reentrancy defined as in `docs/language.md` (index expressions once; `a[f()] = v` indices+RHS before store
+  onto current root; compound reads current leaf before RHS then stores into current root; method args before
+  receiver update; `for`/HOF iterate snapshots; try/catch never rolls back top assignments; throw/error inside
+  `f` leaves variable valid and never traps). Tests cover all listed traps, HostCall resume and random-budget
+  slices with `recount_mem` checks at every yield/HostCall, 500-seed reference-model property test (`tg_` in
+  `src/m7_capture_tests.blood`) comparing independent lexical/shadowing/snapshot evaluator, module sharing and
+  per-run independence, Scope semantics, REPL live sharing, move/capture non-regression.
+- Fuzz seeds extended with live top-variable + closure/block-comment/shift seeds in `src/m5_fuzz_tests.blood`.

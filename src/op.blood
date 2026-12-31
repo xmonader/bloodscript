@@ -1,5 +1,7 @@
 namespace bloodscript
 
+pub const TOP_SLOT_FLAG: u64 = 4_611_686_018_427_387_904
+
 pub enum PlaceStep {
     Field(str, Span),
     At(u64, Span),
@@ -10,6 +12,7 @@ pub struct PlaceSpec {
     pub root_slot: u64,
     pub steps: Vec<PlaceStep>,
     pub n_indices: u64,
+    pub root_top: bool = false,
 }
 
 pub enum Op {
@@ -120,4 +123,5 @@ pub struct Script {
     pub consts: Vec<Val> = [],
     pub entry_fn: u64 = 0,
     pub sources: Vec<SourceFile> = [],
+    pub top_names: Vec<str> = [],
 }

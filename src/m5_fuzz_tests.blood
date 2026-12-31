@@ -63,6 +63,9 @@ fn fuzz_seed_scripts() -> Vec<str> {
         "let a = 1 /*\n*/ let b = 2\na + b",
         "\"$${ /* } */ 1 + /* nested /* */ */ 1 }\"",
         "let x = 3 << 2\nx >>= 1\nx <<= 1\nx",
+        "let x = 1\nfn b() { x += 1\nlet g = { => x }\ng() }\nb()\nx",
+        "fn getx() { x }\ntry { getx() } catch (e) { e.message }\nlet x = 5\nx",
+        "/* head */ let m = #{ a: 1 }\nfn f(k) { m[k] += 1 }\nf(\"a\")\nm.a <<= 2\nm.a",
     ]
 }
 

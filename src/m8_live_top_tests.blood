@@ -1,0 +1,334 @@
+namespace bloodscript
+
+fn lt_err(src: str) -> ScriptError {
+    run_plain_err(src)
+}
+
+layer ModuleLoader.LiveTopMem: ModuleLoader {
+    fn load(path: str, importer: str) -> ModuleFile fails { ScriptError } {
+        let _ = importer
+        if path == "lt_mod" {
+            return ModuleFile { path: path.clone(), source: "let x = 0\nfn inc() { x += 1\nx }\nfn fetch() { x }\n" }
+        }
+        if path == "lt_a" {
+            return ModuleFile { path: path.clone(), source: "import \"lt_mod\" as m\nfn inc_a() { m.inc() }\nfn get_a() { m.fetch() }\nlet a_snap = m.fetch()\n" }
+        }
+        if path == "lt_mod2" {
+            return ModuleFile { path: path.clone(), source: "let x = 100\nfn inc2() { x += 5\nx }\nfn fetch2() { x }\n" }
+        }
+        if path == "lt_b" {
+            return ModuleFile { path: path.clone(), source: "import \"lt_mod\" as m\nfn inc_b() { m.inc() }\nfn get_b() { m.fetch() }\n" }
+        }
+        fail ScriptError { msg: "module not found", line: 1, col: 1 }
+    }
+}
+
+fn lt_run_mod(src: str) -> Val fails { ScriptError } {
+    let e = Engine.create<u64>()
+    let s = provide { ModuleLoader.LiveTopMem } { e.compile_modules(src, "root.bs")? }
+    let h: u64 = 0
+    e.run(s, mut h)?
+}
+
+test "m8 live top basic fn before or after let and nested places" {
+    assert run_plain_int("let count = 0\nfn bump() { count += 1 }\nbump()\nbump()\ncount")? == 2
+    assert run_plain_int("fn getx() { x }\nlet x = 41\ngetx() + 1")? == 42
+    assert run_plain_int("let state = #{ items: [10] }\nfn addit(v) { state.items.push(v) }\naddit(20)\naddit(30)\nstate.items.len()")? == 3
+    assert val_eq(run_plain("let state = #{ items: [] }\nfn addit(v) { state.items.push(v) }\naddit(4)\naddit(5)\nstate.items")?, .Arr([Val.Int(4), Val.Int(5)]))
+    assert run_plain_int("let m = #{ k: 10 }\nfn bumpm() { m.k += 1\nm[\"k\"] += 4 }\nbumpm()\nm.k")? == 15
+    assert run_plain_int("let count = 0\nfn bump() { count = count + 2 }\ncount = 5\nbump()\ncount")? == 7
+}
+
+test "m8 live top shadowing block let and unknown assignment" {
+    assert run_plain_int("let x = 10\nfn f(x) { x + 1 }\nf(5) + x")? == 16
+    assert run_plain_int("let x = 10\nfn f() { let x = 3\nx + 1 }\nf() + x")? == 14
+    assert val_eq(run_plain("let x = 10\nfn f() { if true { let x = 7\nreturn x }\nx }\n[f(), x]")?, .Arr([Val.Int(7), Val.Int(10)]))
+}
+
+test "m8 live top unset before let is positioned catchable error" {
+    let src = "fn getx() { x }\nlet got = try { getx() } catch (e) { e.message }\nlet x = 5\ngot"
+    assert val_eq(run_plain(src)?, .Text("variable 'x' is used before it is set"))
+    let unc = lt_err("fn getx() { x }\nlet a = getx()\nlet x = 5")
+    assert unc.msg == "variable 'x' is used before it is set" && !unc.limit_error
+    assert unc.line == 1 && unc.col == 13
+
+    // Block let is not top-level -> not visible as live top variable inside global fn.
+    let bc = compile_err_for(Engine.create<TestHost>(), "if true { let blk_x = 1 }\nfn f() { blk_x }\nf()")
+    assert bc.msg.contains("undefined variable")
+    // Loop let is not top-level.
+    let lc = compile_err_for(Engine.create<TestHost>(), "for i in 0..2 { let loop_x = i }\nfn f() { loop_x }\nf()")
+    assert lc.msg.contains("undefined variable")
+    // Unknown assignment stays compile error.
+    let ac = compile_err_for(Engine.create<TestHost>(), "fn f() { unknown_lhs = 1 }\nf()")
+    assert ac.msg == "assignment to undeclared variable 'unknown_lhs'"
+}
+
+test "m8 closures and nested fns capture by value while top fn reads live" {
+    assert val_eq(run_plain("let x = 1\nlet f = { => x }\nx = 99\n[x, f()]")?, .Arr([Val.Int(99), Val.Int(1)]))
+    let src = "let x = 3\nfn outer() {\n    let g = { => x }\n    fn inner() { x }\n    x += 10\n    [x, g(), inner()]\n}\nouter()"
+    assert val_eq(run_plain(src)?, .Arr([Val.Int(13), Val.Int(3), Val.Int(3)]))
+}
+
+test "m8 live top modules shared per module once per run snapshot export" {
+    let src = "import \"lt_mod\" as m1\nimport \"lt_a\" as a\nimport \"lt_b\" as b\nlet v0 = m1.fetch()\nlet r1 = a.inc_a()\nlet r2 = b.inc_b()\nlet v1 = m1.fetch()\n[v0, r1, r2, v1, m1.x, a.a_snap]"
+    assert val_eq(run_lt_mod_checked(src)?, .Arr([Val.Int(0), Val.Int(1), Val.Int(2), Val.Int(2), Val.Int(0), Val.Int(0)]))
+    // Fresh run gets a fresh module instance.
+    assert val_eq(lt_run_mod("import \"lt_mod\" as m\nm.inc()\nm.fetch()")?, .Int(1))
+}
+
+fn run_lt_mod_checked(src: str) -> Val fails { ScriptError } {
+    lt_run_mod(src)?
+}
+
+test "m8 Scope chunks and fns share live vars and error semantics match" {
+    let e = Engine.create<u64>()
+    let sc = e.create_scope()
+    let h0: u64 = 0
+    e.eval_scope(mut sc, "let count = 0\nfn bump() { count += 1 }\n0", mut h0)?
+    let v2 = e.eval_scope(mut sc, "bump()\nbump()\ncount", mut h0)?
+    assert val_eq(v2, .Int(2))
+    assert sc.get_global("count") is .Some(.Int(2))
+
+    // Caught error inside chunk keeps assignments made before the throw.
+    e.eval_scope(mut sc, "count = 10\ntry { count = 20\n1/0 } catch (err) { () }\ncount", mut h0)?
+    assert sc.get_global("count") is .Some(.Int(20))
+
+    // Uncaught error halfway discards the chunk's uncommitted writes, matching Scope today.
+    let r = try e.eval_scope(mut sc, "count = 77\n1/0\n0", mut h0)
+    assert r is .Err
+    assert sc.get_global("count") is .Some(.Int(20))
+
+    // Host-set global visible to fns and chunks.
+    sc.set_global("hg", .Int(5))
+    assert val_eq(e.eval_scope(mut sc, "fn addhg() { hg += 1\nhg }\naddhg()", mut h0)?, .Int(6))
+    assert sc.get_global("hg") is .Some(.Int(6))
+}
+
+test "m8 host call without Scope before top ran errors and never traps" {
+    let e = Engine.create<TestHost>()
+    let s = e.compile("let x = 5\nfn getx() { x }\nfn wrap() { try { getx() } catch (e) { 42 } }\n0")?
+    let h = TestHost { hits: 0, acc: 0 }
+    let e1 = try e.call(s, "getx", [], mut h)
+    match e1 {
+        .Ok(_) => assert false,
+        .Err(se) => {
+            assert se.msg == "variable 'x' is used before it is set" && !se.limit_error
+            assert se.line == 2 && se.col == 13
+        },
+    }
+    // Script-internal catch inside host-called function also catches it on a fresh VM.
+    assert val_eq(e.call(s, "wrap", [], mut h)?, .Int(42))
+
+}
+
+test "m8 move on last use never empties top variable" {
+    assert run_plain_int("let big = [10, 20, 30]\nfn lastsum() { big[0] + big[2] }\nlet copy = big\nlastsum() + copy[1]")? == 60
+    assert val_eq(run_plain("let big = [1, 2, 3]\nfn getb() { big.len() }\nlet b2 = big\n[getb(), b2.len(), big.len()]")?, .Arr([Val.Int(3), Val.Int(3), Val.Int(3)]))
+}
+
+test "m8 live top reentrancy operands then current place and snapshot loops" {
+    // f pushes to a during index evaluation: push is kept and store lands on current a.
+    assert val_eq(run_plain("let a = [10, 20]\nfn f() { a.push(99)\n0 }\na[f()] = 1\na")?, .Arr([Val.Int(1), Val.Int(20), Val.Int(99)]))
+    // f pushes to a during method argument evaluation: both pushes survive in order.
+    assert val_eq(run_plain("let a = [1, 2]\nfn f() { a.push(99)\n7 }\na.push(f())\na")?, .Arr([Val.Int(1), Val.Int(2), Val.Int(99), Val.Int(7)]))
+    // compound place: index and current leaf loaded, then rhs, store on current root.
+    assert val_eq(run_plain("let a = [10, 20]\nfn f() { a.push(99)\n5 }\na[0] += f()\na")?, .Arr([Val.Int(15), Val.Int(20), Val.Int(99)]))
+    assert run_plain_int("let count = 10\nfn f() { count += 3\n5 }\ncount += f()\ncount")? == 15
+
+    // f shrinks or replaces a: failed store errors cleanly and a keeps f's change.
+    assert val_eq(run_plain("let a = [10, 20, 30]\nfn sh() { a = [7]\n2 }\nlet r = try { a[sh()] = 1\n\"no\" } catch (e) { e.message }\n[a, r]")?,
+        .Arr([.Arr([Val.Int(7)]), .Text("index out of range")]))
+    assert val_eq(run_plain("let a = [1]\nfn typ() { a = 5\n8 }\nlet ok = try { a.push(typ())\ntrue } catch (e) { false }\n[ok, a]")?,
+        .Arr([.Bool(false), .Int(5)]))
+    assert val_eq(run_plain("let a = [1]\nfn typ2() { a = \"txt\"\n9 }\nlet ok = try { a[0] = typ2()\ntrue } catch (e) { false }\n[ok, a]")?,
+        .Arr([.Bool(false), .Text("txt")]))
+
+    // for loops iterate a snapshot; f's mutations to a remain afterwards.
+    assert val_eq(run_plain("let a = [1, 2, 3]\nlet seen = 0\nfn f() { a.push(100) }\nfor x in a { seen += x\nf() }\n[a.len(), seen]")?,
+        .Arr([Val.Int(6), Val.Int(6)]))
+    // map and sort_by callbacks run over snapshot inputs and produce new arrays.
+    assert val_eq(run_plain("let a = [3, 1, 2]\nfn f(v) { a.push(50)\nv * 2 }\nlet m = a.map({ x => f(x) })\n[m, a.len()]")?,
+        .Arr([.Arr([Val.Int(6), Val.Int(2), Val.Int(4)]), Val.Int(6)]))
+    let sb = run_plain("let a = [3, 1, 2]\nfn bump_a() { a.push(50)\n0 }\nlet s = a.sort_by({ x, y => bump_a()\nx - y })\n[s[0], s[2], a.len() > 3]")?
+    assert val_eq(sb, .Arr([.Int(1), .Int(3), .Bool(true)]))
+
+    // throw inside f during place op: outer store skipped, inner assignment kept, catch does not roll back.
+    assert val_eq(run_plain("let a = [1, 2]\nfn ft() { a.push(42)\nthrow \"boom\" }\nlet msg = try { a[ft()] = 9\n\"no\" } catch (e) { e }\n[a, msg]")?,
+        .Arr([.Arr([Val.Int(1), Val.Int(2), Val.Int(42)]), .Text("boom")]))
+    assert val_eq(run_plain("let a = [10, 20]\nfn fd() { a.push(77)\n1 / 0 }\nlet m = try { a[0] += fd()\n0 } catch (e) { e.message }\n[a, m]")?,
+        .Arr([.Arr([Val.Int(10), Val.Int(20), Val.Int(77)]), .Text("division by zero")]))
+}
+
+test "m8 live top memory budget release on replace and move between fns" {
+    let e = Engine.create<TestHost>()
+    // Replacing a large value thousands of times frees old value: small max_memory must suffice.
+    let lim = e.limits
+    lim.max_memory = 32_768
+    e.limits = lim
+    let src = "let s = \"init\"\nfn set_s(v) { s = v }\nfor i in 0..20_000 { set_s(\"abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789\") }\ns.len()"
+    assert run_plain_int_on_engine(e, src)? == 72
+
+    // Moving container values between top variables in fns never leaks or hides memory.
+    let src2 = "let a = [1, 2, 3, 4, 5, 6, 7, 8]\nlet b = []\nfn ab() { b = a\na = [] }\nfn ba() { a = b\nb = [] }\nfor i in 0..5_000 { ab()\nba() }\n[a.len(), b.len()]"
+    assert val_eq(run_plain_on_engine(e, src2)?, .Arr([Val.Int(8), Val.Int(0)]))
+
+    // Values held by top variables count towards max_memory and limit errors are never catchable.
+    let e2 = Engine.create<TestHost>()
+    e2.limits.max_memory = 20_000
+    let big_src = "let keep = []\nfn grow() { for i in 0..5000 { keep.push(i) } }\ntry { grow() } catch (e) { 1 }"
+    let err = run_err_on(e2, big_src)
+    assert err.msg == "memory limit exceeded" && err.limit_error
+}
+
+fn run_plain_on_engine(e: Engine<TestHost>, src: str) -> Val fails { ScriptError } {
+    let s = e.compile(src)?
+    let h = TestHost { hits: 0, acc: 0 }
+    e.run(s, mut h)?
+}
+
+fn run_plain_int_on_engine(e: Engine<TestHost>, src: str) -> i64 fails { ScriptError } {
+    let s = e.compile(src)?
+    let h = TestHost { hits: 0, acc: 0 }
+    let v = e.run(s, mut h)?
+    if v is .Int(n) { return n }
+    fail ScriptError { msg: "expected int", line: 0, col: 0 }
+}
+
+
+fn tick_host_native(mut h: TestHost, mut c: Call) {
+    h.hits += 1
+    c.ret = .Int(h.hits.to_i64())
+}
+
+test "m8 live top memory recount exact on slice yields host calls and done" {
+    let e = Engine.create<TestHost>()
+    e.register("tick_native", 0, tick_host_native)
+    let src = "let x = 1\nlet a = [10, 20]\nfn f() { x = tick_native()\na.push(tick_native())\nx += 1\na[0] += tick_native()\na[0] += x\nx }\nfor k in 0..30 { f() }\n[x, a.len()]"
+    let lim = Limits.default()
+    let s = e.compile(src)?
+    let vm = Vm.create(lim, s)
+    let mut_hits: u64 = 0
+    let done = false
+    let res = Val.Unit
+    let guard: u64 = 0
+    while !done && guard < 2_000_000 {
+        guard += 1
+        vm.slice_budget = vm.steps_used() + 23
+        let out = vm.run(s)
+        match out {
+            .Yield => { assert vm.recount_mem() == vm.memory_used() },
+            .HostCall(ni, _, hsp) => {
+                assert ni == 0
+                assert vm.recount_mem() == vm.memory_used()
+                mut_hits += 1
+                vm.resume_host(Val.Int(mut_hits.to_i64()), hsp)
+            },
+            .Done(v) => {
+                assert vm.recount_mem() == vm.memory_used()
+                assert vm.memory_used() == 0
+                res = v
+                done = true
+            },
+            .Failed(fe) => { assert vm.recount_mem() == vm.memory_used(); assert false; let _ = fe },
+        }
+    }
+    assert done && guard < 2_000_000
+    assert val_eq(res, .Arr([Val.Int(89), Val.Int(32)]))
+
+    // Pausable Runner slices with pure native context match uninterrupted result and memory audit.
+    let e2 = Engine.create<TestHost>()
+    e2.register("tick_native", 0, tick_host_native)
+    let s2 = e2.compile(src)?
+    let h_un = TestHost { hits: 0, acc: 0 }
+    let un = e2.run(s2, mut h_un)?
+    let r = e2.runner_with_limits(s2, TestHost { hits: 0, acc: 0 }, lim)
+    let r_done = false
+    let r_val = Val.Unit
+    let r_guard: u64 = 0
+    let slices: Vec<u64> = [1, 13, 3, 64, 2, 97, 5]
+    let si: u64 = 0
+    while !r_done && r_guard < 200_000 {
+        r_guard += 1
+        let b = slices[si % slices.len()]
+        si += 1
+        match r.run_for(e2, b)? {
+            .Paused => { assert r.vm.recount_mem() == r.vm.memory_used() },
+            .Done(v) => { assert r.vm.recount_mem() == r.vm.memory_used(); assert r.vm.memory_used() == 0; r_val = v; r_done = true },
+        }
+    }
+    assert r_done && r_guard < 200_000
+    assert val_eq(r_val, un)
+}
+
+test "m8 host call in Scope live and persistent and call_val_in_scope" {
+    let e = Engine.create<TestHost>()
+    let sc = e.create_scope()
+    let h = TestHost { hits: 0, acc: 0 }
+    let script = e.compile_in_scope(mut sc, "let x = 10\nfn bump(v) { x += v\nx }\nfn bad() { x = 999\n1/0 }\n0")?
+    e.run_scope(mut sc, script, mut h)?
+    assert val_eq(e.call_in_scope(mut sc, script, "bump", [.Int(5)], mut h)?, .Int(15))
+    assert val_eq(e.call_in_scope(mut sc, script, "bump", [.Int(7)], mut h)?, .Int(22))
+    assert sc.get_global("x") is .Some(.Int(22))
+
+    // Uncaught error inside call_in_scope discards uncommitted Scope writes like run_scope today.
+    let bad_r = try e.call_in_scope(mut sc, script, "bad", [], mut h)
+    assert bad_r is .Err
+    assert sc.get_global("x") is .Some(.Int(22))
+
+    // Later chunk sees updates made by host function call.
+    assert val_eq(e.eval_scope(mut sc, "x", mut h)?, .Int(22))
+
+    // Host set_global immediately visible to called fn in Scope.
+    sc.set_global("x", .Int(50))
+    assert val_eq(e.call_in_scope(mut sc, script, "bump", [.Int(1)], mut h)?, .Int(51))
+
+    // call_val_in_scope on kept function value uses live Scope globals.
+    let script2 = e.compile_in_scope(mut sc, "bump")?
+    let fv = e.run_scope(mut sc, script2, mut h)?
+    assert val_eq(e.call_val_in_scope(mut sc, script2, fv, [.Int(9)], mut h)?, .Int(60))
+    assert sc.get_global("x") is .Some(.Int(60))
+}
+
+test "m8 move on last use never empties captured local before closure" {
+    assert run_plain_int("fn f0(x) { let l = x\n{ => x }() }\nf0(4)")? == 4
+    assert run_plain_int("fn f0(a) { let l = a\nlet g = { => a + l }\na }\nf0(7)")? == 7
+}
+
+test "m8 live top map dynamic key compound and index evaluated once" {
+    assert run_plain_int("let m = #{ a: 1, b: 2 }\nfn add_k(k) { m[k] += 1 }\nadd_k(\"a\")\nadd_k(\"b\")\nadd_k(\"a\")\nm.a * 10 + m.b")? == 33
+
+    let e = Engine.create<TestHost>()
+    e.register("m8_idx_once", 0, m8_next_idx_counted)
+    let s = e.compile("let a = [10, 20]\nfn st() { a[m8_idx_once()] = 99 }\nfn cp() { a[m8_idx_once()] += 1 }\nst()\ncp()\na[1]")?
+    let h = TestHost { hits: 0, acc: 0 }
+    assert val_eq(e.run(s, mut h)?, .Int(100))
+    assert h.hits == 2
+}
+
+fn m8_next_idx_counted(mut h: TestHost, mut c: Call) {
+    h.hits += 1
+    c.ret = .Int(1)
+}
+
+test "m8 module live instance fresh per e.run and shared within one run" {
+    let e = Engine.create<u64>()
+    let s = provide { ModuleLoader.LiveTopMem } { e.compile_modules("import \"lt_mod\" as m\nm.inc()\nm.inc()\nm.fetch()", "root.bs")? }
+    let h1: u64 = 0
+    assert val_eq(e.run(s, mut h1)?, .Int(2))
+    assert val_eq(e.run(s, mut h1)?, .Int(2))
+}
+
+test "m8 failed VM with large top var keeps exact recount_mem" {
+    let e = Engine.create<TestHost>()
+    e.limits.max_steps = 10_000_000
+    let s = e.compile("let keep = []\nfor i in 0..3000 { keep.push([i, i+1]) }\n1 / 0")?
+    let vm = Vm.create(e.limits, s)
+    let failed = false
+    loop {
+        let out = vm.run(s)
+        assert vm.recount_mem() == vm.memory_used()
+        if out is .Failed(_) { failed = true }
+        break
+    }
+    assert failed
+}

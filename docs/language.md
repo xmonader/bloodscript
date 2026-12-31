@@ -85,7 +85,54 @@ missing intermediate keys, or `m.x += 1` on a missing key are script errors.
 
 - Top-level `fn name(a, b) { ... }` defines a global named function (compile-time arity check on direct
   calls). Global functions are visible inside all functions and support recursion and mutual recursion.
-  A global `fn` cannot read top-level `let` variables — use `const`, parameters or closures.
+- **Live top-level variables:** a top-level `fn` (and script/module top-level code) reads and writes the
+  **current** value of a top-level `let` — including nested places (`state.items.push(1)`, `m[k] += 1`).
+  The `fn` may be written before or after the `let`. Parameters, local `let` and block `let` shadow it.
+  A `let` inside a block, `for`/`while`/`loop` or function body is **not** top-level and is not shared with
+  top-level `fn`s (only direct root statements of a script/module/chunk are top-level). Using a top variable
+  before its `let` statement has run raises a positioned, **catchable** script error
+  `"variable 'x' is used before it is set"` (`limit_error` false) at the read instruction; plain assignment
+  `x = value` sets the slot, while reading or compound assignment (`x += ...`) before `let` errors. Assigning
+  an undeclared name (`no_such_var = 1`) stays a compile error. Top-level variables are never moved out by
+  move-on-last-use (`LoadTop` always copies the value).
+- **Closures and nested `fn`s still capture by value** when created, even inside a top-level `fn` or when
+  referencing a top-level `let` variable: a closure `{ => x }` snapshots `x`'s current value at closure
+  creation, while a top-level `fn` sees `x`'s live value on every call. Nested named `fn` declarations
+  capture by value at their `fn` statement creation (and calls through their local name invoke that closure
+  value). Move-on-last-use is disabled in any function unit containing child closures/nested functions so
+  captures never read moved-out slots.
+
+Live top variable vs closure value snapshot example (run by docs tests):
+
+```bs
+let count = 0
+fn bump() { count += 1 }
+let snap = { => count }
+bump()
+bump()
+print("live count = ${count}")
+print("closure snapshot = ${snap()}")
+```
+
+```out
+live count = 2
+closure snapshot = 0
+```
+
+**Reentrancy and error semantics for live top variables** (never traps; defined result):
+- Place index expressions are evaluated once, left to right, before the store resolves the root.
+  For `a[f()] = v` indices then `v` run first, and `StorePlace` applies the write to the **current** `a`
+  in top storage (pushes/shrinks `f` made to other elements survive). For compound `a[i] += f()` indices and
+  the current leaf value are read first, then RHS runs, and the result leaf is stored into the current root
+  container (`count += f()` stores the new value of `count` itself). Method calls `a.push(f())` evaluate
+  indices/arguments before mutating the current receiver leaf. If `f()` shrinks `a` or changes its type so
+  the place no longer applies, the store raises its normal positioned catchable script error and `a` keeps
+  whatever complete changes `f` made.
+- `for x in a { ... }` and higher-order methods (`map`, `filter`, `sort_by`, etc.) run over a snapshot taken
+  at loop/HOF start; callbacks mutating `a` do not disturb iteration and their writes to `a` persist.
+- `try`/`catch` **does not roll back** assignments to top-level variables: assignments completed inside `f`
+  before a throw or error remain visible after `catch`, while an outer store skipped by an exception does
+  not partially write its target.
 - Nested `fn` declarations inside function/block bodies and closure literals `{ x => body }`, `{ a, b => ... }`,
   `{ => ... }` capture free variables **by value at closure creation**. Bodies can be single expressions
   or multi-statement blocks. Named functions themselves are first-class values (`let f = square`).
@@ -239,7 +286,11 @@ message lists all paths tried.
   (`load(path, importer) -> ModuleFile { path, source }`).
 - `ModuleFile.path` is the canonical module identity: each canonical module runs **once per script run**
   in topological order before importing code runs. Top-level `let`, `const` and `fn` names are exported as a
-  map bound to `alias`; access via `alias.member` and `alias.fn(x)`.
+  map bound to `alias`; access via `alias.member` and `alias.fn(x)`. A module's top-level `fn`s share that
+  module's own live top-level `let` variables (separate from the importer's and from other modules), one
+  instance per script run however many files import it, and fresh per `Engine.run` (or `e.run_modules`).
+  The exported map stays a **snapshot**: exported non-function values and the map structure do not change
+  when module variables later change, while exported `fn` values called later operate on live module vars.
 - Missing-module errors are concise: `module 'path' not found, tried path and path.bs` (or `module 'path.bs' not found` for explicit `.bs` paths) positioned at the import path string. Cycle errors print the full chain of clean display paths (`a.bs -> b.bs -> a.bs`). Cycles, missing modules and errors inside modules carry the clean relative (or user-typed) file path, line and column (`ScriptError.file`,
   `source_text`) and print `file:line:col` headers and per-file stack traces. Cycles include the import chain
   in the message. Duplicate aliases, reserved `__bs_` names and top-level `return` in imported modules are

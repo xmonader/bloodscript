@@ -29,7 +29,11 @@ test "p1 max_memory bounds retained strings" {
     let e = Engine.create<TestHost>()
     e.limits.max_string_len = 1_000_000
     e.limits.max_memory = 2_000
-    let many_lets = repeat_part("let v = \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\"", 40, "\n", "")
+    let many_lets: str = ""
+    for mi in 0..40 {
+        if mi > 0 { many_lets.push("\n") }
+        many_lets.push("let v${mi} = \"abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz\"")
+    }
     let err = run_err_on(e, many_lets)
     assert err.msg == "memory limit exceeded"
     assert err.line >= 1 && err.col >= 1

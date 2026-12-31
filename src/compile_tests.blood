@@ -14,7 +14,7 @@ test "compiler resolves slots, script fns and native ids" {
     let s = compile_script(src, test_natives(), Limits.default(), 0)?
     assert s.fns.len() == 2
     assert s.fns[0].name == "<main>" && s.fns[0].arity == 0
-    assert s.fns[0].n_slots == 2
+    assert s.fns[0].n_slots == 0 && s.top_names.len() == 2
     assert s.fns[1].name == "twice" && s.fns[1].arity == 1 && s.fns[1].n_slots == 1
     assert s.fns[1].start < s.fns[1].end && s.fns[1].end <= s.code.len()
     let saw_native0 = false
@@ -61,7 +61,8 @@ test "compiler rejects undefined variables and bad declarations" {
 test "compiler scope and shadowing resolve to distinct slots" {
     let src = "let x = 1\nif true {\n let x = 2\n x\n} else { 0 }\nx"
     let s = compile_script(src, [], Limits.default(), 0)?
-    assert s.fns[0].n_slots == 2
+    assert s.fns[0].n_slots == 1 && s.top_names.len() == 1
+    assert run_plain_int(src)? == 1
     let e = comp_err("if true { let y = 1 }\ny", test_natives())
     assert e.msg == "undefined variable 'y'" && e.line == 2 && e.col == 1
 }

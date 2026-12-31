@@ -115,10 +115,14 @@ true
 ## 4. Functions, `const`, closures and method chains
 
 Top-level `fn` functions are visible inside other functions and support recursion. Top-level `const` is
-folded at compile time and also visible inside all functions — use `const` for constants shared with
-functions rather than top-level `let`. Closures capture variables by value when created, so a closure body reassigning a captured variable only
-changes its own captured copy, not the outer variable (shared mutable state belongs in the host context or
-returned values). Closure bodies can be multi-line (`let n = 1; { => n }` inside another closure works).
+folded at compile time and visible inside all functions; a top-level `let` variable is also shared **live**
+with top-level `fn`s: `fn bump() { count += 1 }` updates the top-level `let count` itself on every call (and
+can be written before or after `let count`). Reading a top-level `let` before its `let` has run is a catchable
+error (`variable 'count' is used before it is set`); parameters and locals shadow it, and a `let` inside a
+block/loop/function is local rather than top-level. Closures and nested `fn`s differ: they capture variables
+**by value when created** (even a top-level `let` or a variable inside a top-level `fn`), so `let snap = { => count }`
+keeps the value `count` had when `snap` was made, while a closure body reassigning a captured variable only
+changes its own captured copy. Closure bodies can be multi-line (`let n = 1; { => n }` inside another closure works).
 
 Methods on script functions or natives (`fn f(x, y)`) pass the receiver first by value (`x.f(1)` calls
 `f(x, 1)`), while built-in mutating methods on places pass a reference. Method calls on arrays/maps/strings
