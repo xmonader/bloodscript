@@ -36,3 +36,27 @@ test "m10 own-function method calls keep their results and errors" {
     assert m9_err_is("let box = #{}\nbox.nope.count(1)", "missing key 'nope'", 2, 5)
     assert m9_err_is("let a = []\na[3].is_empty()", "index out of range", 2, 2)
 }
+
+test "m10 closures capture variables named after older built-ins" {
+    assert m9_show("let len = 2\nlet f = { => len }\nf()")? == "2"
+    for name in ["len", "keys", "values", "contains", "split", "min", "max", "format", "log", "first", "map", "filter", "sort", "type_of", "to_string"] {
+        let src = "let ${name} = 2\nlet f = { => ${name} }\nlet g = { => { x => ${name} + x } }\nfn h() { ${name} * 10 }\n[f(), g()(1), h()]"
+        assert m9_show(src)? == "[2, 3, 20]"
+        let inside = "fn outer() {\n let ${name} = 4\n fn inner() { ${name} + 1 }\n let c = { => inner() + ${name} }\n c()\n}\nouter()"
+        assert m9_show(inside)? == "9"
+        let param = "fn p(${name}) { [1].map({ x => ${name} + x }) }\np(5)"
+        assert m9_show(param)? == "[6]"
+        let looped = "let out = []\nfor ${name} in 0..2 { let c = { => ${name} }\n out.push(c()) }\nout"
+        assert m9_show(looped)? == "[0, 1]"
+    }
+}
+
+test "m10 a built-in stays the built-in where no such variable is in scope" {
+    assert m9_show("let f = { x => len(x) }\nlet len = 2\n[f([1, 2, 3]), len]")? == "[3, 2]"
+    assert m9_show("{ let len = 1 }\nlet f = { x => len(x) }\nf(\"ab\")")? == "2"
+    assert m9_show("for len in 0..1 { }\nlet f = { x => len(x) }\nf(\"ab\")")? == "2"
+    assert m9_show("try { 1 } catch (len) { }\nmatch 1 { len => 0 }\nlet f = { x => len(x) }\nf(\"ab\")")? == "2"
+    assert m9_show("let f = { x => len(x) }\nfn other() { let len = 1\n len }\n[f([1]), other()]")? == "[1, 1]"
+    assert m9_show("let max = { a, b => \"mine\" }\nlet f = { => max(1, 2) }\nf()")? == "mine"
+    assert m9_show("fn top() { let g = { x => len(x) }\n g([1, 2]) }\ntop()")? == "2"
+}

@@ -136,6 +136,9 @@ closure snapshot = 0
 - Nested `fn` declarations inside function/block bodies and closure literals `{ x => body }`, `{ a, b => ... }`,
   `{ => ... }` capture free variables **by value at closure creation**. Bodies can be single expressions
   or multi-statement blocks. Named functions themselves are first-class values (`let f = square`).
+- A variable may be named after a built-in (`let len = 2`). Closures and nested `fn`s declared where it is
+  in scope capture it like any other variable, and a call by that name calls the variable. Elsewhere the
+  name means the built-in.
 - Calling any function value (`f(1)`, `m.handler(1)`, `a[0](1)`) checks arity at run time and reports a
   script error on mismatch. Function equality compares function identity plus captured values.
 - User `fn` names may match built-in or higher-order names: the user function (or host native, or local function variable) shadows the built-in on **free calls** in its scope. Method calls `x.f(...)` keep using the built-in/HOF method for receivers that have one.

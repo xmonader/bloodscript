@@ -47,8 +47,10 @@ struct FnUnit {
     is_main: bool,
     parent_unit: u64,
     captures: Vec<str>,
-    /// Added built-in names declared as variables directly in this unit.
-    decls: Vec<str> = [],
+    /// Built-in names (as bits, see `name_bit`) that are variables where this unit is created.
+    outer: Vec<u64> = [],
+    /// The same, at the point the walk has reached inside this unit.
+    vis: Vec<u64> = [],
     module_root: bool = false,
     live_tops: bool = false,
 }
@@ -166,7 +168,7 @@ fn compute_free_names_for_unit(ui: u64, units: [FnUnit], ast: Ast, stmt_units: s
 }
 
 fn uf_is_nonlocal_global(ns: NameSets, name: str) -> bool {
-    ns.global_fns.contains(name) || ns.native_names.contains(name) || ns.const_names.contains(name) || is_builtin_name_reserved(name)
+    ns.global_fns.contains(name) || ns.native_names.contains(name) || ns.const_names.contains(name)
 }
 
 fn uf_add_name(name: str, ns: NameSets, bound: std.SecureMap<str, u64>, mut seen: std.SecureMap<str, u64>, mut order: Vec<str>) {
@@ -318,41 +320,92 @@ fn uf_expr(eid: u64, units: [FnUnit], ast: Ast, stmt_units: std.SecureMap<u64, u
     }
 }
 
-/// Added built-in names stay usable as variables, so only a declaration in an enclosing unit
-/// makes a closure capture one; otherwise a free use means the built-in.
-/// Built-in names a script may also declare itself.
+/// Built-in names a script may also declare as variables. A closure captures such a name only
+/// where a declaration of it is in scope; otherwise a free use means the built-in.
 fn is_shadowable_name(name: str) -> bool {
-    name == "PI" || is_added_name(name)
+    name == "PI" || builtin_by_name(name).is_some() || hof_by_name(name).is_some()
+}
+
+const NAME_WORDS: u64 = 4
+
+/// A small fixed set of built-in names: built-in ids below 192, then higher-order ids, then PI.
+fn name_bit(name: str) -> Option<u64> {
+    if name == "PI" { return .Some(255) }
+    if builtin_by_name(name) is .Some(bid) { return .Some(bid % 192) }
+    if hof_by_name(name) is .Some(hid) { return .Some(192 + hid % 63) }
+    .None
+}
+
+fn has_bit(set: [u64], bit: u64) -> bool {
+    bit / 64 < set.len() && ((set[bit / 64] >> (bit % 64)) & 1) == 1
+}
+
+fn set_bit(mut set: Vec<u64>, bit: u64) {
+    if set.len() < NAME_WORDS { set = Vec.filled<u64>(NAME_WORDS, 0) }
+    set[bit / 64] = set[bit / 64] | (1 << (bit % 64))
 }
 
 fn note_decl(mut units: Vec<FnUnit>, u: u64, name: str) {
-    if u < units.len() && is_shadowable_name(name) { units[u].decls.push(name.clone()) }
+    if u >= units.len() { return }
+    if name_bit(name) is .Some(bit) { set_bit(mut units[u].vis, bit) }
 }
 
-fn declared_outside(ui: u64, name: str, units: [FnUnit], init_names: [str]) -> bool {
+fn unit_vis(units: [FnUnit], u: u64) -> Vec<u64> {
+    if u < units.len() { units[u].vis.clone() } else { [] }
+}
+
+fn restore_vis(mut units: Vec<FnUnit>, u: u64, move vis: Vec<u64>) {
+    if u < units.len() { units[u].vis = move vis }
+}
+
+/// A new unit sees what its parent sees now, plus its own parameters.
+fn open_unit_scope(mut units: Vec<FnUnit>, u: u64) {
+    if u >= units.len() { return }
+    let pu = units[u].parent_unit
+    let outer: Vec<u64> = if pu < units.len() { units[pu].vis.clone() } else { [] }
+    units[u].vis = outer.clone()
+    units[u].outer = move outer
+    for i in 0..units[u].params.len() {
+        if name_bit(units[u].params[i].name) is .Some(bit) { set_bit(mut units[u].vis, bit) }
+    }
+}
+
+fn declared_outside(ui: u64, name: str, units: [FnUnit], init_names: [str], unit_top_names: [std.SecureMap<str, u64>]) -> bool {
     for i in 0..init_names.len() { if init_names[i] == name { return true } }
-    let u = if ui < units.len() { units[ui].parent_unit } else { 0 }
-    let global = ui < units.len() && units[ui].is_global
-    if global { u = 0 }
+    if ui >= units.len() { return false }
+    if name_bit(name) is .Some(bit) {
+        if has_bit(units[ui].outer.view_of(), bit) { return true }
+    }
+    // Inside a top-level function, every top-level variable is live, wherever it is declared.
+    let u = units[ui].parent_unit
     while u < units.len() {
-        for i in 0..units[u].params.len() { if units[u].params[i].name == name { return true } }
-        for i in 0..units[u].decls.len() { if units[u].decls[i] == name { return true } }
+        if ((units[u].is_global && !units[u].module_root) || units[u].live_tops) && u < unit_top_names.len() {
+            return unit_top_names[u].contains(name)
+        }
         u = units[u].parent_unit
     }
     false
 }
 
 fn walk_units_in_stmts(stmts: [u64], ast: Ast, parent_u: u64, mut units: Vec<FnUnit>, mut stmt_units: std.SecureMap<u64, u64>, mut expr_units: std.SecureMap<u64, u64>, in_root_body: bool) {
+    let mark = unit_vis(units, parent_u)
+    // Nested functions are visible to their whole block.
+    for i in 0..stmts.len() {
+        let sid = stmts[i]
+        if sid < ast.stmts.len() {
+            if ast.stmts[sid].kind is .Fn(nm, _, _, _) { note_decl(mut units, parent_u, nm) }
+        }
+    }
     for i in 0..stmts.len() {
         let sid = stmts[i]
         if sid >= ast.stmts.len() { continue }
         match ast.stmts[sid].kind {
             .Fn(nm, nspan, ps, body) => {
-                note_decl(mut units, parent_u, nm)
                 let known_u = stmt_units.get_cloned(sid)
                 if known_u is .None {
                     let is_lt = in_root_body && parent_u < units.len() && units[parent_u].module_root
                     units.push(FnUnit { name: nm.clone(), name_span: nspan, params: ps.clone(), body: body.clone(), span: ast.stmts[sid].span, is_global: false, is_closure: false, is_main: false, parent_unit: parent_u, captures: [], module_root: false, live_tops: is_lt })
+                    open_unit_scope(mut units, units.len() - 1)
                     stmt_units.insert(sid, units.len() - 1)
                 }
                 let child_u = stmt_units.get_cloned(sid) ?? parent_u
@@ -360,14 +413,16 @@ fn walk_units_in_stmts(stmts: [u64], ast: Ast, parent_u: u64, mut units: Vec<FnU
                 walk_units_in_stmts(body, ast, child_u, mut units, mut stmt_units, mut expr_units, child_root_list)
             },
             .Let(dn, init) | .Const(dn, init) => {
-                note_decl(mut units, parent_u, dn)
                 walk_units_in_expr(init, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+                note_decl(mut units, parent_u, dn)
             },
             .ForEach(k, v, e, body) => {
+                let before = unit_vis(units, parent_u)
+                walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units)
                 note_decl(mut units, parent_u, k)
                 note_decl(mut units, parent_u, v)
-                walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units)
                 walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units, false)
+                restore_vis(mut units, parent_u, move before)
             },
             .Expr(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
             .Return(e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
@@ -377,18 +432,23 @@ fn walk_units_in_stmts(stmts: [u64], ast: Ast, parent_u: u64, mut units: Vec<FnU
             .BreakLabel(_, e) => walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units),
             .Continue | .ContinueLabel(_) => (),
             .ForArr(vn, it, body) => {
-                note_decl(mut units, parent_u, vn)
+                let before = unit_vis(units, parent_u)
                 walk_units_in_expr(it, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+                note_decl(mut units, parent_u, vn)
                 walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units, false)
+                restore_vis(mut units, parent_u, move before)
             },
             .ForRange(vn, s, e, _, body) => {
-                note_decl(mut units, parent_u, vn)
+                let before = unit_vis(units, parent_u)
                 walk_units_in_expr(s, ast, parent_u, mut units, mut stmt_units, mut expr_units)
                 walk_units_in_expr(e, ast, parent_u, mut units, mut stmt_units, mut expr_units)
+                note_decl(mut units, parent_u, vn)
                 walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units, false)
+                restore_vis(mut units, parent_u, move before)
             },
         }
     }
+    restore_vis(mut units, parent_u, move mark)
 }
 
 fn walk_units_id_list(ids: [u64], ast: Ast, parent_u: u64, mut units: Vec<FnUnit>, mut stmt_units: std.SecureMap<u64, u64>, mut expr_units: std.SecureMap<u64, u64>) {
@@ -402,6 +462,7 @@ fn walk_units_in_expr(eid: u64, ast: Ast, parent_u: u64, mut units: Vec<FnUnit>,
             if !expr_units.contains(eid) {
                 units.push(FnUnit { name: "<closure>", name_span: ast.exprs[eid].span, params: cps.clone(), body: cbody.clone(), span: ast.exprs[eid].span, is_global: false, is_closure: true, is_main: false, parent_unit: parent_u, captures: [] })
                 let ui = units.len() - 1
+                open_unit_scope(mut units, ui)
                 expr_units.insert(eid, ui)
                 walk_units_in_stmts(cbody, ast, ui, mut units, mut stmt_units, mut expr_units, false)
             }
@@ -456,18 +517,22 @@ fn walk_units_in_expr(eid: u64, ast: Ast, parent_u: u64, mut units: Vec<FnUnit>,
         .Loop(body) => walk_units_in_stmts(body, ast, parent_u, mut units, mut stmt_units, mut expr_units, false),
         .Block(b) => walk_units_in_stmts(b, ast, parent_u, mut units, mut stmt_units, mut expr_units, false),
         .TryCatch(tb, cn, cb) => {
-            note_decl(mut units, parent_u, cn)
             walk_units_in_stmts(tb, ast, parent_u, mut units, mut stmt_units, mut expr_units, false)
+            let before = unit_vis(units, parent_u)
+            note_decl(mut units, parent_u, cn)
             walk_units_in_stmts(cb, ast, parent_u, mut units, mut stmt_units, mut expr_units, false)
+            restore_vis(mut units, parent_u, move before)
         },
         .Match(scr, arms) => {
             walk_units_in_expr(scr, ast, parent_u, mut units, mut stmt_units, mut expr_units)
             for i in 0..arms.len() {
+                let before = unit_vis(units, parent_u)
                 for p in 0..arms[i].patterns.len() {
                     if uf_pat_bind(arms[i].patterns[p]) is .Some(bn) { note_decl(mut units, parent_u, bn) }
                 }
                 if arms[i].guard is .Some(g) { walk_units_in_expr(g, ast, parent_u, mut units, mut stmt_units, mut expr_units) }
                 walk_units_in_stmts(arms[i].body, ast, parent_u, mut units, mut stmt_units, mut expr_units, false)
+                restore_vis(mut units, parent_u, move before)
             }
         },
         _ => (),
@@ -2311,6 +2376,7 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
                     }
                     units.push(FnUnit { name: name.clone(), name_span: nspan, params: params.clone(), body: body.clone(), span: ast.stmts[sid].span, is_global: true, is_closure: false, is_main: false, parent_unit: 18_446_744_073_709_551_615, captures: [], module_root: name.starts_with("__bs_mod_init_"), live_tops: true })
                     let ui = units.len() - 1
+                    open_unit_scope(mut units, ui)
                     stmt_units.insert(sid, ui)
                     global_fn_names.insert(name.clone(), ui)
                 },
@@ -2373,7 +2439,7 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
         let free = compute_free_names_for_unit(ui, units, ast, stmt_units, expr_units, ns)
         let caps: Vec<str> = []
         for cn in free {
-            if !is_shadowable_name(cn) || declared_outside(ui, cn, units, app.init_names) { caps.push(cn.clone()) }
+            if !is_shadowable_name(cn) || declared_outside(ui, cn, units, app.init_names, unit_top_names.view_of()) { caps.push(cn.clone()) }
         }
         if units[ui].live_tops {
             let utm = unit_top_names[ui]
