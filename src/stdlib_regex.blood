@@ -1,0 +1,216 @@
+namespace bloodscript
+
+// The `regex_*` built-ins over the engine in re_compile.blood and re_vm.blood. They run from the
+// VM rather than `run_builtin` because the engine's work budget is the script's remaining steps.
+
+/// Longest pattern, in bytes.
+pub const REGEX_MAX_PATTERN_BYTES: u64 = 4_096
+/// Largest compiled program, in instructions.
+pub const REGEX_MAX_PROG: u64 = 10_000
+/// Engine work units bought by one script step. Measured on a release build, a step spent this way
+/// takes 10 to 130 ns, about the same as a step of a plain script loop (80 to 130 ns).
+pub const REGEX_WORK_PER_STEP: u64 = 4
+
+/// Memory held while compiling, per pattern byte (characters, syntax tree, classes) and per
+/// instruction of the program.
+const REGEX_BYTES_PER_PATTERN_BYTE: u64 = 1_024
+const REGEX_BYTES_PER_INST: u64 = 96
+
+pub fn is_regex_builtin(bid: u64) -> bool {
+    bid >= B_REGEX_MATCH && bid <= B_REGEX_SPLIT
+}
+
+/// Upper bound, in bytes, of the memory compiling a pattern holds when the program may have at
+/// most `max_prog` instructions.
+pub fn re_compile_mem_bound(pattern_bytes: u64, max_prog: u64) -> u64 {
+    let parse = sat_add_u64(4_096, smul_sat(pattern_bytes, REGEX_BYTES_PER_PATTERN_BYTE))
+    sat_add_u64(parse, smul_sat(max_prog, REGEX_BYTES_PER_INST))
+}
+
+fn regex_text(v: Val, msg: str, sp: Span) -> str fails { ScriptError } {
+    if v is .Text(s) { return s.clone() }
+    fail b_err(msg, sp)
+}
+
+/// Compiles within both the fixed caps and the memory headroom, charging for the pattern before
+/// and for the program after.
+fn regex_compile(mut vm: Vm, pattern: str, headroom: u64, sp: Span) -> ReProg fails { ScriptError } {
+    if pattern.len() > REGEX_MAX_PATTERN_BYTES {
+        fail b_limit("regex pattern is longer than ${REGEX_MAX_PATTERN_BYTES} bytes", sp)
+    }
+    charge_steps(mut vm, 8 + 2 * pattern.len(), sp)?
+    let parse = re_compile_mem_bound(pattern.len(), 0)
+    need_mem(parse, headroom, sp)?
+    let fits = (headroom - parse) / REGEX_BYTES_PER_INST
+    let max_prog = min_u64(fits, REGEX_MAX_PROG)
+    let prog = match try re_compile(pattern, max_prog) {
+        .Ok(p) => p,
+        .Err(e) => {
+            if e.message == "pattern is too large" {
+                charge_steps(mut vm, max_prog / 2, sp)?
+                if max_prog < REGEX_MAX_PROG { fail b_limit("memory limit exceeded", sp) }
+                fail b_limit("regex program is larger than ${REGEX_MAX_PROG} instructions", sp)
+            }
+            fail b_err("invalid regex at character ${e.offset}: ${e.message}", sp)
+        },
+    }
+    charge_steps(mut vm, prog.insts.len() / 2, sp)?
+    prog
+}
+
+/// Work units the engine may spend: unlimited stays unlimited.
+fn regex_budget(vm: Vm) -> u64 {
+    if vm.max_steps == std.u64.MAX { return std.u64.MAX }
+    let left = if vm.max_steps > vm.steps { vm.max_steps - vm.steps } else { 0 }
+    smul_sat(left, REGEX_WORK_PER_STEP)
+}
+
+fn regex_charge_work(mut vm: Vm, work: u64, sp: Span) fails { ScriptError } {
+    charge_steps(mut vm, work / REGEX_WORK_PER_STEP + 1, sp)?
+}
+
+fn regex_out_of_steps(sp: Span) -> ScriptError {
+    b_limit("step limit exceeded", sp)
+}
+
+/// Bytes `val_mem` charges for a match map with no text and no groups.
+fn regex_match_base_mem() -> u64 {
+    let empty: Vec<Val> = []
+    let m = ScriptMap.new()
+    m.set("text", Val.Text(""))
+    m.set("start", Val.Int(0))
+    m.set("end", Val.Int(0))
+    m.set("groups", Val.Arr(move empty))
+    val_mem(Val.Obj(m))
+}
+
+/// What `val_mem` will charge for the script value of one match.
+fn regex_match_mem(text: ReText, m: ReMatch, base: u64) -> u64 {
+    let total = sat_add_u64(base, text.offs[m.end] - text.offs[m.start])
+    for g in 0..m.groups.len() {
+        total = sat_add_u64(total, 32)
+        if m.groups[g] is .Some(s) { total = sat_add_u64(total, text.offs[s.end] - text.offs[s.start]) }
+    }
+    total
+}
+
+fn regex_match_val(text: ReText, m: ReMatch) -> Val {
+    let groups: Vec<Val> = Vec.with_capacity<Val>(m.groups.len())
+    for g in 0..m.groups.len() {
+        if m.groups[g] is .Some(s) {
+            groups.push(Val.Text(re_slice(text, s.start, s.end)))
+        } else {
+            groups.push(Val.Unit)
+        }
+    }
+    let out = ScriptMap.new()
+    out.set("text", Val.Text(re_slice(text, m.start, m.end)))
+    out.set("start", Val.Int(m.start.to_i64()))
+    out.set("end", Val.Int(m.end.to_i64()))
+    out.set("groups", Val.Arr(move groups))
+    Val.Obj(out)
+}
+
+fn regex_result_check(vm: Vm, result: Val, sp: Span) fails { ScriptError } {
+    if !val_within_limits(result, vm.max_string_len, vm.max_value_depth) {
+        fail b_limit("value exceeds string or nesting limits", sp)
+    }
+}
+
+/// Steps for building match values, charged before they are built.
+fn regex_build_steps(bytes: u64, matches: u64, ngroups: u64) -> u64 {
+    sat_add_u64(bytes / 16, smul_sat(matches, 8 + ngroups))
+}
+
+pub fn run_regex_builtin(mut vm: Vm, id: u64, recv: Val, args: [Val], headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    let name = added_builtin_name(id) ?? "regex"
+    let subject = regex_text(recv, "${name} requires a string", sp)?
+    let pattern = regex_text(sb_arg(args, 0, sp)?, "regex pattern must be a string", sp)?
+    let replacement: str = if id == B_REGEX_REPLACE {
+        regex_text(sb_arg(args, 1, sp)?, "regex replacement must be a string", sp)?
+    } else {
+        ""
+    }
+    if subject.len() > vm.max_string_len || replacement.len() > vm.max_string_len {
+        fail b_limit("string length limit exceeded", sp)
+    }
+    // The popped arguments stay alive for the whole call.
+    let held = sat_add_u64(subject.len(), sat_add_u64(pattern.len(), replacement.len()))
+    need_mem(held, headroom, sp)?
+    let room = headroom - held
+    let prog = regex_compile(mut vm, pattern, room, sp)?
+    room -= min_u64(room, re_prog_mem_bound(prog))
+    charge_steps(mut vm, subject.len() / 4 + replacement.len() / 4 + 4, sp)?
+    let search = re_search_mem_bound(prog, subject.len())
+    need_mem(search, room, sp)?
+    let spare = room - search
+    let text = re_decode(subject)
+    let budget = regex_budget(vm)
+    if id == B_REGEX_MATCH || id == B_REGEX_FIND {
+        let r = re_search(prog, text, 0, budget) catch { ReBudgetError { .. } => fail regex_out_of_steps(sp) }
+        regex_charge_work(mut vm, r.work, sp)?
+        if id == B_REGEX_MATCH { return Val.Bool(r.found.is_some()) }
+        let .Some(m) = r.found else { return Val.Unit }
+        let bytes = regex_match_mem(text, m, regex_match_base_mem())
+        need_mem(bytes, spare, sp)?
+        charge_steps(mut vm, regex_build_steps(bytes, 1, prog.ngroups), sp)?
+        let out = regex_match_val(text, m)
+        regex_result_check(vm, out, sp)?
+        return out
+    }
+    if id == B_REGEX_FIND_ALL {
+        let base = regex_match_base_mem()
+        // The engine's match and its value are both alive while the result is built.
+        let per_match = sat_add_u64(base, sat_add_u64(256, smul_sat(prog.ngroups, 96)))
+        let max_matches = spare / per_match
+        let found = re_find_all_capped(prog, text, budget, max_matches) catch {
+            ReBudgetError { .. } => fail regex_out_of_steps(sp),
+            ReOutputError { .. } => fail b_limit("memory limit exceeded", sp),
+        }
+        regex_charge_work(mut vm, found.work, sp)?
+        let bytes: u64 = 64
+        for i in 0..found.matches.len() { bytes = sat_add_u64(bytes, regex_match_mem(text, found.matches[i], base)) }
+        need_mem(sat_add_u64(bytes, smul_sat(found.matches.len(), 128 + prog.ngroups * 48)), spare, sp)?
+        charge_steps(mut vm, regex_build_steps(bytes, found.matches.len(), prog.ngroups), sp)?
+        let out: Vec<Val> = Vec.with_capacity<Val>(found.matches.len())
+        for i in 0..found.matches.len() { out.push(regex_match_val(text, found.matches[i])) }
+        let result = Val.Arr(move out)
+        regex_result_check(vm, result, sp)?
+        return result
+    }
+    if id == B_REGEX_REPLACE {
+        // The parsed replacement holds up to 64 bytes a byte; the output is built in a buffer
+        // that may be twice its length.
+        let parts = smul_sat(replacement.len(), 64)
+        need_mem(parts, spare, sp)?
+        let out_room = (spare - parts) / 3
+        let max_out = min_u64(vm.max_string_len, out_room)
+        let done = re_replace_all(prog, text, replacement, budget, max_out) catch {
+            ReBudgetError { .. } => fail regex_out_of_steps(sp),
+            ReOutputError { .. } => {
+                // Work up to the limit was done, though the engine does not report how much.
+                charge_steps(mut vm, max_out / 8, sp)?
+                if max_out < vm.max_string_len { fail b_limit("memory limit exceeded", sp) }
+                fail b_limit("string length limit exceeded", sp)
+            },
+            ReReplaceError { message, offset } => fail b_err("invalid replacement at character ${offset}: ${message}", sp),
+        }
+        regex_charge_work(mut vm, done.work, sp)?
+        return Val.Text(done.text.clone())
+    }
+    // Each part is a `str` in the engine and a value in the result; their bytes are at most the text's.
+    let text_twice = smul_sat(subject.len(), 2)
+    need_mem(text_twice, spare, sp)?
+    let max_parts = (spare - text_twice) / 192
+    let cut = re_split_capped(prog, text, budget, max_parts) catch {
+        ReBudgetError { .. } => fail regex_out_of_steps(sp),
+        ReOutputError { .. } => fail b_limit("memory limit exceeded", sp),
+    }
+    regex_charge_work(mut vm, cut.work, sp)?
+    charge_steps(mut vm, cut.parts.len() * 2, sp)?
+    let out: Vec<Val> = Vec.with_capacity<Val>(cut.parts.len())
+    for i in 0..cut.parts.len() { out.push(Val.Text(cut.parts[i].clone())) }
+    let result = Val.Arr(move out)
+    regex_result_check(vm, result, sp)?
+    result
+}

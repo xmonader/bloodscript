@@ -1,0 +1,532 @@
+namespace bloodscript
+
+// Regular expressions, run side: a Pike VM. Every thread advances in step over the text and
+// each state is entered at most once per position, so one search is O(text * program) (times
+// one plus the nesting of repeats whose body can match empty). Matching is leftmost-first, as
+// a backtracking engine would answer, including "stop repeating after an empty iteration".
+// Positions are in characters.
+//
+// Work units: 1 per instruction entered or stepped, 1 per text position, 1 per capture slot
+// copied, plus the class search steps.
+
+const RE_NONE: u64 = 18446744073709551615
+
+/// The work budget ran out. Distinct from "no match".
+@derive(Copy)
+pub struct ReBudgetError {
+    budget: u64
+}
+
+/// Replacement output would exceed `max_output_bytes`.
+@derive(Copy)
+pub struct ReOutputError {
+    limit: u64
+}
+
+/// A bad replacement string. `offset` counts characters.
+pub struct ReReplaceError {
+    message: str
+    offset: u64
+}
+
+/// Text decoded once: its characters and the byte offset of each (plus the end).
+pub struct ReText {
+    src: str
+    chars: Vec<u32>
+    offs: Vec<u64>
+}
+
+@derive(Copy)
+pub struct ReSpan {
+    start: u64
+    end: u64
+}
+
+pub struct ReMatch {
+    start: u64
+    end: u64
+    /// `groups[k]` is group `k + 1`.
+    groups: Vec<Option<ReSpan>>
+    /// Work this match's search used.
+    work: u64
+}
+
+pub struct ReSearched {
+    found: Option<ReMatch>
+    work: u64
+}
+
+pub struct ReFound {
+    matches: Vec<ReMatch>
+    work: u64
+}
+
+pub struct ReReplaced {
+    text: str
+    count: u64
+    work: u64
+}
+
+pub struct ReSplitParts {
+    parts: Vec<str>
+    work: u64
+}
+
+pub fn re_decode(s: str) -> ReText {
+    let chars: Vec<u32> = []
+    let offs: Vec<u64> = []
+    let at: u64 = 0
+    for c in s.chars() {
+        let cp: u32 = c
+        chars.push(cp)
+        offs.push(at)
+        at += re_utf8_width(cp)
+    }
+    offs.push(s.len())
+    ReText { src: s.clone(), chars, offs }
+}
+
+priv fn re_utf8_width(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}
+
+/// The text between two character positions.
+pub fn re_slice(text: ReText, start: u64, end: u64) -> str {
+    if start > end || end >= text.offs.len() { return "" }
+    let a = text.offs[start]
+    let b = text.offs[end]
+    if a > b || b > text.src.len() || !text.src.is_char_boundary(a) || !text.src.is_char_boundary(b) { return "" }
+    text.src[a..b].clone()
+}
+
+/// A pending step of the epsilon closure: enter `pc`, or put a capture slot back.
+@derive(Copy)
+struct ReFrame {
+    restore: bool
+    at: u64
+    /// The slot's old value, or for a step the number of innermost repeats whose current
+    /// iteration began at this position.
+    old: u64
+}
+
+/// Threads waiting at one position, highest priority first. `caps` is `nslots` per thread.
+struct ReList {
+    pcs: Vec<u64>
+    caps: Vec<u64>
+}
+
+/// Buffers reused by all searches of one call.
+struct ReScratch {
+    /// `seen[pc * (loop_depth + 1) + k] == gen` when state `(pc, k)` was already entered
+    /// while building the current list.
+    seen: Vec<u64>
+    gen: u64
+    stack: Vec<ReFrame>
+    cur: Vec<u64>
+    best: Vec<u64>
+    clist: ReList
+    nlist: ReList
+    work: u64
+    budget: u64
+}
+
+priv fn re_charge(mut s: ReScratch, n: u64) fails { ReBudgetError } {
+    if n > s.budget - s.work { fail ReBudgetError { budget: s.budget } }
+    s.work += n
+}
+
+priv fn re_scratch(prog: ReProg, budget: u64) -> ReScratch fails { ReBudgetError } {
+    let nslots = (prog.ngroups + 1) * 2
+    let nstates = prog.insts.len() * (prog.loop_depth + 1)
+    let setup = nstates / 8 + nslots * 2 + 1
+    if setup > budget { fail ReBudgetError { budget } }
+    ReScratch {
+        seen: Vec.filled<u64>(nstates, 0),
+        gen: 0,
+        stack: [],
+        cur: Vec.filled<u64>(nslots, RE_NONE),
+        best: Vec.filled<u64>(nslots, RE_NONE),
+        clist: ReList { pcs: [], caps: [] },
+        nlist: ReList { pcs: [], caps: [] },
+        work: setup,
+        budget,
+    }
+}
+
+priv fn re_is_word(c: u32) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+}
+
+priv fn re_at_boundary(text: ReText, i: u64) -> bool {
+    let before = i > 0 && re_is_word(text.chars[i - 1])
+    let after = i < text.chars.len() && re_is_word(text.chars[i])
+    before != after
+}
+
+priv fn re_step(at: u64, k: u64) -> ReFrame { ReFrame { restore: false, at, old: k } }
+
+/// Follows every empty transition from `pc0` at position `i`, appending the threads reached to
+/// `list` in priority order. `s.cur` holds the captures and is unchanged on return.
+priv fn re_add(prog: ReProg, text: ReText, mut s: ReScratch, mut list: ReList, pc0: u64, i: u64) fails { ReBudgetError } {
+    s.stack.clear()
+    s.stack.push(re_step(pc0, 0))
+    loop {
+        let .Ok(f) = try s.stack.pop() else { break }
+        if f.restore {
+            s.cur[f.at] = f.old
+        } else {
+            let pc = f.at
+            let k = f.old
+            re_charge(mut s, 1)?
+            // A waiting thread forgets `k`: consuming a character resets it.
+            let leaf = match prog.insts[pc] {
+                .Lit(_) => true,
+                .LitFold(_) => true,
+                .Dot => true,
+                .Class { .. } => true,
+                .Match => true,
+                _ => false,
+            }
+            let state = pc * (prog.loop_depth + 1) + if leaf { 0 } else { k }
+            if s.seen[state] != s.gen {
+                s.seen[state] = s.gen
+                match prog.insts[pc] {
+                    .Jmp { to } => s.stack.push(re_step(to, k)),
+                    .Split { x, y } => {
+                        s.stack.push(re_step(y, k))
+                        s.stack.push(re_step(x, k))
+                    }
+                    .Loop { out, lazy } => {
+                        if lazy {
+                            s.stack.push(re_step(pc + 1, k + 1))
+                            s.stack.push(re_step(out, k))
+                        } else {
+                            s.stack.push(re_step(out, k))
+                            s.stack.push(re_step(pc + 1, k + 1))
+                        }
+                    }
+                    .Check { out } => {
+                        s.stack.push(if k > 0 { re_step(out, k - 1) } else { re_step(pc + 1, 0) })
+                    }
+                    .Save { slot } => {
+                        s.stack.push(ReFrame { restore: true, at: slot, old: s.cur[slot] })
+                        s.cur[slot] = i
+                        s.stack.push(re_step(pc + 1, k))
+                    }
+                    .Bol => {
+                        if i == 0 { s.stack.push(re_step(pc + 1, k)) }
+                    }
+                    .Eol => {
+                        if i == text.chars.len() { s.stack.push(re_step(pc + 1, k)) }
+                    }
+                    .WordB => {
+                        if re_at_boundary(text, i) { s.stack.push(re_step(pc + 1, k)) }
+                    }
+                    .NotWordB => {
+                        if !re_at_boundary(text, i) { s.stack.push(re_step(pc + 1, k)) }
+                    }
+                    _ => {
+                        re_charge(mut s, s.cur.len())?
+                        list.pcs.push(pc)
+                        for n in 0..s.cur.len() { list.caps.push(s.cur[n]) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn re_class_has(prog: ReProg, mut s: ReScratch, idx: u64, c: u32) -> bool fails { ReBudgetError } {
+    let cl = prog.classes[idx]
+    let lo = cl.start
+    let hi = cl.start + cl.len
+    let inside = false
+    while lo < hi {
+        re_charge(mut s, 1)?
+        let mid = lo + (hi - lo) / 2
+        let r = prog.ranges[mid]
+        if c < r.lo {
+            hi = mid
+        } else if c > r.hi {
+            lo = mid + 1
+        } else {
+            inside = true
+            break
+        }
+    }
+    inside != cl.neg
+}
+
+/// Leftmost-first search from `start`. With `no_empty`, an empty match at `start` is not
+/// accepted (used after an empty match). Leaves the captures in `s.best`.
+priv fn re_exec(prog: ReProg, text: ReText, mut s: ReScratch, start: u64, no_empty: bool) -> bool fails { ReBudgetError } {
+    let n = text.chars.len()
+    if start > n { return false }
+    let nslots = s.cur.len()
+    let matched = false
+    s.clist.pcs.clear()
+    s.clist.caps.clear()
+    s.gen += 1
+    let i = start
+    loop {
+        re_charge(mut s, 1)?
+        if !matched {
+            // A thread starting here ranks below every thread already running.
+            re_charge(mut s, nslots)?
+            for k in 0..nslots { s.cur[k] = RE_NONE }
+            let list = std.mem.replace(mut s.clist, ReList { pcs: [], caps: [] })
+            re_add(prog, text, mut s, mut list, 0, i)?
+            s.clist = list
+        } else if s.clist.pcs.len() == 0 {
+            break
+        }
+        s.nlist.pcs.clear()
+        s.nlist.caps.clear()
+        s.gen += 1
+        let list = std.mem.replace(mut s.clist, ReList { pcs: [], caps: [] })
+        let next = std.mem.replace(mut s.nlist, ReList { pcs: [], caps: [] })
+        for t in 0..list.pcs.len() {
+            re_charge(mut s, 1)?
+            let pc = list.pcs[t]
+            let base = t * nslots
+            let take = false
+            match prog.insts[pc] {
+                .Match => {
+                    if !(no_empty && i == start && list.caps[base] == start) {
+                        re_charge(mut s, nslots)?
+                        for k in 0..nslots { s.best[k] = list.caps[base + k] }
+                        matched = true
+                        // Lower-priority threads can no longer win.
+                        break
+                    }
+                }
+                .Lit(c) => take = i < n && text.chars[i] == c,
+                .LitFold(c) => take = i < n && (text.chars[i] | 32) == c,
+                .Dot => take = i < n && text.chars[i] != 10,
+                .Class { idx } => {
+                    if i < n { take = re_class_has(prog, mut s, idx, text.chars[i])? }
+                }
+                _ => {}
+            }
+            if take {
+                re_charge(mut s, nslots)?
+                for k in 0..nslots { s.cur[k] = list.caps[base + k] }
+                re_add(prog, text, mut s, mut next, pc + 1, i + 1)?
+            }
+        }
+        s.clist = next
+        s.nlist = list
+        if i >= n { break }
+        i += 1
+    }
+    matched
+}
+
+priv fn re_result(mut s: ReScratch, before: u64) -> ReMatch fails { ReBudgetError } {
+    re_charge(mut s, s.best.len())?
+    let groups = Vec.with_capacity<Option<ReSpan>>(s.best.len() / 2 - 1)
+    for g in 1..s.best.len() / 2 {
+        let a = s.best[g * 2]
+        let b = s.best[g * 2 + 1]
+        if a == RE_NONE || b == RE_NONE || a > b {
+            groups.push(.None)
+        } else {
+            groups.push(.Some(ReSpan { start: a, end: b }))
+        }
+    }
+    ReMatch { start: s.best[0], end: s.best[1], groups, work: s.work - before }
+}
+
+/// The leftmost match starting at or after character `start`. `^`, `$` and `\b` look at the
+/// whole text. `budget` bounds the work units.
+pub fn re_search(prog: ReProg, text: ReText, start: u64, budget: u64) -> ReSearched fails { ReBudgetError } {
+    let s = re_scratch(prog, budget)?
+    if !re_exec(prog, text, mut s, start, false)? {
+        return ReSearched { found: .None, work: s.work }
+    }
+    let m = re_result(mut s, 0)?
+    ReSearched { found: .Some(m), work: s.work }
+}
+
+/// All non-overlapping matches, under one shared budget. After an empty match at `p` the next
+/// one is non-empty or starts later.
+pub fn re_find_all(prog: ReProg, text: ReText, budget: u64) -> ReFound fails { ReBudgetError } {
+    re_find_all_capped(prog, text, budget, RE_NONE) catch {
+        ReBudgetError { budget: b } => fail ReBudgetError { budget: b },
+        ReOutputError { .. } => ReFound { matches: [], work: budget },
+    }
+}
+
+/// As `re_find_all`, but fails with `ReOutputError` rather than hold more than `max_matches`.
+pub fn re_find_all_capped(prog: ReProg, text: ReText, budget: u64, max_matches: u64) -> ReFound fails { ReBudgetError, ReOutputError } {
+    let s = re_scratch(prog, budget)?
+    let matches: Vec<ReMatch> = []
+    let pos: u64 = 0
+    let no_empty = false
+    loop {
+        let before = s.work
+        if !re_exec(prog, text, mut s, pos, no_empty)? { break }
+        let m = re_result(mut s, before)?
+        pos = m.end
+        no_empty = m.start == m.end
+        if matches.len() >= max_matches { fail ReOutputError { limit: max_matches } }
+        matches.push(move m)
+    }
+    ReFound { matches, work: s.work }
+}
+
+/// A piece of a replacement: literal text, or a group number.
+struct RePart {
+    lit: str
+    group: Option<u64>
+}
+
+priv fn re_parse_replacement(replacement: str, ngroups: u64) -> Vec<RePart> fails { ReReplaceError } {
+    let parts: Vec<RePart> = []
+    let lit = ""
+    let dollar = false
+    let at: u64 = 0
+    for c in replacement.chars() {
+        if dollar {
+            dollar = false
+            if c == '$' {
+                lit.push("$")
+            } else if c >= '0' && c <= '9' {
+                let g = (c - '0').to_u64()
+                if g > ngroups { fail ReReplaceError { message: "no such group in replacement", offset: at - 1 } }
+                if lit.len() > 0 { parts.push(RePart { lit: std.mem.replace(mut lit, ""), group: .None }) }
+                parts.push(RePart { lit: "", group: .Some(g) })
+            } else {
+                fail ReReplaceError { message: "$ must be followed by a digit or $", offset: at - 1 }
+            }
+        } else if c == '$' {
+            dollar = true
+        } else {
+            std.text.push_char(mut lit, c)
+        }
+        at += 1
+    }
+    if dollar { fail ReReplaceError { message: "$ must be followed by a digit or $", offset: at - 1 } }
+    if lit.len() > 0 { parts.push(RePart { lit, group: .None }) }
+    parts
+}
+
+priv fn re_emit_piece(mut s: ReScratch, mut out: str, piece: str, limit: u64) fails { ReBudgetError, ReOutputError } {
+    if piece.len() > limit - out.len() { fail ReOutputError { limit } }
+    re_charge(mut s, 1 + piece.len() / 8)?
+    out.push(piece)
+}
+
+priv fn re_emit_range(mut s: ReScratch, mut out: str, text: ReText, start: u64, end: u64, limit: u64) fails { ReBudgetError, ReOutputError } {
+    if start >= end { return }
+    let a = text.offs[start]
+    let b = text.offs[end]
+    // Checked before the copy is made.
+    if b - a > limit - out.len() { fail ReOutputError { limit } }
+    re_charge(mut s, 1 + (b - a) / 8)?
+    out.push(text.src[a..b])
+}
+
+/// Replaces every match. `$0`..`$9` insert a group (empty if unset) and `$$` a dollar.
+pub fn re_replace_all(prog: ReProg, text: ReText, replacement: str, budget: u64, max_output_bytes: u64) -> ReReplaced fails { ReBudgetError, ReOutputError, ReReplaceError } {
+    if replacement.len() / 8 > budget { fail ReBudgetError { budget } }
+    let parts = re_parse_replacement(replacement, prog.ngroups)?
+    let s = re_scratch(prog, budget)?
+    re_charge(mut s, replacement.len() / 8)?
+    let out = ""
+    let count: u64 = 0
+    let pos: u64 = 0
+    let copied: u64 = 0
+    let no_empty = false
+    loop {
+        if !re_exec(prog, text, mut s, pos, no_empty)? { break }
+        let start = s.best[0]
+        let end = s.best[1]
+        re_emit_range(mut s, mut out, text, copied, start, max_output_bytes)?
+        for k in 0..parts.len() {
+            re_charge(mut s, 1)?
+            if parts[k].group is .Some(g) {
+                let a = s.best[g * 2]
+                let b = s.best[g * 2 + 1]
+                if a != RE_NONE && b != RE_NONE {
+                    re_emit_range(mut s, mut out, text, a, b, max_output_bytes)?
+                }
+            } else {
+                re_emit_piece(mut s, mut out, parts[k].lit, max_output_bytes)?
+            }
+        }
+        count += 1
+        copied = end
+        pos = end
+        no_empty = start == end
+    }
+    re_emit_range(mut s, mut out, text, copied, text.chars.len(), max_output_bytes)?
+    ReReplaced { text: out, count, work: s.work }
+}
+
+/// The text between matches: always one more part than there are matches. Groups are not
+/// included.
+pub fn re_split(prog: ReProg, text: ReText, budget: u64) -> ReSplitParts fails { ReBudgetError } {
+    re_split_capped(prog, text, budget, RE_NONE) catch {
+        ReBudgetError { budget: b } => fail ReBudgetError { budget: b },
+        ReOutputError { .. } => ReSplitParts { parts: [], work: budget },
+    }
+}
+
+/// As `re_split`, but fails with `ReOutputError` rather than hold more than `max_parts`.
+pub fn re_split_capped(prog: ReProg, text: ReText, budget: u64, max_parts: u64) -> ReSplitParts fails { ReBudgetError, ReOutputError } {
+    let s = re_scratch(prog, budget)?
+    let parts: Vec<str> = []
+    let pos: u64 = 0
+    let copied: u64 = 0
+    let no_empty = false
+    loop {
+        if !re_exec(prog, text, mut s, pos, no_empty)? { break }
+        let start = s.best[0]
+        let end = s.best[1]
+        re_charge(mut s, 1 + (text.offs[start] - text.offs[copied]) / 8)?
+        if parts.len() + 1 >= max_parts { fail ReOutputError { limit: max_parts } }
+        parts.push(re_slice(text, copied, start))
+        copied = end
+        pos = end
+        no_empty = start == end
+    }
+    re_charge(mut s, 1 + (text.src.len() - text.offs[copied]) / 8)?
+    parts.push(re_slice(text, copied, text.chars.len()))
+    ReSplitParts { parts, work: s.work }
+}
+
+priv fn re_bound_add(a: u64, b: u64) -> u64 { if a > RE_NONE - b { RE_NONE } else { a + b } }
+
+priv fn re_bound_mul(a: u64, b: u64) -> u64 {
+    if a != 0 && b > RE_NONE / a { RE_NONE } else { a * b }
+}
+
+/// Upper bound, in bytes, of the memory `re_decode` holds for a text of `text_bytes`.
+pub fn re_text_mem_bound(text_bytes: u64) -> u64 {
+    re_bound_add(256, re_bound_mul(text_bytes, 1 + 8 + 16))
+}
+
+/// Upper bound, in bytes, of the memory one `re_search` uses, including its result and the
+/// decoded text.
+pub fn re_search_mem_bound(prog: ReProg, text_bytes: u64) -> u64 {
+    let ninst = prog.insts.len()
+    let nslots = (prog.ngroups + 1) * 2
+    // seen (8 bytes a state), and the closure stack (24-byte frames, at most two per state).
+    let nstates = re_bound_mul(ninst + 2, prog.loop_depth + 1)
+    let fixed = re_bound_add(1024, re_bound_mul(nstates, 8 + 24 * 4))
+    // Two thread lists; capacity can be twice the length.
+    let per_thread = re_bound_mul(nslots + 1, 8 * 2)
+    let lists = re_bound_mul(re_bound_mul(prog.nleaf + 1, per_thread), 2)
+    let slots = re_bound_mul(nslots, 64)
+    re_bound_add(re_bound_add(fixed, lists), re_bound_add(slots, re_text_mem_bound(text_bytes)))
+}
+
+/// As `re_search_mem_bound`, plus every match `re_find_all` can return; `re_split` fits in
+/// this too. For `re_replace_all` add twice `max_output_bytes` and 64 bytes for every byte of
+/// the replacement.
+pub fn re_find_all_mem_bound(prog: ReProg, text_bytes: u64) -> u64 {
+    let per_match = re_bound_add(256, re_bound_mul(prog.ngroups, 64))
+    let all = re_bound_mul(re_bound_add(text_bytes, 1), per_match)
+    re_bound_add(re_search_mem_bound(prog, text_bytes), all)
+}

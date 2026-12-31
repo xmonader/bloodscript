@@ -76,6 +76,11 @@ pub const B_SKIP: u64 = 91
 pub const B_CHUNKS: u64 = 92
 pub const B_IS_EMPTY: u64 = 93
 pub const B_ASSERT: u64 = 94
+pub const B_REGEX_MATCH: u64 = 95
+pub const B_REGEX_FIND: u64 = 96
+pub const B_REGEX_FIND_ALL: u64 = 97
+pub const B_REGEX_REPLACE: u64 = 98
+pub const B_REGEX_SPLIT: u64 = 99
 
 /// The name of a built-in that existing scripts may already use for their own things, else `.None`.
 pub fn added_builtin_name(bid: u64) -> Option<str> {
@@ -107,6 +112,11 @@ pub fn added_builtin_name(bid: u64) -> Option<str> {
     if bid == B_CHUNKS { return .Some("chunks") }
     if bid == B_IS_EMPTY { return .Some("is_empty") }
     if bid == B_ASSERT { return .Some("assert") }
+    if bid == B_REGEX_MATCH { return .Some("regex_match") }
+    if bid == B_REGEX_FIND { return .Some("regex_find") }
+    if bid == B_REGEX_FIND_ALL { return .Some("regex_find_all") }
+    if bid == B_REGEX_REPLACE { return .Some("regex_replace") }
+    if bid == B_REGEX_SPLIT { return .Some("regex_split") }
     .None
 }
 
@@ -220,6 +230,11 @@ pub fn stdlib_builtin_by_name(name: str) -> Option<u64> {
     if name == "chunks" { return .Some(B_CHUNKS) }
     if name == "is_empty" { return .Some(B_IS_EMPTY) }
     if name == "assert" { return .Some(B_ASSERT) }
+    if name == "regex_match" { return .Some(B_REGEX_MATCH) }
+    if name == "regex_find" { return .Some(B_REGEX_FIND) }
+    if name == "regex_find_all" { return .Some(B_REGEX_FIND_ALL) }
+    if name == "regex_replace" { return .Some(B_REGEX_REPLACE) }
+    if name == "regex_split" { return .Some(B_REGEX_SPLIT) }
     .None
 }
 
@@ -231,7 +246,7 @@ pub fn stdlib_args_ok(bid: u64, total: u64) -> bool {
 }
 
 pub fn stdlib_want_total(bid: u64) -> u64 {
-    if bid == B_REPLACE || bid == B_CLAMP { return 3 }
+    if bid == B_REPLACE || bid == B_CLAMP || bid == B_REGEX_REPLACE { return 3 }
     if bid == B_TRIM || bid == B_UPPER || bid == B_LOWER || bid == B_CHARS || bid == B_LINES ||
         bid == B_PARSE_INT || bid == B_PARSE_FLOAT || bid == B_REVERSE || bid == B_ENUMERATE ||
         bid == B_FLATTEN || bid == B_UNIQUE || bid == B_SUM || bid == B_FIRST || bid == B_LAST ||

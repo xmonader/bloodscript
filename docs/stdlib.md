@@ -272,6 +272,55 @@ caught json error
 }
 ```
 
+## Regular expressions
+
+Each works as a call or a method on the text: `regex_match(s, pat)` or `s.regex_match(pat)`. Positions
+(`start`, `end`) count characters.
+
+| Built-in | Result |
+|---|---|
+| `regex_match(s, pat)` | `true` if `pat` matches anywhere in `s` (anchor with `^` and `$` for the whole text). |
+| `regex_find(s, pat)` | The first match as `#{text, start, end, groups}`, or `()`. `groups` has one item per capture group: a string, or `()` for a group that took no part. |
+| `regex_find_all(s, pat)` | Array of all non-overlapping matches, in order. |
+| `regex_replace(s, pat, rep)` | `s` with every match replaced. In `rep`, `$0` is the match, `$1`..`$9` a group (empty if unset) and `$$` a dollar sign. |
+| `regex_split(s, pat)` | The text between matches: one more string than there are matches. Groups are not included. |
+
+Syntax: literals, `.` (any but newline), `[...]` and `[^...]`, `\d \w \s \D \W \S` and `\b \B` (ASCII), `^ $`
+(start and end of the text), `|`, `(...)`, `(?:...)`, `* + ? {n} {n,} {n,m}` (add `?` for lazy), escaped
+punctuation, `\n \t \r`, and a leading `(?i)` (ASCII case-insensitive). Backreferences, lookaround, named
+groups and POSIX classes are not supported.
+
+A backslash in a script string is written twice (`"\\d+"`), and so is a dollar sign (`"$$"`), since `\`
+and `$` mean something in string literals. A replacement that must produce a dollar sign therefore reads
+`"$$$$"` in source.
+
+Limits: the pattern is at most 4,096 bytes and compiles to at most 10,000 instructions, with at most 64
+groups nested at most 64 deep and repeat counts up to 100,000. Exceeding the first two, or the step, memory
+or string limits, ends the script and cannot be caught. A malformed pattern is a catchable error at the
+call, `invalid regex at character N: MESSAGE`; a malformed replacement is
+`invalid replacement at character N: MESSAGE`. See [security.md](security.md) for how matching is charged.
+
+```bs
+let line = "2024-03-01 WARN disk=91% (sda1)"
+let m = line.regex_find("disk=(\\d+)%")
+print(m.text, m.groups[0], m.start)
+for w in "a1, b22".regex_find_all("[a-z](\\d+)") { print(w.groups[0]) }
+print("x  y   z".regex_replace("\\s+", " "))
+print("cost: 5".regex_replace("\\d+", "$$$$$$0"))
+print("k=v; a=b".regex_split("\\s*;\\s*"))
+print(try { "a".regex_match("(a") } catch (e) { e.message })
+```
+
+```out
+disk=91% 91 16
+1
+22
+x y z
+cost: $5
+["k=v", "a=b"]
+invalid regex at character 0: missing )
+```
+
 ## CLI host natives (only in the `bloodscript` CLI or a host that registers them)
 
 These functions are **not** part of the pure library's built-ins. The `bloodscript` CLI registers them

@@ -1,0 +1,618 @@
+namespace bloodscript
+
+// Regular expressions, compile side: pattern text to a program for the Pike VM in re_vm.blood.
+//
+// Syntax: literals, `.` (any but newline), `[..]` `[^..]`, `\d \w \s \D \W \S` (ASCII only),
+// `\b \B` (ASCII word boundary), `^ $` (start and end of the whole text), `|`, `( )`, `(?: )`,
+// `* + ? {n} {n,} {n,m}` each optionally lazy with `?`, escaped ASCII punctuation, `\n \t \r`,
+// and a leading `(?i)` for ASCII case-insensitive matching. Everything else is an error.
+
+/// Most capture groups a pattern may have.
+pub const RE_MAX_GROUPS: u64 = 64
+/// Deepest nesting of groups.
+pub const RE_MAX_DEPTH: u64 = 64
+/// Largest number accepted in `{n,m}`.
+pub const RE_MAX_REPEAT: u64 = 100000
+/// Longest pattern, in characters.
+pub const RE_MAX_PATTERN: u64 = 100000
+/// Ceiling on the program size, whatever `max_prog` says.
+pub const RE_MAX_PROG: u64 = 1000000
+
+const RE_INF: u64 = 18446744073709551615
+
+/// A compile error. `offset` counts characters from the start of the pattern.
+pub struct ReSyntaxError {
+    message: str
+    offset: u64
+}
+
+/// One VM instruction. `Split` tries `x` before `y`.
+@derive(Copy)
+pub enum ReInst {
+    Lit(u32)
+    LitFold(u32)
+    Dot
+    Class { idx: u64 }
+    Split { x: u64, y: u64 }
+    Jmp { to: u64 }
+    Save { slot: u64 }
+    /// Starts an optional iteration of a repeat whose body can match empty: the body is
+    /// the next instruction, `out` skips it. `lazy` prefers `out`.
+    Loop { out: u64, lazy: bool }
+    /// Ends such an iteration: to `out` if it consumed nothing, else on to the next one.
+    Check { out: u64 }
+    Bol
+    Eol
+    WordB
+    NotWordB
+    Match
+}
+
+@derive(Copy)
+pub struct ReRange {
+    lo: u32
+    hi: u32
+}
+
+/// A character class: `len` sorted, disjoint ranges from `start`.
+@derive(Copy)
+pub struct ReClass {
+    start: u64
+    len: u64
+    neg: bool
+}
+
+pub struct ReProg {
+    insts: Vec<ReInst>
+    classes: Vec<ReClass>
+    ranges: Vec<ReRange>
+    /// Capture groups, not counting the whole match.
+    ngroups: u64
+    /// Instructions a thread can wait on (character tests and `Match`).
+    nleaf: u64
+    /// Deepest nesting of repeats whose body can match empty.
+    loop_depth: u64
+}
+
+enum ReNodeKind {
+    Leaf { inst: ReInst }
+    Concat { kids: Vec<u64> }
+    Alt { kids: Vec<u64> }
+    Group { idx: u64, child: u64 }
+    Repeat { child: u64, min: u64, max: u64, lazy: bool }
+}
+
+struct ReNode {
+    kind: ReNodeKind
+    /// Instructions this node emits.
+    size: u64
+    nullable: bool
+    loop_depth: u64
+}
+
+struct ReParser {
+    pat: Vec<u32>
+    pos: u64
+    depth: u64
+    max_prog: u64
+    fold: bool
+    nodes: Vec<ReNode>
+    classes: Vec<ReClass>
+    ranges: Vec<ReRange>
+    ngroups: u64
+}
+
+priv fn re_err(message: str, offset: u64) -> ReSyntaxError {
+    ReSyntaxError { message: message.clone(), offset }
+}
+
+priv fn re_add_sat(a: u64, b: u64) -> u64 { if a > RE_INF - b { RE_INF } else { a + b } }
+
+priv fn re_mul_sat(a: u64, b: u64) -> u64 {
+    if a != 0 && b > RE_INF / a { RE_INF } else { a * b }
+}
+
+priv fn re_peek(p: ReParser, ahead: u64) -> u32 {
+    let at = p.pos + ahead
+    if at < p.pat.len() { p.pat[at] } else { 0 }
+}
+
+priv fn re_more(p: ReParser) -> bool { p.pos < p.pat.len() }
+
+priv fn re_loop_depth(nodes: Vec<ReNode>, kind: ReNodeKind) -> u64 {
+    let d: u64 = 0
+    match kind {
+        .Leaf { .. } => {}
+        .Concat { kids } => {
+            for k in kids { if nodes[k].loop_depth > d { d = nodes[k].loop_depth } }
+        }
+        .Alt { kids } => {
+            for k in kids { if nodes[k].loop_depth > d { d = nodes[k].loop_depth } }
+        }
+        .Group { child, .. } => d = nodes[child].loop_depth,
+        .Repeat { child, min, max, .. } => {
+            d = nodes[child].loop_depth
+            if nodes[child].size > 0 && nodes[child].nullable && max > min { d += 1 }
+        }
+    }
+    d
+}
+
+priv fn re_node(mut p: ReParser, move kind: ReNodeKind, size: u64, nullable: bool, offset: u64) -> u64 fails { ReSyntaxError } {
+    // Two slots for the whole match plus `Match`.
+    if re_add_sat(size, 3) > p.max_prog { fail re_err("pattern is too large", offset) }
+    let loop_depth = re_loop_depth(p.nodes, kind)
+    p.nodes.push(ReNode { kind, size, nullable, loop_depth })
+    p.nodes.len() - 1
+}
+
+priv fn re_leaf(mut p: ReParser, inst: ReInst, offset: u64) -> u64 fails { ReSyntaxError } {
+    let nullable = match inst {
+        .Bol => true,
+        .Eol => true,
+        .WordB => true,
+        .NotWordB => true,
+        _ => false,
+    }
+    re_node(mut p, ReNodeKind.Leaf { inst }, 1, nullable, offset)?
+}
+
+priv fn re_parse_alt(mut p: ReParser) -> u64 fails { ReSyntaxError } {
+    let start = p.pos
+    let first = re_parse_seq(mut p)?
+    if !(re_more(p) && re_peek(p, 0) == '|') { return first }
+    let kids: Vec<u64> = [first]
+    let size = p.nodes[first].size
+    let nullable = p.nodes[first].nullable
+    while re_more(p) && re_peek(p, 0) == '|' {
+        let bar = p.pos
+        p.pos += 1
+        let k = re_parse_seq(mut p)?
+        size = re_add_sat(size, re_add_sat(p.nodes[k].size, 2))
+        if re_add_sat(size, 3) > p.max_prog { fail re_err("pattern is too large", bar) }
+        nullable = nullable || p.nodes[k].nullable
+        kids.push(k)
+    }
+    re_node(mut p, ReNodeKind.Alt { kids }, size, nullable, start)?
+}
+
+priv fn re_parse_seq(mut p: ReParser) -> u64 fails { ReSyntaxError } {
+    let start = p.pos
+    let kids: Vec<u64> = []
+    let size: u64 = 0
+    let nullable = true
+    while re_more(p) && re_peek(p, 0) != '|' && re_peek(p, 0) != ')' {
+        let at = p.pos
+        let k = re_parse_piece(mut p)?
+        size = re_add_sat(size, p.nodes[k].size)
+        if re_add_sat(size, 3) > p.max_prog { fail re_err("pattern is too large", at) }
+        nullable = nullable && p.nodes[k].nullable
+        // Items that emit nothing are dropped, so copying a repeat costs its size and no
+        // more however many of them the pattern holds.
+        if p.nodes[k].size > 0 { kids.push(k) }
+    }
+    re_node(mut p, ReNodeKind.Concat { kids }, size, nullable, start)?
+}
+
+priv fn re_is_quant_start(c: u32) -> bool { c == '*' || c == '+' || c == '?' || c == '{' }
+
+/// Reads digits of a `{..}` bound; `.None` when there are none.
+priv fn re_parse_count(mut p: ReParser, brace: u64) -> Option<u64> fails { ReSyntaxError } {
+    let n: u64 = 0
+    let any = false
+    while re_more(p) && re_peek(p, 0) >= '0' && re_peek(p, 0) <= '9' {
+        n = n * 10 + (re_peek(p, 0) - '0').to_u64()
+        if n > RE_MAX_REPEAT { fail re_err("repeat count is too large", brace) }
+        any = true
+        p.pos += 1
+    }
+    if any { .Some(n) } else { .None }
+}
+
+priv fn re_parse_piece(mut p: ReParser) -> u64 fails { ReSyntaxError } {
+    let at = p.pos
+    let c = re_peek(p, 0)
+    if re_is_quant_start(c) { fail re_err("nothing to repeat", at) }
+    let atom = re_parse_atom(mut p)?
+    if !(re_more(p) && re_is_quant_start(re_peek(p, 0))) { return atom }
+    let qat = p.pos
+    let q = re_peek(p, 0)
+    let is_assert = match p.nodes[atom].kind {
+        .Leaf { inst } => match inst {
+            .Bol => true,
+            .Eol => true,
+            .WordB => true,
+            .NotWordB => true,
+            _ => false,
+        },
+        _ => false,
+    }
+    if is_assert { fail re_err("nothing to repeat", qat) }
+    p.pos += 1
+    let min: u64 = 0
+    let max: u64 = RE_INF
+    if q == '+' {
+        min = 1
+    } else if q == '?' {
+        max = 1
+    } else if q == '{' {
+        let lo = re_parse_count(mut p, qat)?
+        let .Some(lo_n) = lo else { fail re_err("malformed repeat (write \\{ for a literal brace)", qat) }
+        min = lo_n
+        max = lo_n
+        if re_more(p) && re_peek(p, 0) == ',' {
+            p.pos += 1
+            max = re_parse_count(mut p, qat)? ?? RE_INF
+        }
+        if !(re_more(p) && re_peek(p, 0) == '}') {
+            fail re_err("malformed repeat (write \\{ for a literal brace)", qat)
+        }
+        p.pos += 1
+        if max < min { fail re_err("repeat bounds are reversed", qat) }
+    }
+    let lazy = false
+    if re_more(p) && re_peek(p, 0) == '?' {
+        lazy = true
+        p.pos += 1
+    }
+    if re_more(p) && re_is_quant_start(re_peek(p, 0)) { fail re_err("multiple repeat", p.pos) }
+    let c_size = p.nodes[atom].size
+    let c_null = p.nodes[atom].nullable
+    // The size is known before anything is expanded.
+    let size: u64 = if c_size == 0 {
+        0
+    } else if c_null {
+        // `min` plain copies, then optional iterations that stop after an empty one.
+        let fixed = re_mul_sat(min, c_size)
+        if max == RE_INF {
+            re_add_sat(fixed, re_add_sat(c_size, 3))
+        } else {
+            re_add_sat(fixed, re_mul_sat(max - min, re_add_sat(c_size, 2)))
+        }
+    } else if max == RE_INF {
+        if min == 0 { re_add_sat(c_size, 2) } else { re_add_sat(re_mul_sat(min, c_size), 1) }
+    } else {
+        re_add_sat(re_mul_sat(min, c_size), re_mul_sat(max - min, re_add_sat(c_size, 1)))
+    }
+    let kind = ReNodeKind.Repeat { child: atom, min, max, lazy }
+    re_node(mut p, kind, size, min == 0 || c_null, qat)?
+}
+
+priv fn re_is_punct(c: u32) -> bool {
+    (c >= ' ' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') || (c >= '{' && c <= '~')
+}
+
+priv fn re_is_alpha(c: u32) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') }
+
+/// The literal an escape stands for, if it is one.
+priv fn re_escape_char(c: u32) -> Option<u32> {
+    if c == 'n' { return .Some(10) }
+    if c == 't' { return .Some(9) }
+    if c == 'r' { return .Some(13) }
+    if re_is_punct(c) { return .Some(c) }
+    .None
+}
+
+priv fn re_is_shorthand(c: u32) -> bool {
+    c == 'd' || c == 'w' || c == 's' || c == 'D' || c == 'W' || c == 'S'
+}
+
+/// Appends the ranges of `\d \w \s` or their complements.
+priv fn re_shorthand(c: u32, mut out: Vec<ReRange>) {
+    let base: Vec<ReRange> = []
+    if c == 'd' || c == 'D' {
+        base.push(ReRange { lo: '0', hi: '9' })
+    } else if c == 'w' || c == 'W' {
+        base.push(ReRange { lo: '0', hi: '9' })
+        base.push(ReRange { lo: 'A', hi: 'Z' })
+        base.push(ReRange { lo: '_', hi: '_' })
+        base.push(ReRange { lo: 'a', hi: 'z' })
+    } else {
+        base.push(ReRange { lo: 9, hi: 13 })
+        base.push(ReRange { lo: ' ', hi: ' ' })
+    }
+    if c == 'd' || c == 'w' || c == 's' {
+        for r in base { out.push(r) }
+        return
+    }
+    let next: u32 = 0
+    for r in base {
+        if r.lo > next { out.push(ReRange { lo: next, hi: r.lo - 1 }) }
+        next = r.hi + 1
+    }
+    out.push(ReRange { lo: next, hi: 0x10FFFF })
+}
+
+/// Adds the other-case twin of every ASCII letter covered.
+priv fn re_fold_ranges(mut rs: Vec<ReRange>) {
+    let n = rs.len()
+    for i in 0..n {
+        let r = rs[i]
+        let lo = if r.lo > 'a' { r.lo } else { 'a' }
+        let hi = if r.hi < 'z' { r.hi } else { 'z' }
+        if lo <= hi { rs.push(ReRange { lo: lo - 32, hi: hi - 32 }) }
+        let ulo = if r.lo > 'A' { r.lo } else { 'A' }
+        let uhi = if r.hi < 'Z' { r.hi } else { 'Z' }
+        if ulo <= uhi { rs.push(ReRange { lo: ulo + 32, hi: uhi + 32 }) }
+    }
+}
+
+/// Sorts and merges `rs` into the program's range table and emits a class leaf.
+priv fn re_class_leaf(mut p: ReParser, move rs: Vec<ReRange>, neg: bool, offset: u64) -> u64 fails { ReSyntaxError } {
+    if p.fold { re_fold_ranges(mut rs) }
+    rs.sort_by { a, b =>
+        if a.lo < b.lo { Ordering.Less } else if a.lo > b.lo { Ordering.Greater } else { Ordering.Equal }
+    }
+    let start = p.ranges.len()
+    for r in rs {
+        let n = p.ranges.len()
+        if n > start && r.lo <= p.ranges[n - 1].hi + 1 {
+            if r.hi > p.ranges[n - 1].hi { p.ranges[n - 1].hi = r.hi }
+        } else {
+            p.ranges.push(r)
+        }
+    }
+    p.classes.push(ReClass { start, len: p.ranges.len() - start, neg })
+    re_leaf(mut p, ReInst.Class { idx: p.classes.len() - 1 }, offset)?
+}
+
+/// One member of a class: a literal (`.Some`) or a shorthand set appended to `rs`.
+priv fn re_class_item(mut p: ReParser, mut rs: Vec<ReRange>, open: u64) -> Option<u32> fails { ReSyntaxError } {
+    let at = p.pos
+    let c = re_peek(p, 0)
+    if c == '[' && re_peek(p, 1) == ':' { fail re_err("POSIX classes are not supported", at) }
+    p.pos += 1
+    if c != '\\' { return .Some(c) }
+    if !re_more(p) { fail re_err("unterminated character class", open) }
+    let e = re_peek(p, 0)
+    p.pos += 1
+    if re_is_shorthand(e) {
+        re_shorthand(e, mut rs)
+        return .None
+    }
+    let .Some(lit) = re_escape_char(e) else { fail re_err("unknown escape in character class", at) }
+    .Some(lit)
+}
+
+priv fn re_parse_class(mut p: ReParser) -> u64 fails { ReSyntaxError } {
+    let open = p.pos
+    p.pos += 1
+    let neg = false
+    if re_more(p) && re_peek(p, 0) == '^' {
+        neg = true
+        p.pos += 1
+    }
+    let rs: Vec<ReRange> = []
+    let first = true
+    loop {
+        if !re_more(p) { fail re_err("unterminated character class", open) }
+        if re_peek(p, 0) == ']' && !first { break }
+        first = false
+        let at = p.pos
+        let item = re_class_item(mut p, mut rs, open)?
+        let ranged = re_more(p) && re_peek(p, 0) == '-' && p.pos + 1 < p.pat.len() && re_peek(p, 1) != ']'
+        if ranged {
+            p.pos += 1
+            let end = re_class_item(mut p, mut rs, open)?
+            let .Some(lo) = item else { fail re_err("bad character range", at) }
+            let .Some(hi) = end else { fail re_err("bad character range", at) }
+            if hi < lo { fail re_err("bad character range", at) }
+            rs.push(ReRange { lo, hi })
+        } else if item is .Some(c) {
+            rs.push(ReRange { lo: c, hi: c })
+        }
+    }
+    p.pos += 1
+    re_class_leaf(mut p, move rs, neg, open)?
+}
+
+priv fn re_parse_group(mut p: ReParser) -> u64 fails { ReSyntaxError } {
+    let open = p.pos
+    p.pos += 1
+    let capture = true
+    if re_more(p) && re_peek(p, 0) == '?' {
+        let k = re_peek(p, 1)
+        if k == ':' {
+            capture = false
+            p.pos += 2
+        } else if k == '=' || k == '!' || (k == '<' && (re_peek(p, 2) == '=' || re_peek(p, 2) == '!')) {
+            fail re_err("lookaround is not supported", open)
+        } else if k == '<' || k == 'P' {
+            fail re_err("named groups and references are not supported", open)
+        } else if k == 'i' && re_peek(p, 2) == ')' {
+            fail re_err("(?i) is only allowed at the start of the pattern", open)
+        } else {
+            fail re_err("unknown group syntax", open)
+        }
+    }
+    let idx: u64 = 0
+    if capture {
+        if p.ngroups >= RE_MAX_GROUPS { fail re_err("too many capture groups", open) }
+        p.ngroups += 1
+        idx = p.ngroups
+    }
+    if p.depth >= RE_MAX_DEPTH { fail re_err("groups are nested too deeply", open) }
+    p.depth += 1
+    let child = re_parse_alt(mut p)?
+    p.depth -= 1
+    if !(re_more(p) && re_peek(p, 0) == ')') { fail re_err("missing )", open) }
+    p.pos += 1
+    if !capture { return child }
+    let size = re_add_sat(p.nodes[child].size, 2)
+    let nullable = p.nodes[child].nullable
+    re_node(mut p, ReNodeKind.Group { idx, child }, size, nullable, open)?
+}
+
+priv fn re_parse_atom(mut p: ReParser) -> u64 fails { ReSyntaxError } {
+    let at = p.pos
+    let c = re_peek(p, 0)
+    if c == '(' { return re_parse_group(mut p)? }
+    if c == '[' { return re_parse_class(mut p)? }
+    p.pos += 1
+    if c == '.' { return re_leaf(mut p, ReInst.Dot, at)? }
+    if c == '^' { return re_leaf(mut p, ReInst.Bol, at)? }
+    if c == '$' { return re_leaf(mut p, ReInst.Eol, at)? }
+    let lit = c
+    if c == '\\' {
+        if !re_more(p) { fail re_err("trailing backslash", at) }
+        let e = re_peek(p, 0)
+        p.pos += 1
+        if e == 'b' { return re_leaf(mut p, ReInst.WordB, at)? }
+        if e == 'B' { return re_leaf(mut p, ReInst.NotWordB, at)? }
+        if re_is_shorthand(e) {
+            let rs: Vec<ReRange> = []
+            re_shorthand(e, mut rs)
+            return re_class_leaf(mut p, move rs, false, at)?
+        }
+        if (e >= '1' && e <= '9') || e == 'k' { fail re_err("backreferences are not supported", at) }
+        let .Some(v) = re_escape_char(e) else { fail re_err("unknown escape", at) }
+        lit = v
+    }
+    if p.fold && re_is_alpha(lit) {
+        return re_leaf(mut p, ReInst.LitFold(lit | 32), at)?
+    }
+    re_leaf(mut p, ReInst.Lit(lit), at)?
+}
+
+priv fn re_split_inst(body: u64, out: u64, lazy: bool) -> ReInst {
+    if lazy { ReInst.Split { x: out, y: body } } else { ReInst.Split { x: body, y: out } }
+}
+
+// Recursion depth is bounded by RE_MAX_DEPTH: each level of the tree is a group, a
+// concatenation, an alternation or one (never stacked) repeat.
+priv fn re_emit(nodes: Vec<ReNode>, id: u64, mut out: Vec<ReInst>) {
+    // A node of size 0 emits nothing, however often it is repeated.
+    if nodes[id].size == 0 { return }
+    match nodes[id].kind {
+        .Leaf { inst } => out.push(inst),
+        .Concat { kids } => {
+            for k in kids { re_emit(nodes, k, mut out) }
+        }
+        .Alt { kids } => {
+            let jumps: Vec<u64> = []
+            for i in 0..kids.len() {
+                if i + 1 < kids.len() {
+                    let split = out.len()
+                    out.push(ReInst.Jmp { to: 0 })
+                    re_emit(nodes, kids[i], mut out)
+                    jumps.push(out.len())
+                    out.push(ReInst.Jmp { to: 0 })
+                    out[split] = ReInst.Split { x: split + 1, y: out.len() }
+                } else {
+                    re_emit(nodes, kids[i], mut out)
+                }
+            }
+            for j in jumps { out[j] = ReInst.Jmp { to: out.len() } }
+        }
+        .Group { idx, child } => {
+            out.push(ReInst.Save { slot: idx * 2 })
+            re_emit(nodes, child, mut out)
+            out.push(ReInst.Save { slot: idx * 2 + 1 })
+        }
+        .Repeat { child, min, max, lazy } => {
+            if nodes[child].nullable {
+                for i in 0..min { re_emit(nodes, child, mut out) }
+                if max == RE_INF {
+                    let head = out.len()
+                    out.push(ReInst.Jmp { to: 0 })
+                    re_emit(nodes, child, mut out)
+                    let end = out.len() + 2
+                    out.push(ReInst.Check { out: end })
+                    out.push(ReInst.Jmp { to: head })
+                    out[head] = ReInst.Loop { out: end, lazy }
+                } else {
+                    let heads: Vec<u64> = []
+                    let checks: Vec<u64> = []
+                    for i in min..max {
+                        heads.push(out.len())
+                        out.push(ReInst.Jmp { to: 0 })
+                        re_emit(nodes, child, mut out)
+                        checks.push(out.len())
+                        out.push(ReInst.Jmp { to: 0 })
+                    }
+                    for h in heads { out[h] = ReInst.Loop { out: out.len(), lazy } }
+                    for c in checks { out[c] = ReInst.Check { out: out.len() } }
+                }
+            } else if max == RE_INF {
+                if min == 0 {
+                    let split = out.len()
+                    out.push(ReInst.Jmp { to: 0 })
+                    re_emit(nodes, child, mut out)
+                    out.push(ReInst.Jmp { to: split })
+                    out[split] = re_split_inst(split + 1, out.len(), lazy)
+                } else {
+                    for i in 1..min { re_emit(nodes, child, mut out) }
+                    let body = out.len()
+                    re_emit(nodes, child, mut out)
+                    let back = out.len()
+                    out.push(re_split_inst(body, back + 1, lazy))
+                }
+            } else {
+                for i in 0..min { re_emit(nodes, child, mut out) }
+                let splits: Vec<u64> = []
+                for i in min..max {
+                    splits.push(out.len())
+                    out.push(ReInst.Jmp { to: 0 })
+                    re_emit(nodes, child, mut out)
+                }
+                for s in splits { out[s] = re_split_inst(s + 1, out.len(), lazy) }
+            }
+        }
+    }
+}
+
+/// Compiles `pattern` into at most `max_prog` instructions.
+pub fn re_compile(pattern: str, max_prog: u64) -> ReProg fails { ReSyntaxError } {
+    let pat: Vec<u32> = []
+    for c in pattern.chars() {
+        if pat.len() >= RE_MAX_PATTERN { fail re_err("pattern is too long", RE_MAX_PATTERN) }
+        let cp: u32 = c
+        pat.push(cp)
+    }
+    let cap = if max_prog < RE_MAX_PROG { max_prog } else { RE_MAX_PROG }
+    let p = ReParser {
+        pat,
+        pos: 0,
+        depth: 0,
+        max_prog: cap,
+        fold: false,
+        nodes: [],
+        classes: [],
+        ranges: [],
+        ngroups: 0,
+    }
+    if re_peek(p, 0) == '(' && re_peek(p, 1) == '?' && re_peek(p, 2) == 'i' && re_peek(p, 3) == ')' {
+        p.fold = true
+        p.pos = 4
+    }
+    // Also covers the empty pattern, whose program is three instructions.
+    if cap < 3 { fail re_err("pattern is too large", 0) }
+    let root = re_parse_alt(mut p)?
+    if re_more(p) { fail re_err("unmatched )", p.pos) }
+    let insts: Vec<ReInst> = []
+    insts.push(ReInst.Save { slot: 0 })
+    re_emit(p.nodes, root, mut insts)
+    insts.push(ReInst.Save { slot: 1 })
+    insts.push(ReInst.Match)
+    let nleaf: u64 = 0
+    for i in insts {
+        match i {
+            .Lit(_) => nleaf += 1,
+            .LitFold(_) => nleaf += 1,
+            .Dot => nleaf += 1,
+            .Class { .. } => nleaf += 1,
+            .Match => nleaf += 1,
+            _ => {}
+        }
+    }
+    let loop_depth = p.nodes[root].loop_depth
+    let classes = std.mem.take(mut p.classes)
+    let ranges = std.mem.take(mut p.ranges)
+    ReProg { insts, classes, ranges, ngroups: p.ngroups, nleaf, loop_depth }
+}
+
+/// Upper bound, in bytes, of the memory the compiled program holds.
+pub fn re_prog_mem_bound(prog: ReProg) -> u64 {
+    // Vector capacity can be twice the length.
+    128 + prog.insts.len() * 48 + prog.classes.len() * 48 + prog.ranges.len() * 16
+}

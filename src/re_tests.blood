@@ -1,0 +1,235 @@
+namespace bloodscript
+
+// Generated table-style tests with hand-written expected values.
+
+priv fn re_t_span(s: Option<ReSpan>) -> str {
+    if s is .Some(v) { "(${v.start}-${v.end})" } else { "(_)" }
+}
+
+priv fn re_t_show(matches: Vec<ReMatch>) -> str {
+    let out = ""
+    for i in 0..matches.len() {
+        if i > 0 { out.push(" ") }
+        out.push("${matches[i].start}-${matches[i].end}")
+        for k in 0..matches[i].groups.len() {
+            let piece = re_t_span(matches[i].groups[k])
+            out.push(piece)
+        }
+    }
+    out
+}
+
+priv fn re_t(pattern: str, text: str) -> str fails { ReSyntaxError, ReBudgetError } {
+    let prog = re_compile(pattern, 10000)?
+    let t = re_decode(text)
+    let r = re_find_all(prog, t, 10000000)?
+    re_t_show(r.matches)
+}
+
+test "re literals and dot" {
+    assert re_t("abc", "xabcabc")? == "1-4 4-7"
+    assert re_t("abc", "ab")? == ""
+    assert re_t("", "ab")? == "0-0 1-1 2-2"
+    assert re_t("a.c", "abc a\nc axc")? == "0-3 8-11"
+    assert re_t(".", "\n\n")? == ""
+    assert re_t(".+", "ab\ncd")? == "0-2 3-5"
+    assert re_t("a}b]", "a}b]")? == "0-4"
+}
+
+test "re classes" {
+    assert re_t("[a-c]+", "xxabcabd")? == "2-7"
+    assert re_t("[^a-c]+", "abxyzc")? == "2-5"
+    assert re_t("[^a]", "a\nb")? == "1-2 2-3"
+    assert re_t("[]a]+", "x]a]")? == "1-4"
+    assert re_t("[^]a]", "]ab")? == "2-3"
+    assert re_t("[a-]+", "b-a-")? == "1-4"
+    assert re_t("[-a]+", "b-a-")? == "1-4"
+    assert re_t("[\\]\\\\]+", "a]\\b")? == "1-3"
+    assert re_t("[\\d_]+", "ab1_2c")? == "2-5"
+    assert re_t("[^\\s\\d]+", "12 ab3")? == "3-5"
+    assert re_t("[\\n\\t]+", "a\n\tb")? == "1-3"
+    assert re_t("[.*+]+", "a.*+b")? == "1-4"
+    assert re_t("[a-ca-b]+", "ccbbaad")? == "0-6"
+    assert re_t("[[]+", "a[[")? == "1-3"
+    assert re_t("[\\W]+", "ab, .c")? == "2-5"
+}
+
+test "re shorthands" {
+    assert re_t("\\d+", "a12b345")? == "1-3 4-7"
+    assert re_t("\\D+", "a12b")? == "0-1 3-4"
+    assert re_t("\\w+", "a_1 -b")? == "0-3 5-6"
+    assert re_t("\\W+", "a, b")? == "1-3"
+    assert re_t("\\s+", "a \t\r\nb")? == "1-5"
+    assert re_t("\\S+", " ab  c ")? == "1-3 5-6"
+    assert re_t("\\d", "٣")? == ""
+    assert re_t("\\w", "é")? == ""
+    assert re_t("\\s", " ")? == ""
+}
+
+test "re escapes" {
+    assert re_t("\\.\\*\\+\\?\\(\\)\\[\\]\\{\\}\\|\\^\\$$\\\\", "x.*+?()[]{}|^$$\\")? == "1-15"
+    assert re_t("a\\nb", "a\nb")? == "0-3"
+    assert re_t("\\t\\r", "x\t\r")? == "1-3"
+    assert re_t("\\-\\/\\ ", "-/ ")? == "0-3"
+}
+
+test "re anchors and boundaries" {
+    assert re_t("^a", "aaa")? == "0-1"
+    assert re_t("a$$", "aaa")? == "2-3"
+    assert re_t("^$$", "")? == "0-0"
+    assert re_t("^$$", "a")? == ""
+    assert re_t("a$$", "a\n")? == ""
+    assert re_t("^b", "a\nb")? == ""
+    assert re_t("\\bfoo\\b", "foo foofoo foo")? == "0-3 11-14"
+    assert re_t("\\Boo", "foo oo")? == "1-3"
+    assert re_t("\\b", "ab cd")? == "0-0 2-2 3-3 5-5"
+    assert re_t("\\B", "abc")? == "1-1 2-2"
+    assert re_t("\\B", "")? == "0-0"
+    assert re_t("\\b", "")? == ""
+    assert re_t("\\bx", "éx")? == "1-2"
+}
+
+test "re alternation and groups" {
+    assert re_t("cat|dog", "the dog cat")? == "4-7 8-11"
+    assert re_t("a|ab", "ab")? == "0-1"
+    assert re_t("ab|a", "ab")? == "0-2"
+    assert re_t("(a|ab)(c|bcd)(d*)", "abcd")? == "0-4(0-1)(1-4)(4-4)"
+    assert re_t("(a)(b)?", "a")? == "0-1(0-1)(_)"
+    assert re_t("((a)(b))c", "abc")? == "0-3(0-2)(0-1)(1-2)"
+    assert re_t("(?:ab)+", "ababab")? == "0-6"
+    assert re_t("(?:a|b)(c)", "bc")? == "0-2(1-2)"
+    assert re_t("x(|a)y", "xay")? == "0-3(1-2)"
+    assert re_t("()", "a")? == "0-0(0-0) 1-1(1-1)"
+    assert re_t("|a", "a")? == "0-0 0-1 1-1"
+    assert re_t("a|", "a")? == "0-1 1-1"
+    assert re_t("(?:)", "")? == "0-0"
+}
+
+test "re greedy and lazy" {
+    assert re_t("a*", "aaa")? == "0-3 3-3"
+    assert re_t("a*?", "aa")? == "0-0 0-1 1-1 1-2 2-2"
+    assert re_t("a+", "aaa")? == "0-3"
+    assert re_t("a+?", "aaa")? == "0-1 1-2 2-3"
+    assert re_t("a?", "aa")? == "0-1 1-2 2-2"
+    assert re_t("a??", "a")? == "0-0 0-1 1-1"
+    assert re_t("<.+>", "<a><b>")? == "0-6"
+    assert re_t("<.+?>", "<a><b>")? == "0-3 3-6"
+    assert re_t("(a+)(a*)", "aaaa")? == "0-4(0-4)(4-4)"
+    assert re_t("(a+?)(a*)", "aaaa")? == "0-4(0-1)(1-4)"
+    assert re_t("(a*?)b", "aab")? == "0-3(0-2)"
+}
+
+test "re counted repeats" {
+    assert re_t("a{3}", "aaaaaaa")? == "0-3 3-6"
+    assert re_t("a{2,}", "a aaaa")? == "2-6"
+    assert re_t("a{2,3}", "aaaaaaa")? == "0-3 3-6"
+    assert re_t("a{2,3}?", "aaaaa")? == "0-2 2-4"
+    assert re_t("a{2,}?", "aaaaa")? == "0-2 2-4"
+    assert re_t("a{3}?", "aaaa")? == "0-3"
+    assert re_t("a{0}", "a")? == "0-0 1-1"
+    assert re_t("a{0,0}b", "ab")? == "1-2"
+    assert re_t("(ab){2}", "ababab")? == "0-4(2-4)"
+    assert re_t("(a){0}", "a")? == "0-0(_) 1-1(_)"
+    assert re_t("(?:(a)b){1,2}c", "ababc")? == "0-5(2-3)"
+    assert re_t("(?:a{2}){2}", "aaaaa")? == "0-4"
+    assert re_t("x{0,2}y", "xxxy")? == "1-4"
+    assert re_t("(?:){100000}a", "a")? == "0-1"
+}
+
+test "re captures inside loops" {
+    assert re_t("(a|b)*", "abab")? == "0-4(3-4) 4-4(_)"
+    assert re_t("(?:(a)|b)+", "ab")? == "0-2(0-1)"
+    assert re_t("(a)*b", "aaab")? == "0-4(2-3)"
+    assert re_t("(\\d+,)+", "1,22,3")? == "0-5(2-5)"
+    assert re_t("(?:x(a)?)+", "xaxx")? == "0-4(1-2)"
+    assert re_t("(a*)*", "b")? == "0-0(0-0) 1-1(1-1)"
+    assert re_t("(a*)+", "aa")? == "0-2(2-2) 2-2(2-2)"
+    assert re_t("(|a)+", "aaa")? == "0-0(0-0) 0-1(1-1) 1-1(1-1) 1-2(2-2) 2-2(2-2) 2-3(3-3) 3-3(3-3)"
+    assert re_t("(a|)*", "aa")? == "0-2(2-2) 2-2(2-2)"
+}
+
+test "re empty loops terminate" {
+    assert re_t("(?:a*)*b", "aaab")? == "0-4"
+    assert re_t("(?:a*?)*b", "aab")? == "0-3"
+    assert re_t("(?:^)*a", "a")? == "0-1"
+    assert re_t("(?:\\b|a)*c", "aac")? == "0-3"
+    assert re_t("(?:(?:a*)*)*", "aa")? == "0-2 2-2"
+    assert re_t("(?:a?){2,}", "aaa")? == "0-3 3-3"
+    assert re_t("(?:|a){3}", "aaa")? == "0-0 0-1 1-1 1-2 2-2 2-3 3-3"
+}
+
+test "re case insensitive" {
+    assert re_t("(?i)abc", "xABCaBc")? == "1-4 4-7"
+    assert re_t("(?i)[a-c]+", "AbCd")? == "0-3"
+    assert re_t("(?i)[^a]+", "AaBc")? == "2-4"
+    assert re_t("(?i)[X-b]+", "xyzAB_[cC")? == "0-7"
+    assert re_t("(?i)\\w+", "aB_1")? == "0-4"
+    assert re_t("(?i)é", "É")? == ""
+    assert re_t("(?i)@", "`@")? == "1-2"
+}
+
+test "re unicode" {
+    assert re_t("é+", "aééb")? == "1-3"
+    assert re_t(".", "日😀")? == "0-1 1-2"
+    assert re_t("[α-ω]+", "xβγy")? == "1-3"
+    assert re_t("[^a]+", "a日本")? == "1-3"
+    assert re_t("😀(x)", "😀x")? == "0-2(1-2)"
+    assert re_t("\\bab\\b", "éabé")? == "1-3"
+}
+
+priv fn re_t_error(pattern: str) -> str {
+    match try re_compile(pattern, 10000) {
+        .Ok(_) => "compiled",
+        .Err(e) => "${e.offset}: ${e.message}",
+    }
+}
+
+test "re compile errors give the offset" {
+    assert re_t_error("(a") == "0: missing )"
+    assert re_t_error("a)") == "1: unmatched )"
+    assert re_t_error("ab(?:c") == "2: missing )"
+    assert re_t_error("*a") == "0: nothing to repeat"
+    assert re_t_error("a|+") == "2: nothing to repeat"
+    assert re_t_error("(?:?)") == "3: nothing to repeat"
+    assert re_t_error("^*") == "1: nothing to repeat"
+    assert re_t_error("a\\b+") == "3: nothing to repeat"
+    assert re_t_error("a**") == "2: multiple repeat"
+    assert re_t_error("a{2}{3}") == "4: multiple repeat"
+    assert re_t_error("a*??") == "3: multiple repeat"
+    assert re_t_error("a{") == "1: malformed repeat (write \\{ for a literal brace)"
+    assert re_t_error("a{,3}") == "1: malformed repeat (write \\{ for a literal brace)"
+    assert re_t_error("a{1,x}") == "1: malformed repeat (write \\{ for a literal brace)"
+    assert re_t_error("a{3,2}") == "1: repeat bounds are reversed"
+    assert re_t_error("a{100001}") == "1: repeat count is too large"
+    assert re_t_error("a{99999999999999999999999}") == "1: repeat count is too large"
+    assert re_t_error("[abc") == "0: unterminated character class"
+    assert re_t_error("x[]") == "1: unterminated character class"
+    assert re_t_error("[a\\") == "0: unterminated character class"
+    assert re_t_error("[z-a]") == "1: bad character range"
+    assert re_t_error("[\\d-z]") == "1: bad character range"
+    assert re_t_error("[a-\\w]") == "1: bad character range"
+    assert re_t_error("[\\b]") == "1: unknown escape in character class"
+    assert re_t_error("[[:alpha:]]") == "1: POSIX classes are not supported"
+    assert re_t_error("ab\\") == "2: trailing backslash"
+    assert re_t_error("a\\q") == "1: unknown escape"
+    assert re_t_error("\\x41") == "0: unknown escape"
+    assert re_t_error("\\é") == "0: unknown escape"
+    assert re_t_error("(a)\\1") == "3: backreferences are not supported"
+    assert re_t_error("\\k<n>") == "0: backreferences are not supported"
+    assert re_t_error("a(?=b)") == "1: lookaround is not supported"
+    assert re_t_error("(?!b)") == "0: lookaround is not supported"
+    assert re_t_error("(?<=a)b") == "0: lookaround is not supported"
+    assert re_t_error("(?<!a)b") == "0: lookaround is not supported"
+    assert re_t_error("(?P<n>a)") == "0: named groups and references are not supported"
+    assert re_t_error("(?<n>a)") == "0: named groups and references are not supported"
+    assert re_t_error("a(?i)") == "1: (?i) is only allowed at the start of the pattern"
+    assert re_t_error("(?s).") == "0: unknown group syntax"
+    assert re_t_error("(?") == "0: unknown group syntax"
+    assert re_t_error("日😀(") == "2: missing )"
+    assert re_t_error("(?i)a)") == "5: unmatched )"
+    assert re_t_error("a{100000}") == "1: pattern is too large"
+    assert re_t_error("((a{1000}){1000}){1000}") == "10: pattern is too large"
+    assert re_t_error("(?:a{5000}){2}") == "11: pattern is too large"
+    assert re_t_error("a{6000}b{6000}") == "7: pattern is too large"
+    assert re_t_error("a{6000}|b{6000}") == "7: pattern is too large"
+}

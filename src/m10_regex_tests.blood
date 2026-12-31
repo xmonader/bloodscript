@@ -1,0 +1,142 @@
+namespace bloodscript
+
+priv fn m10_limits(steps: u64, memory: u64) -> Limits {
+    let l = Limits.default()
+    l.max_steps = steps
+    l.max_memory = memory
+    l
+}
+
+/// The error message of `src` under the limits, or "ran".
+priv fn m10_outcome(l: Limits, src: str) -> str {
+    let e = Engine.create<TestHost>()
+    e.limits = l
+    let h = TestHost { hits: 0, acc: 0 }
+    let s = e.compile(src) catch { err => return err.msg }
+    let _ = e.run(s, mut h) catch { err => return err.msg }
+    "ran"
+}
+
+/// The same with `try`/`catch` around the body: a limit must still end the script.
+priv fn m10_caught(l: Limits, setup: str, body: str) -> str {
+    m10_outcome(l, "${setup}\ntry { ${body} } catch (e) { \"caught\" }")
+}
+
+priv fn m10_re_steps(src: str) -> u64 fails { ScriptError } {
+    let e = Engine.create<TestHost>()
+    e.limits.max_steps = 100_000_000
+    let h = TestHost { hits: 0, acc: 0 }
+    let (_, st) = e.run_with_stats(e.compile(src)?, mut h, e.limits)?
+    st.steps
+}
+
+test "m10 regex built-ins, free and method forms" {
+    assert m9_show(r#"[regex_match("abc123", "[0-9]+"), "abc".regex_match("^b"), "".regex_match("")]"#)? == "[true, false, true]"
+    assert m9_show(r#"let m = "né: k=12, j=".regex_find("(\\w)=(\\d+)?(x)?")
+[m.text, m.start, m.end, m.groups, "abc".regex_find("z")]"#)? == r#"["k=12", 4, 8, ["k", "12", ()], ()]"#
+    assert m9_show(r#"let out = []
+for m in regex_find_all("a1b22é333", "\\d+") { out.push([m.text, m.start, m.end, m.groups]) }
+[out, "abc".regex_find_all("z")]"#)? == r#"[[["1", 1, 2, []], ["22", 3, 5, []], ["333", 6, 9, []]], []]"#
+    assert m9_show(r#"["a1b22".regex_replace("(\\d+)", "<$1$0$$$$>"), regex_replace("日本", "", "-"), "abc".regex_replace("z", "q")]"#)? == r#"["a<11$$>b<2222$$>", "-日-本-", "abc"]"#
+    assert m9_show(r#"["a, b,,c".regex_split("\\s*,\\s*"), regex_split("", ",")]"#)? == r#"[["a", "b", "", "c"], [""]]"#
+}
+
+test "m10 regex errors are catchable and carry the call position" {
+    assert m9_err_is(r#""a".regex_match("a(")"#, "invalid regex at character 1: missing )", 1, 5)
+    assert m9_err_is(r#"regex_find_all("a", "é**")"#, "invalid regex at character 2: multiple repeat", 1, 1)
+    assert m9_show(r#"try { regex_find("a", "[") } catch (e) { e.message }"#)? == "invalid regex at character 0: unterminated character class"
+    assert m9_err_is(r#""a".regex_replace("a", "$2")"#, "invalid replacement at character 0: no such group in replacement", 1, 5)
+    assert m9_err_is("regex_match(1, \"a\")", "regex_match requires a string", 1, 1)
+    assert m9_err_is("regex_split(\"a\", 1)", "regex pattern must be a string", 1, 1)
+    assert m9_err_is("regex_replace(\"a\", \"a\", ())", "regex replacement must be a string", 1, 1)
+    assert m9_err_is("regex_find(\"a\")", "wrong arity for 'regex_find': expected 2, got 1", 1, 1)
+}
+
+test "m10 regex names stay usable by scripts" {
+    assert m9_show("let regex_split = 3\nlet f = { => regex_split }\nlet m = #{ regex_match: { x => x + 1 } }\n[f(), m.regex_match(1)]")? == "[3, 2]"
+    assert m9_show("fn regex_find(a) { a }\n[regex_find(1), 2.regex_find()]")? == "[1, 2]"
+}
+
+test "m10 regex pattern and program caps cannot be caught" {
+    let l = m10_limits(10_000_000, 67_108_864)
+    let long = "let p = \"a\".repeat(4096)"
+    assert m10_outcome(l, "${long}\n\"\".regex_match(p)") == "ran"
+    assert m10_caught(l, "let p = \"a\".repeat(4097)", "\"\".regex_match(p)") == "regex pattern is longer than 4096 bytes"
+    // Multi-byte characters count by their bytes.
+    assert m10_caught(l, "let p = \"é\".repeat(2049)", "\"\".regex_match(p)") == "regex pattern is longer than 4096 bytes"
+    assert m10_outcome(l, "\"\".regex_match(\"a{9997}\")") == "ran"
+    assert m10_caught(l, "", "\"\".regex_match(\"a{9998}\")") == "regex program is larger than 10000 instructions"
+    assert m10_caught(l, "", "\"\".regex_match(\"(?:a{100}){100}\")") == "regex program is larger than 10000 instructions"
+}
+
+test "m10 regex running out of steps cannot be caught" {
+    let l = m10_limits(200_000, 67_108_864)
+    let text = "let s = \"a\".repeat(50000) + \"b\""
+    assert m10_caught(l, text, "s.regex_match(\"(a+)+$$\")") == "step limit exceeded"
+    let many = "let s = \"a\".repeat(50000)"
+    assert m10_caught(l, many, "s.regex_find_all(\"a+b|a\")") == "step limit exceeded"
+    assert m10_caught(l, many, "s.regex_replace(\"a+b|a\", \"x\")") == "step limit exceeded"
+    assert m10_caught(l, many, "s.regex_split(\"a+b|a\")") == "step limit exceeded"
+    assert m10_caught(l, many, "s.regex_find(\"a+b\")") == "step limit exceeded"
+    // The quadratic find_all ends promptly under a large limit too.
+    assert m10_caught(m10_limits(5_000_000, 67_108_864), many, "s.regex_find_all(\"a+b|a\")") == "step limit exceeded"
+    // A failed compile is paid for, so catching it in a loop still ends.
+    assert m10_outcome(l, "let p = \"a\".repeat(4000) + \"(\"\nloop { try { \"\".regex_match(p) } catch (e) { } }") == "step limit exceeded"
+    assert m10_outcome(l, "loop { regex_match(\"\", \"a{9000}\") }") == "step limit exceeded"
+}
+
+test "m10 regex steps grow with the work done and unlimited stays unlimited" {
+    let small = m10_re_steps("let s = \"a\".repeat(1000)\ns.regex_match(\"(a+)+b\")")?
+    let big = m10_re_steps("let s = \"a\".repeat(10000)\ns.regex_match(\"(a+)+b\")")?
+    assert big > 8 * small && big < 12 * small
+    assert m10_outcome(m10_limits(std.u64.MAX, 67_108_864), "let s = \"a\".repeat(100000)\ns.regex_match(\"(a+)+b\")") == "ran"
+}
+
+test "m10 regex memory is checked before running" {
+    let big = "let s = \"a\".repeat(100000)"
+    // Decoded text.
+    assert m10_caught(m10_limits(10_000_000, 1_000_000), big, "s.regex_match(\"a\")") == "memory limit exceeded"
+    // Compile: a program that fits the cap but not the memory left.
+    assert m10_caught(m10_limits(10_000_000, 100_000), "", "\"\".regex_match(\"a{5000}\")") == "memory limit exceeded"
+    assert m10_caught(m10_limits(10_000_000, 1_000), "", "\"\".regex_match(\"a\")") == "memory limit exceeded"
+    // Search threads: a large program with many groups.
+    assert m10_caught(m10_limits(10_000_000, 3_000_000), "let p = \"(a?)\".repeat(64) + \"a{8000}\"", "\"\".regex_match(p)") == "memory limit exceeded"
+    // Results: every character is a match.
+    let l = m10_limits(100_000_000, 4_000_000)
+    assert m10_outcome(l, "let s = \"a\".repeat(20000)\ns.regex_match(\"a\")") == "ran"
+    assert m10_caught(l, "let s = \"a\".repeat(20000)", "s.regex_find_all(\"a\")") == "memory limit exceeded"
+    assert m10_caught(l, "let s = \"a\".repeat(20000)", "s.regex_split(\"\")") == "memory limit exceeded"
+    assert m10_caught(m10_limits(100_000_000, 2_000_000), "let s = \"a\".repeat(20000)", "s.regex_replace(\"a\", \"b\".repeat(2000))") == "memory limit exceeded"
+    // A long text with few matches is not refused for the matches it could have had.
+    assert m10_outcome(m10_limits(100_000_000, 67_108_864), "let s = \"x\".repeat(500000) + \"a1\"\nassert(s.regex_find_all(\"\\\\d\").len() == 1)") == "ran"
+}
+
+test "m10 regex results obey max_string_len and value depth" {
+    let l = m10_limits(10_000_000, 67_108_864)
+    l.max_string_len = 100
+    assert m10_caught(l, "let s = \"a\".repeat(100)", "s.regex_replace(\"a\", \"bb\")") == "string length limit exceeded"
+    assert m10_outcome(l, "\"a\".repeat(50).regex_replace(\"a\", \"bb\")") == "ran"
+    let d = m10_limits(10_000_000, 67_108_864)
+    d.max_value_depth = 2
+    assert m10_caught(d, "", "\"a\".regex_find_all(\"a\")") == "value exceeds string or nesting limits"
+}
+
+test "m10 regex compile memory bound covers hostile patterns" {
+    let patterns = [
+        std.text.repeat("\\W", 2048),
+        std.text.repeat("[^a-z0-9_]", 409),
+        std.text.repeat("a|", 2047),
+        std.text.repeat("(?:)", 1023),
+        std.text.concat("(?i)", std.text.repeat("[\\W\\d]", 600)),
+        std.text.repeat("a", 4096),
+        std.text.repeat("(?:a?)*", 500),
+        "a{9997}",
+        "(?:[^a]{0,100}){40}",
+    ]
+    for p in patterns {
+        let before = std.perf.heap_bytes()
+        let prog = re_compile(p, REGEX_MAX_PROG)?
+        let used = std.perf.heap_bytes() - before
+        assert used <= re_compile_mem_bound(p.len(), prog.insts.len())
+    }
+}

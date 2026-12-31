@@ -1947,10 +1947,16 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                     let bargs = pop_vec_in_order(mut vm, argc, sp)?
                     let recv = pop_val(mut vm, sp)?
                     let headroom = if vm.max_memory > vm.mem_bytes { vm.max_memory - vm.mem_bytes } else { 0 }
-                    let bcost = builtin_step_cost(bid, recv, bargs)
-                    charge_steps(mut vm, bcost, sp)?
-                    let lims = vm.limits
-                    let (ret_v, _, _) = run_builtin(bid, move recv, mut bargs, lims, headroom, sp)?
+                    let ret_v = if is_regex_builtin(bid) {
+                        // Charges its own steps: the engine's budget is what the script has left.
+                        run_regex_builtin(mut vm, bid, recv, bargs, headroom, sp)?
+                    } else {
+                        let bcost = builtin_step_cost(bid, recv, bargs)
+                        charge_steps(mut vm, bcost, sp)?
+                        let lims = vm.limits
+                        let (out, _, _) = run_builtin(bid, move recv, mut bargs, lims, headroom, sp)?
+                        out
+                    }
                     push_val(mut vm, move ret_v, sp)?
                 }
             },
