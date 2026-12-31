@@ -1300,3 +1300,19 @@ Instructions are not time: the least loaded of the two runs had `fib12` at 1.50x
   (1.2167 on repeat run); `loop_20k` 0.8116 -> **0.8454**; `nested_store_10k` 0.9784 -> **1.0232**.
   All 34 golden examples pass `verify_examples` and all doc code blocks (12 `blood`, 19 `bs`+`out`, 3 `sh`+`out`)
   pass `check_docs.py` inside `make check`.
+
+### Round 10 item 2 (error report file/source/trace names): done
+
+- 2a: global `fn` units with no parent file now inherit `main_file` in `compile_full` (previously only units
+  with valid `parent_unit` inherited, leaving main top-level `fn`s with empty `FnInfo.file`), and `attach_trace`
+  falls back to `e.file` for any frame whose `tfile` is empty. Header and all trace lines use `file:line:col`.
+- 2b: `Scope` stores `sources: Vec<SourceFile>` and passes a unique chunk label `"<scope:N>"` as `main_file` to
+  `compile_full`, accumulating `SourceFile { name: chunk_name, text: chunk_src }` in `Script.sources`.
+  Functions from earlier chunks keep their defining chunk's `file`, so `attach_trace` sets `source_text` to
+  the defining chunk's source and `format_error_with_source` renders that line with the correct caret.
+  Uncaught current-chunk errors render their own chunk. Verified exact caret column and piped REPL output.
+- 2c: `attach_trace` maps wrapper names `__bs_mod_init_*` through `public_fn_label` to `<module ${file}>` (or
+  `<module>` fallback), `arity_msg` also sanitizes via `public_fn_label`, unset internal top names use a
+  generic message, and `Scope.variable_names` (used by `:vars`) filters `__bs_` names. `type_of`/`to_string`
+  outputs and traces tested to contain no `__bs_`. Regression tests in `src/r10_err_report_tests.blood` and
+  `scripts/cli_integration.py` (verified failing before the fix).

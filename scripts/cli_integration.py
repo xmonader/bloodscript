@@ -169,6 +169,30 @@ print(p.stdout + ":" + p.code.to_string() + ":" + p.ok.to_string())
     rc, out, err = run([], lt_repl)
     check(rc == 0 and out == "4\nshared = 4\n" and err == "", "REPL live top fn sharing", (rc, out, err))
 
+    # Round-10 2a: error inside top-level fn of script file keeps file on header and all trace lines.
+    trace_rel = ".work/cli-it/trace.bs"
+    with open(os.path.join(ROOT, trace_rel), "w") as tf:
+        tf.write("let ok = 1\nfn f(x) {\n    1 / 0\n}\nf(2)\n")
+    rc, out, err = run([trace_rel])
+    check(rc == 1, "trace.bs exit 1", (rc, err))
+    check(f"{trace_rel}:3:7: division by zero" in err, "trace header has path:line:col", err)
+    check(f"at f ({trace_rel}:3:7)" in err and "at f (line" not in err, "trace f frame has path", err)
+
+    # Round-10 2b: piped REPL error inside fn from earlier line shows defining line source and caret.
+    rc, out, err = run([], "let n = 0\nfn g() { n = 50; 1 / 0 }\ng()\n")
+    check(rc == 0, "REPL fn error exit 0", (rc, err))
+    check("fn g() { n = 50; 1 / 0 }" in err and "| g()" not in err, "REPL shows defining chunk source line", err)
+
+    # Round-10 2c: module init error stack trace names <module ...> and no __bs_ anywhere.
+    mod_init_rel = ".work/cli-it/m_bad_init.bs"
+    with open(os.path.join(ROOT, mod_init_rel), "w") as mf:
+        mf.write("let bad = 1 / 0\n")
+    mod_main_rel = ".work/cli-it/m_main_err.bs"
+    with open(os.path.join(ROOT, mod_main_rel), "w") as mf:
+        mf.write('import "m_bad_init" as m\nprint(m.bad)\n')
+    rc, out, err = run([mod_main_rel])
+    check(rc == 1 and "<module " in err and "__bs_" not in err, "module trace clean label and no __bs_", err)
+
     # REPL exit code from exit() and blank EOF piped input.
     check(run([], "exit(9)\n")[0] == 9, "REPL exit(9)")
 

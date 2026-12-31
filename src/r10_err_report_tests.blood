@@ -1,0 +1,125 @@
+namespace bloodscript
+
+layer ModuleLoader.R10TraceMods: ModuleLoader {
+    fn load(path: str, importer: str) -> ModuleFile fails { ScriptError } {
+        let _ = importer
+        if path == "m_early.bs" || path == "m_early" {
+            return ModuleFile { path: "m_early.bs", source: "let z = 1\nfn mod_fn() {\n    1 / 0\n}\n" }
+        }
+        if path == "m_imp.bs" {
+            return ModuleFile { path: "m_imp.bs", source: "import \"m_early\" as early\nfn outer() { early.mod_fn() }\n" }
+        }
+        if path == "m_init_err.bs" {
+            return ModuleFile { path: "m_init_err.bs", source: "let bad = 1 / 0\n" }
+        }
+        fail ScriptError { msg: "not found", line: 1, col: 1 }
+    }
+}
+
+fn r10_run_mod_err(src: str) -> ScriptError {
+    let e = Engine.create<TestHost>()
+    let c_res = provide { ModuleLoader.R10TraceMods } { try e.compile_modules(src, "trace.bs") }
+    let s = match c_res { .Ok(sc) => sc, .Err(ce) => return ce }
+    let h = TestHost { hits: 0, acc: 0 }
+    let r = try e.run(s, mut h)
+    match r { .Ok(v) => ScriptError { msg: "ran ok ${val_display(v)}", line: 0, col: 0 }, .Err(se) => se }
+}
+
+test "r10 2a main script error inside top-level fn keeps file on header and trace" {
+    let src = "let ok = 1\nfn f(x) {\n    1 / 0\n}\nf(2)"
+    let se = r10_run_mod_err(src)
+    assert se.msg == "division by zero" && se.line == 3 && se.col == 7
+    assert se.file == "trace.bs"
+    assert se.trace.len() >= 2
+    assert se.trace[0].name == "f" && se.trace[0].file == "trace.bs"
+    let mut_saw_main = false
+    for t in se.trace {
+        assert t.file == "trace.bs"
+        if t.name == "<main>" { mut_saw_main = true }
+    }
+    assert mut_saw_main
+    let fmt = format_error_with_source(se, src)
+    assert fmt.starts_with("trace.bs:3:7: division by zero")
+    assert fmt.contains("at f (trace.bs:3:7)")
+    assert fmt.contains("  3 |     1 / 0")
+    assert se.display().contains("trace.bs:3:7: division by zero")
+}
+
+test "r10 2b Scope error in earlier chunk fn shows defining chunk source line" {
+    let e = Engine.create<TestHost>()
+    let sc = e.create_scope()
+    let c1 = "let n = 1\nfn g() {\n    n = 50\n    1 / 0\n}\n1"
+    let s1 = e.compile_in_scope(mut sc, c1)?
+    let h = TestHost { hits: 0, acc: 0 }
+    e.run_scope(mut sc, s1, mut h)?
+    let c2 = "g()"
+    let r = try e.eval_scope(mut sc, c2, mut h)
+    match r {
+        .Ok(_) => assert false,
+        .Err(se) => {
+            assert se.msg == "division by zero" && se.line == 4 && se.col == 7
+            assert se.source_text == c1
+            let fmt = format_error_with_source(se, c2)
+            assert fmt.contains("  4 |     1 / 0")
+            assert !fmt.contains("| g()")
+            // Caret column exact: prefix "  4 | " (6 chars) + 6 spaces -> caret at index 12
+            let lines = fmt.split("\n")
+            let mut_caret_ok = false
+            for li in 0..lines.len() {
+                if lines[li].contains("  4 |     1 / 0") && li + 1 < lines.len() {
+                    let caret_line = lines[li + 1]
+                    if caret_line.len() == 13 && caret_line.byte(12) == 94 { mut_caret_ok = true }
+                }
+            }
+            assert mut_caret_ok
+        },
+    }
+    // Uncaught main-chunk error also uses current chunk's own source.
+    let r2 = try e.eval_scope(mut sc, "n = 2\n1 / 0", mut h)
+    match r2 {
+        .Ok(_) => assert false,
+        .Err(se2) => {
+            assert se2.line == 2
+            assert se2.source_text.contains("n = 2")
+            assert format_error_with_source(se2, "n = 2\n1 / 0").contains("  2 | 1 / 0")
+        },
+    }
+}
+
+test "r10 2c module wrapper shows <module path> and no __bs_ names leak" {
+    let se = r10_run_mod_err("import \"m_imp\" as mi\nmi.outer()\n")
+    assert se.msg == "division by zero"
+    let all_txt = "${se.display()}\n${format_error_with_source(se, "import \"m_imp\" as mi\nmi.outer()\n")}\n${se.msg}\n${se.hint}"
+    assert !all_txt.contains("__bs_")
+    for t in se.trace { assert !t.name.contains("__bs_") }
+
+    // Error directly in module top-level init wrapper frame: trace names <module m_init_err.bs>.
+    let se2 = r10_run_mod_err("import \"m_init_err\" as m\nm.bad\n")
+    assert !se2.display().contains("__bs_")
+    assert !format_error_with_source(se2, "").contains("__bs_")
+    let mut_saw_mod_label = false
+    for t in se2.trace {
+        if t.name == "<module m_init_err.bs>" { mut_saw_mod_label = true }
+    }
+    assert mut_saw_mod_label
+
+    // to_string / type_of / display on module functions and :vars names stay clean.
+    let v = run_plain("let m = #{ f: 1 }\n[m.f.type_of(), to_string({ x => x })]")?
+    assert !val_display(v).contains("__bs_")
+    let e = Engine.create<TestHost>()
+    let sc = e.create_scope()
+    sc.set_global("user_ok", .Int(1))
+    let names = sc.variable_names()
+    for nm in names { assert !nm.starts_with("__bs_") }
+    let mod_fn_val = r10_module_fn_display()
+    assert !mod_fn_val.contains("__bs_")
+}
+
+fn r10_module_fn_display() -> str {
+    let e = Engine.create<TestHost>()
+    let c_res = provide { ModuleLoader.R10TraceMods } { try e.compile_modules("import \"m_early\" as em\n[em.mod_fn, to_string(em.mod_fn), em.mod_fn.type_of()]", "trace.bs") }
+    let s = match c_res { .Ok(sc) => sc, .Err(ce) => return "compile err: ${ce.msg}" }
+    let h = TestHost { hits: 0, acc: 0 }
+    let v = e.run(s, mut h) catch { re => return "run err: ${re.msg}" }
+    val_display(v)
+}

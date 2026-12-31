@@ -281,6 +281,7 @@ pub fn Engine.call_val<C>(e: Engine<C>, script: Script, fn_val: Val, move args: 
 }
 
 pub struct Scope {
+    sources: Vec<SourceFile>,
     slots: Vec<Val>,
     top_set: Vec<bool>,
     names: Vec<str>,
@@ -321,11 +322,13 @@ pub fn Scope.get_global(s: Scope, name: str) -> Option<Val> {
 }
 
 pub fn Scope.variable_names(s: Scope) -> Vec<str> {
-    s.names.clone()
+    let out: Vec<str> = []
+    for nm in s.names { if !nm.starts_with("__bs_") { out.push(nm.clone()) } }
+    out
 }
 
 pub fn Engine.create_scope<C>(e: Engine<C>) -> Scope {
-    Scope { slots: [], top_set: [], names: [], by_name: new_str_u64_map(), sigs: [], code: [], places: [], fns: [], native_fp: native_registry_fp(e.natives) }
+    Scope { sources: [], slots: [], top_set: [], names: [], by_name: new_str_u64_map(), sigs: [], code: [], places: [], fns: [], native_fp: native_registry_fp(e.natives) }
 }
 
 fn scope_native_infos<C>(e: Engine<C>) -> Vec<NativeInfo> {
@@ -361,11 +364,12 @@ pub fn Engine.compile_in_scope<C>(e: Engine<C>, mut scope: Scope, src: str) -> S
         let sl = scope.by_name.get_cloned(scope.names[i]) ?? i
         init_slots.push(sl)
     }
+    let chunk_name = "<scope:${scope.sources.len() + 1}>"
     let app = ScopeAppend { active: true, code: scope.code.clone(), places: scope.places.clone(), fns: scope.fns.clone(), sigs: scope.sigs.clone(), init_names: scope.names.clone(), init_slots: init_slots, global_count: scope.slots.len() }
     let prev_names_n = old_names_before
     let prev_slots_n = old_slots_before
     let infos = scope_native_infos(e)
-    let cf_res = compile_full(ast, infos, e.limits, scope.native_fp, e.consts, app) catch { ce => {
+    let cf_res = compile_full(ast, infos, e.limits, scope.native_fp, e.consts, app, chunk_name) catch { ce => {
         scope.slots.truncate(prev_slots_n)
         scope.top_set.truncate(prev_slots_n)
         scope.names.truncate(prev_names_n)
@@ -376,6 +380,9 @@ pub fn Engine.compile_in_scope<C>(e: Engine<C>, mut scope: Scope, src: str) -> S
         fail ce
     } }
     let (script, new_sigs) = cf_res
+    script.sources = scope.sources.clone()
+    script.sources.push(SourceFile { name: chunk_name, text: src.clone() })
+    scope.sources = script.sources.clone()
     scope.code = script.code.clone()
     scope.places = script.places.clone()
     scope.fns = script.fns.clone()

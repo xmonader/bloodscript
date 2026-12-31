@@ -664,6 +664,7 @@ fn check_top_root_set(vm: Vm, script: Script, rs: u64, sp: Span) fails { ScriptE
     if rs >= vm.top_vals.len() { fail vm_err("top variable slot out of range", sp) }
     if rs < vm.top_set.len() && !vm.top_set[rs] {
         let nm = if rs < script.top_names.len() { script.top_names[rs].clone() } else { "" }
+        if nm.starts_with("__bs_") { fail vm_err("internal module variable is used before it is set", sp) }
         fail vm_err("variable '${nm}' is used before it is set", sp)
     }
 }
@@ -2027,10 +2028,12 @@ fn attach_trace(move e: ScriptError, vm: Vm, script: Script) -> ScriptError {
         idx -= 1
         if vm.frames[idx].hof is .None {
             let fi = vm.frames[idx].fn_index
-            let nm = if fi < script.fns.len() { script.fns[fi].name.clone() } else { "<unknown>" }
+            let raw_nm = if fi < script.fns.len() { script.fns[fi].name.clone() } else { "<unknown>" }
             let tfile = if fi < script.fns.len() { script.fns[fi].file.clone() } else { "" }
+            if tr.len() == 0 && e.file.len() == 0 && tfile.len() > 0 { e.file = tfile.clone() }
+            if tfile.len() == 0 && e.file.len() > 0 { tfile = e.file.clone() }
+            let nm = public_fn_label(raw_nm, tfile)
             if tr.len() == 0 {
-                if e.file.len() == 0 && tfile.len() > 0 { e.file = tfile.clone() }
                 tr.push(TraceFrame { name: nm, line: e.line, col: e.col, file: tfile })
             } else {
                 let fip = vm.frames[idx].ip

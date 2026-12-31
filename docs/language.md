@@ -272,6 +272,12 @@ zero small huge mid
   `TraceFrame { name, line, col, file }`, innermost first), `file`, `source_text`, `hint`, `exit_code`.
 - `e.display()` formats header + trace + hint; `bloodscript.format_error_with_source(err, src)` renders the
   header, offending source line with `^` caret, trace and hint (`err.source_text` is preferred when set).
+- When an error has a known file, every trace frame (`f` as well as `<main>`) carries that `file` and the
+  header and trace lines print `file:line:col`. Module wrapper frames are labeled `<module path>` (never
+  internal `__bs_` names); internal `__bs_` names never appear in error messages, traces, `:vars` or
+  `type_of`/`to_string` output. In `Scope` and the REPL each chunk's functions record that chunk's source
+  in `script.sources`, so an error inside a function from an earlier chunk fills `source_text` and renders
+  the defining chunk's source line and caret rather than the caller chunk's line.
 - Misspelled variables and unknown functions get compile-time `did you mean '...'?` hints; missing map
   fields and unknown methods on non-map receivers get runtime `hint` suggestions.
 

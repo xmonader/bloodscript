@@ -490,7 +490,11 @@ test "run for N steps and resume later" {
   `ModuleLoader` layer that resolves relative to the importing file and canonicalizes with `Fs.resolve`.
 - Module syntax and runtime errors report the module's path in `ScriptError.file`, positions relative to
   that module's source, and `ScriptError.source_text` containing that module's source text. `TraceFrame`
-  also has `file` and stack trace lines use `name (file:line:col)` when `file` is non-empty.
+  also has `file` and stack trace lines use `name (file:line:col)` when `file` is non-empty. Top-level
+  functions of the main script always carry the script's file on every frame (header and trace), module
+  wrapper frames are labeled `<module path>`, and `Scope` chunks attach per-chunk sources so errors inside
+  earlier-chunk `fn`s show the defining chunk's source line. Internal `__bs_` names never appear in error
+  messages, trace names, `:vars` or `to_string`/`type_of` output.
 - `ScriptError` also exposes `hint` (did-you-mean string, `""` when none) and `exit_code` (`Option<i64>`):
   a `Host` layer can fail with `exit_code: .Some(n)` to request a non-catchable process/script exit, which
   `Engine.run_with_host` and `Engine.run_scope_with_host` propagate without letting script `try/catch`

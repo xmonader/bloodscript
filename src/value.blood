@@ -254,6 +254,15 @@ pub fn val_to_string_limited(v: Val, max_len: u64, line: u64, col: u64) -> str f
     out
 }
 
+pub fn public_fn_label(name: str, file: str) -> str {
+    if name.starts_with("__bs_mod_init_") {
+        if file.len() > 0 { return "<module ${file}>" }
+        return "<module>"
+    }
+    if name.starts_with("__bs_") { return "<module>" }
+    name.clone()
+}
+
 pub fn val_display(v: Val) -> str {
     val_to_string_limited(v, 1_073_741_824, 1, 1) ?? "..."
 }

@@ -640,7 +640,8 @@ fn locals_last_index(c: CState, saved_len: u64) -> u64 {
 }
 
 fn arity_msg(name: str, want: u64, got: u64) -> str {
-    "wrong arity for '${name}': expected ${want}, got ${got}"
+    let pn = public_fn_label(name, "")
+    "wrong arity for '${pn}': expected ${want}, got ${got}"
 }
 
 fn bin_op_instr(op: BinOp) -> Op {
@@ -2264,9 +2265,11 @@ fn compile_full(ast: Ast, natives: [NativeInfo], limits: Limits, native_fp: u64,
     for ui_f in 1..units.len() {
         if units[ui_f].file.len() == 0 {
             let pu = units[ui_f].parent_unit
-            if pu < units.len() {
+            if pu < units.len() && units[pu].file.len() > 0 {
                 let pf = units[pu].file.clone()
                 units[ui_f].file = pf
+            } else {
+                units[ui_f].file = main_file.clone()
             }
         }
     }
