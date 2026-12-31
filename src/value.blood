@@ -525,3 +525,22 @@ pub fn ScriptError.display(e: ScriptError) -> str {
     }
     out
 }
+
+// A vector grown by `push` starts with room for five values, far more than `val_mem` charges for
+// a one-item array. Arrays that stay in script values are therefore built with exact capacity.
+
+/// An array of exactly the two values.
+pub fn arr_pair(move a: Val, move b: Val) -> Vec<Val> {
+    let out: Vec<Val> = Vec.with_capacity<Val>(2)
+    out.push(move a)
+    out.push(move b)
+    out
+}
+
+/// Moves the items of a vector built by `push` into one of exactly their number.
+pub fn arr_fit(move v: Vec<Val>) -> Vec<Val> {
+    let n = v.len()
+    let out: Vec<Val> = Vec.with_capacity<Val>(n)
+    for i in 0..n { out.push(std.mem.replace(mut v[i], Val.Unit)) }
+    out
+}

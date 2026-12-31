@@ -142,7 +142,7 @@ pub fn run_array_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, h
         if recv is .Arr(xs) {
             if args[0] is .Arr(ys) {
                 need_mem(sat_add_u64(val_mem(recv), val_mem(args[0])) + 64, headroom, sp)?
-                let out: Vec<Val> = []
+                let out: Vec<Val> = Vec.with_capacity<Val>(xs.len() + ys.len())
                 for i in 0..xs.len() { out.push(xs[i].clone()) }
                 for i in 0..ys.len() { out.push(ys[i].clone()) }
                 return Val.Arr(out)
@@ -164,8 +164,8 @@ pub fn run_array_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, h
         if recv is .Arr(xs) && args[0] is .Arr(ys) {
             let n = min_u64(xs.len(), ys.len())
             need_mem(sat_add_u64(val_mem(recv), sat_add_u64(val_mem(args[0]), n * 64)), headroom, sp)?
-            let out: Vec<Val> = []
-            for i in 0..n { out.push(Val.Arr([xs[i].clone(), ys[i].clone()])) }
+            let out: Vec<Val> = Vec.with_capacity<Val>(n)
+            for i in 0..n { out.push(Val.Arr(arr_pair(xs[i].clone(), ys[i].clone()))) }
             return Val.Arr(out)
         }
     }
@@ -174,8 +174,8 @@ pub fn run_array_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, h
         if recv is .Arr(xs) {
             let vm = val_mem(recv)
             need_mem(sat_add_u64(vm, xs.len() * 96), headroom, sp)?
-            let out: Vec<Val> = []
-            for i in 0..xs.len() { out.push(Val.Arr([Val.Int(i.to_i64()), xs[i].clone()])) }
+            let out: Vec<Val> = Vec.with_capacity<Val>(xs.len())
+            for i in 0..xs.len() { out.push(Val.Arr(arr_pair(Val.Int(i.to_i64()), xs[i].clone()))) }
             return Val.Arr(out)
         }
     }
@@ -191,7 +191,7 @@ pub fn run_array_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, h
                     out.push(xs[i].clone())
                 }
             }
-            return Val.Arr(out)
+            return Val.Arr(arr_fit(move out))
         }
     }
     if id == B_UNIQUE {
@@ -206,7 +206,7 @@ pub fn run_array_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, h
                 }
                 if !dup { out.push(xs[i].clone()) }
             }
-            return Val.Arr(out)
+            return Val.Arr(arr_fit(move out))
         }
     }
     if id == B_MIN || id == B_MAX { return run_min_max(id, recv, args, sp)? }
@@ -237,7 +237,7 @@ pub fn run_array_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, h
             let n = xs.len()
             let est = sat_add_u64(smul_sat(n, sat_add_u64(val_mem(item), 32)), 128)
             need_mem(est, headroom, sp)?
-            let out: Vec<Val> = []
+            let out: Vec<Val> = Vec.with_capacity<Val>(n)
             for i in 0..n { out.push(item.clone()) }
             let res = Val.Arr(out)
             if !val_within_limits(res, limits.max_string_len, limits.max_value_depth) {
@@ -250,7 +250,7 @@ pub fn run_array_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, h
         if !(recv is .Arr(_)) { fail b_err("sort_desc requires an array", sp) }
         if recv is .Arr(xs) {
             need_mem(sat_add_u64(val_mem(recv) * 3, 128), headroom, sp)?
-            return Val.Arr(merge_sort_desc(xs, sp)?)
+            return Val.Arr(arr_fit(merge_sort_desc(xs, sp)?))
         }
     }
     if id == B_MERGE {
@@ -267,8 +267,8 @@ pub fn run_array_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, h
         if !(recv is .Obj(_)) { fail b_err("entries requires a map", sp) }
         if recv is .Obj(fs) {
             need_mem(sat_add_u64(val_mem(recv) * 2, fs.len() * 96 + 128), headroom, sp)?
-            let out: Vec<Val> = []
-            for mf in fs.entries() { out.push(Val.Arr([Val.Text(mf.key.clone()), mf.val.clone()])) }
+            let out: Vec<Val> = Vec.with_capacity<Val>(fs.len())
+            for mf in fs.entries() { out.push(Val.Arr(arr_pair(Val.Text(mf.key.clone()), mf.val.clone()))) }
             return Val.Arr(out)
         }
     }
@@ -300,11 +300,11 @@ pub fn run_seq_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, hea
             if val_depth_of(recv, cap) >= cap { fail b_limit("value nesting limit exceeded", sp) }
             let pieces = xs.len() / n + if xs.len() % n == 0 { 0 } else { 1 }
             need_mem(sat_add_u64(val_mem(recv), sat_add_u64(smul_sat(pieces, 64), 64)), headroom, sp)?
-            let out: Vec<Val> = []
+            let out: Vec<Val> = Vec.with_capacity<Val>(pieces)
             let at: u64 = 0
             while at < xs.len() {
                 let end = if n < xs.len() - at { at + n } else { xs.len() }
-                let part: Vec<Val> = []
+                let part: Vec<Val> = Vec.with_capacity<Val>(end - at)
                 for i in at..end { part.push(xs[i].clone()) }
                 out.push(Val.Arr(part))
                 at = end
@@ -315,7 +315,7 @@ pub fn run_seq_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, hea
         let cut = min_u64(n, xs.len())
         let from = if id == B_SKIP { cut } else { 0 }
         let to = if id == B_SKIP { xs.len() } else { cut }
-        let out: Vec<Val> = []
+        let out: Vec<Val> = Vec.with_capacity<Val>(to - from)
         for i in from..to { out.push(xs[i].clone()) }
         return Val.Arr(out)
     }

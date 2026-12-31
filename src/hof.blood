@@ -215,7 +215,7 @@ fn finish_group_by(mut vm: Vm, mut hs: HofState, sp: Span) -> Val fails { Script
     for g in 0..groups.len() {
         let fitems = std.mem.replace(mut groups[g].items, [])
         let fkey = std.mem.replace(mut groups[g].key, "")
-        fields.push(MapField { key: fkey, val: Val.Arr(fitems) })
+        fields.push(MapField { key: fkey, val: Val.Arr(arr_fit(move fitems)) })
     }
     fields.sort_by(|a, b| std.text.cmp(a.key, b.key))
     release_mem(mut vm, old_m)
@@ -479,7 +479,7 @@ fn finish_sort_by_key(mut vm: Vm, mut hs: HofState, sp: Span) -> Val fails { Scr
         order = next
         width *= 2
     }
-    let out: Vec<Val> = []
+    let out: Vec<Val> = Vec.with_capacity<Val>(order.len())
     for i in 0..order.len() {
         let at = order[i]
         let item = std.mem.replace(mut hs.items[at], Val.Unit)
@@ -557,7 +557,7 @@ fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPl
             if hs.width >= hs.items.len() || hs.items.len() <= 1 {
                 release_mem(mut vm, hof_vec_items_mem(hs.items))
                 let sorted_items = std.mem.replace(mut hs.items, [])
-                return HofPlan { result: Val.Arr(sorted_items), act: HP_FINISH, args: [] }
+                return HofPlan { result: Val.Arr(arr_fit(move sorted_items)), act: HP_FINISH, args: [] }
             }
             let w = hs.width
             if kind == H_SORT {
@@ -639,7 +639,7 @@ fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPl
         if hs.idx >= hs.items.len() {
             let fin: Val = if kind == H_MAP || (kind == H_FILTER && !(hs.pivot is .Arr(_))) {
                 release_mem(mut vm, hof_vec_items_mem(hs.out))
-                Val.Arr(std.mem.replace(mut hs.out, []))
+                Val.Arr(arr_fit(std.mem.replace(mut hs.out, [])))
             } else if kind == H_MAP_VALUES || kind == H_FILTER {
                 finish_map_kv(mut vm, mut hs, sp)?
             } else if kind == H_GROUP_BY {
@@ -649,7 +649,7 @@ fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPl
                 std.mem.replace(mut hs.acc, Val.Unit)
             } else if kind == H_FLAT_MAP {
                 release_mem(mut vm, hof_vec_items_mem(hs.out))
-                Val.Arr(std.mem.replace(mut hs.out, []))
+                Val.Arr(arr_fit(std.mem.replace(mut hs.out, [])))
             } else if kind == H_COUNT {
                 release_mem(mut vm, val_mem(hs.acc))
                 std.mem.replace(mut hs.acc, Val.Unit)
@@ -659,7 +659,7 @@ fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPl
                 release_mem(mut vm, sat_u64_add(hof_vec_items_mem(hs.out), hof_vec_items_mem(hs.out_keys)))
                 let yes = std.mem.replace(mut hs.out, [])
                 let no = std.mem.replace(mut hs.out_keys, [])
-                Val.Arr([Val.Arr(yes), Val.Arr(no)])
+                Val.Arr(arr_pair(Val.Arr(arr_fit(move yes)), Val.Arr(arr_fit(move no))))
             } else if kind == H_SORT_BY_KEY {
                 finish_sort_by_key(mut vm, mut hs, sp)?
             } else if (kind == H_MIN_BY || kind == H_MAX_BY) && hs.j < hs.items.len() {

@@ -61,8 +61,9 @@ fn sb_text_result(move s: str, limits: Limits, headroom: u64, sp: Span) -> Val f
 fn sb_char_array(s: str, limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
     let est = sat_add_u64(smul_sat(s.len(), 40), 128)
     need_mem(est, headroom, sp)?
-    let out: Vec<Val> = []
-    for c in str_char_pieces(s) { out.push(Val.Text(c.clone())) }
+    let pieces = str_char_pieces(s)
+    let out: Vec<Val> = Vec.with_capacity<Val>(pieces.len())
+    for c in pieces { out.push(Val.Text(c.clone())) }
     Val.Arr(out)
 }
 
@@ -114,7 +115,7 @@ pub fn run_string_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, 
         if sep.len() == 0 { return sb_char_array(s, limits, headroom, sp)? }
         need_mem(sat_add_u64(smul_sat(s.len(), 40), 128), headroom, sp)?
         let parts = std.text.split(s, sep)
-        let out: Vec<Val> = []
+        let out: Vec<Val> = Vec.with_capacity<Val>(parts.len())
         for i in 0..parts.len() { out.push(Val.Text(parts[i].clone())) }
         return Val.Arr(out)
     }
@@ -224,7 +225,7 @@ pub fn run_string_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, 
         if recv is .Text(s) {
             need_mem(sat_add_u64(smul_sat(s.len(), 40), 128), headroom, sp)?
             let ls = std.text.lines(s)
-            let out: Vec<Val> = []
+            let out: Vec<Val> = Vec.with_capacity<Val>(ls.len())
             for i in 0..ls.len() { out.push(Val.Text(ls[i].clone())) }
             return Val.Arr(out)
         }
@@ -259,7 +260,7 @@ pub fn run_string_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, 
         if recv is .Arr(xs) {
             let vm = val_mem(recv)
             need_mem(vm + 64, headroom, sp)?
-            let out: Vec<Val> = []
+            let out: Vec<Val> = Vec.with_capacity<Val>(xs.len())
             for k in 0..xs.len() {
                 let idx = xs.len() - 1 - k
                 out.push(xs[idx].clone())
@@ -398,7 +399,7 @@ pub fn run_text_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, he
             if missing || at > s.len() || sep.len() > s.len() - at { return Val.Unit }
             let after = at + sep.len()
             if !s.is_char_boundary(at) || !s.is_char_boundary(after) { return Val.Unit }
-            return Val.Arr([Val.Text(s[0..at].clone()), Val.Text(s[after..s.len()].clone())])
+            return Val.Arr(arr_pair(Val.Text(s[0..at].clone()), Val.Text(s[after..s.len()].clone())))
         }
     }
     fail b_err("unknown string builtin", sp)

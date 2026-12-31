@@ -84,10 +84,24 @@ End-to-end peak process RSS measured with `--max-memory 67108864` (64 MiB) and l
 | One map growing in descending key order | 198 MiB (3.1x) | **93 MiB (1.45x)** |
 | Arrays of ints / small arrays / short strings pushed in a loop | 165 / 179 / 157 MiB (2.6x / 2.8x / 2.4x) | **165 / 179 / 157 MiB (2.58x / 2.80x / 2.45x)** |
 
-Worst factor observed is **about 2.8x** of the accounted budget in process RSS (driven by 72-byte `Val`
-slots vs 32-byte scalar accounting plus allocator overhead; map and array loops now land in the same
-band). To cap process RSS near `R` for untrusted scripts, set `max_memory` to about **`R / 3`** (e.g.
-`max_memory = 64 MiB` for a ~200 MiB RSS ceiling), plus keep per-script native overhead in mind.
+Arrays built by built-ins are allocated at their exact length. A vector grown one push at a time starts
+with room for five 72-byte values, which made short built-in results cost far more than charged. Peak RSS
+of a release CLI with `--max-memory 67108864`, keeping results until the memory limit stops the script,
+before and after that change:
+
+| Results kept | Before | After |
+|---|---:|---:|
+| `a.chunks(1)` / `a.chunks(3)` of 200,000 items | 307 / 185 MiB (4.8x / 2.9x) | **142 / 140 MiB (2.2x / 2.2x)** |
+| `a.enumerate()` / `a.zip(a)` of 200,000 items | 217 / 225 MiB (3.4x / 3.5x) | **144 / 151 MiB (2.3x / 2.4x)** |
+| `[1].take(1)` / `[1].filter(..)` | 371 / 371 MiB (5.8x / 5.8x) | **179 / 179 MiB (2.8x / 2.8x)** |
+| `#{k: 1}.entries()` / `"a=b".split_once("=")` / `[1].partition(..)` | 319 / 267 / 278 MiB (5.0x / 4.2x / 4.3x) | **160 / 173 / 143 MiB (2.5x / 2.7x / 2.2x)** |
+| 11-item `filter(..)` results | 266 MiB (4.2x) | **187 MiB (2.9x)** |
+
+Worst factor observed is **about 2.9x** of the accounted budget in process RSS (11-item arrays, whether
+built by a built-in or by a script's own `push` loop; driven by 72-byte `Val` slots vs 32-byte scalar
+accounting plus allocator overhead). To cap process RSS near `R` for untrusted scripts, set `max_memory`
+to about **`R / 3`** (e.g. `max_memory = 64 MiB` for a ~200 MiB RSS ceiling), plus keep per-script native
+overhead in mind.
 
 ### 4. Scripts cannot trap the host through arithmetic, indexing or UTF-8
 
@@ -165,7 +179,7 @@ are designed for untrusted scripts:
 | `Limits` field | Library default | Hard ceiling / notes | Guidance for untrusted code |
 |---|---|---|---|
 | `max_steps` | 1,000,000 | `u64` budget, includes copy/place/builtin size steps | Keep 1M for request handlers (~tens of ms typical); lower to 100k–300k for tight latency. VM instructions count steps; host native time does not. |
-| `max_memory` | 64 MiB | Live `val_mem` byte budget (real RSS can reach ~2.8x budget; see sizing above) | Lower to 4–16 MiB for small rule scripts. Budget ~3x `max_memory` for process RSS. |
+| `max_memory` | 64 MiB | Live `val_mem` byte budget (real RSS can reach ~2.9x budget; see sizing above) | Lower to 4–16 MiB for small rule scripts. Budget ~3x `max_memory` for process RSS. |
 | `max_call_depth` | 128 | VM frames (incl. HOF and callback frames) | 32–64 for simple scripts. |
 | `max_parse_depth` | 256 | Hard cap 512 (also bounds AST node heights) | Keep default 128–256. |
 | `max_string_len` | 1 MiB | Bytes per string, including error messages and displays | 16–64 KiB for short configs. |

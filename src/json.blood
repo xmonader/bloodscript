@@ -246,7 +246,7 @@ fn jparse_value(mut p: JParser, depth: u64) -> Val fails { ScriptError } {
             if sep == ']' { p.pos += 1; break }
             fail jfail(p, "expected ',' or ']' in array")
         }
-        return Val.Arr(xs)
+        return Val.Arr(arr_fit(move xs))
     }
     if b == 't' { jexpect_lit(mut p, "true")?; return Val.Bool(true) }
     if b == 'f' { jexpect_lit(mut p, "false")?; return Val.Bool(false) }

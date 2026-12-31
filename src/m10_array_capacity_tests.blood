@@ -1,0 +1,66 @@
+namespace bloodscript
+
+// `val_mem` charges 64 bytes plus 32 per scalar item for an array, so a built-in must not leave
+// a short array in the five-value buffer that `push` starts with.
+
+priv fn m10_ints(n: u64) -> Val {
+    let out: Vec<Val> = Vec.with_capacity<Val>(n)
+    for i in 0..n { out.push(Val.Int(i.to_i64())) }
+    Val.Arr(out)
+}
+
+/// Bytes allocated by one built-in call, receiver and arguments excluded.
+priv fn m10_alloc(id: u64, move recv: Val, move args: Vec<Val>) -> u64 fails { ScriptError } {
+    let lims = Limits.default()
+    let before = std.perf.heap_bytes()
+    let (_out, _, _) = run_builtin(id, move recv, mut args, lims, 1_000_000_000, Span { line: 1, col: 1 })?
+    std.perf.heap_bytes() - before
+}
+
+/// Bytes allocated for an array of exactly `n` values.
+priv fn m10_exact(n: u64) -> u64 {
+    let before = std.perf.heap_bytes()
+    let v: Vec<Val> = Vec.with_capacity<Val>(n)
+    let got = std.perf.heap_bytes() - before
+    assert v.len() == 0
+    got
+}
+
+test "m10 pushed vectors start larger than exact ones" {
+    let before = std.perf.heap_bytes()
+    let v: Vec<Val> = []
+    v.push(Val.Unit)
+    let pushed = std.perf.heap_bytes() - before
+    assert m10_exact(1) < 112 && m10_exact(2) < 208
+    assert pushed >= 360
+}
+
+test "m10 small built-in arrays are allocated at exact capacity" {
+    let none: Vec<Val> = []
+    assert m10_alloc(B_TAKE, m10_ints(3), [Val.Int(1)])? == m10_exact(1)
+    assert m10_alloc(B_SKIP, m10_ints(3), [Val.Int(2)])? == m10_exact(1)
+    assert m10_alloc(B_CHUNKS, m10_ints(3), [Val.Int(1)])? == m10_exact(3) + 3 * m10_exact(1)
+    assert m10_alloc(B_CHUNKS, m10_ints(4), [Val.Int(3)])? == m10_exact(2) + m10_exact(3) + m10_exact(1)
+    assert m10_alloc(B_ENUMERATE, m10_ints(3), move none)? == m10_exact(3) + 3 * m10_exact(2)
+    let zipped: Vec<Val> = [m10_ints(3)]
+    assert m10_alloc(B_ZIP, m10_ints(2), move zipped)? == 3 * m10_exact(2)
+    let cat: Vec<Val> = [m10_ints(1)]
+    assert m10_alloc(B_CONCAT, m10_ints(1), move cat)? == m10_exact(2)
+}
+
+test "m10 arr_fit and arr_pair hold exactly their items" {
+    let grown: Vec<Val> = []
+    grown.push(Val.Int(1))
+    let before = std.perf.heap_bytes()
+    let one = arr_fit(move grown)
+    assert std.perf.heap_bytes() - before == m10_exact(1)
+    let before_pair = std.perf.heap_bytes()
+    let two = arr_pair(Val.Int(1), Val.Int(2))
+    assert std.perf.heap_bytes() - before_pair == m10_exact(2)
+    assert one.len() == 1 && two.len() == 2
+}
+
+test "m10 array built-in results are unchanged" {
+    assert m9_show("let a = [3, 1, 2]\n[a.chunks(1), a.take(1), a.skip(2), a.enumerate(), a.zip([9]), a.partition({ x => x > 1 }), \"a=b\".split_once(\"=\"), #{ k: 1 }.entries()]")? == "[[[3], [1], [2]], [3], [2], [[0, 3], [1, 1], [2, 2]], [[3, 9]], [[3, 2], [1]], [\"a\", \"b\"], [[\"k\", 1]]]"
+    assert m9_show("let a = [3, 1, 2]\n[a.filter({ x => x > 2 }), a.map({ x => x }), a.sort(), a.sort_desc(), a.sort_by_key({ x => x }), a.flat_map({ x => [x] }), [[1], [2]].flatten(), [1, 1].unique(), json_parse(\"[1]\"), a.group_by({ x => \"k\" })]")? == "[[3], [3, 1, 2], [1, 2, 3], [3, 2, 1], [1, 2, 3], [3, 1, 2], [1, 2], [1], [1], #{\"k\": [3, 1, 2]}]"
+}

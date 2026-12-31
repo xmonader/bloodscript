@@ -99,7 +99,7 @@ impl<T: FromVal> FromVal for Vec<T> {
 
 impl<T: IntoVal> IntoVal for Vec<T> {
     fn into_val(v: Vec<T>) -> Val {
-        let out: Vec<Val> = []
+        let out: Vec<Val> = Vec.with_capacity<Val>(v.len())
         for i in 0..v.len() { out.push(T.into_val(v[i])) }
         Val.Arr(out)
     }
