@@ -1074,6 +1074,30 @@ fn op_call_builtin_place(mut vm: Vm, script: Script, bid: u64, pid: u64, argc: u
             push_val(mut vm, move ret_v, sp)?
 }
 
+fn method_arity_msg(name: str, want: u64, got: u64) -> str {
+    "wrong arity for '${name}': expected ${want}, got ${got}"
+}
+
+/// For `m.name(args)` with an added built-in name: a map holding a function under `name` calls it,
+/// as it did before the built-in existed. The receiver is below `argc` arguments on the stack.
+fn call_own_field(mut vm: Vm, script: Script, name: str, argc: u64, ti: u64, sp: Span) -> bool fails { ScriptError } {
+    let depth = vm.frames[ti].stack.len()
+    if argc >= depth { fail vm_err("builtin stack underflow", sp) }
+    let at = depth - 1 - argc
+    let own: Option<Val> = if vm.frames[ti].stack[at] is .Obj(fs) { fs.get(name) } else { .None }
+    let .Some(f) = own else { return false }
+    if !(f is .Func(_)) { return false }
+    let size = val_mem(f)
+    check_mem_fits(vm, size, sp)?
+    if size > 512 { charge_steps(mut vm, copy_extra_steps(size), sp)? }
+    let args = pop_vec_in_order(mut vm, argc, sp)?
+    let _ = pop_val(mut vm, sp)?
+    push_val(mut vm, move f, sp)?
+    for i in 0..args.len() { push_val(mut vm, std.mem.replace(mut args[i], Val.Unit), sp)? }
+    op_call_value(mut vm, script, argc, ti, sp)?
+    true
+}
+
 fn op_make_closure(mut vm: Vm, script: Script, fi: u64, src_slots: Vec<u64>, ti: u64, sp: Span) fails { ScriptError } {
             if fi >= script.fns.len() { fail vm_err("closure function index out of range", sp) }
             let ncap = script.fns[fi].n_captures
@@ -1493,26 +1517,33 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
             .LoadSelfFn=> { op_load_self_fn(mut vm, script, ti, sp)? },
             .CallCode(fi, argc, src_slots)=> { op_call_code(mut vm, script, fi, argc, src_slots, ti, sp)? },
             .CallValue(argc)=> { op_call_value(mut vm, script, argc, ti, sp)? },
-            .StartHof(hid, argc) => {
-                if argc > vm.frames[ti].stack.len() || vm.frames[ti].stack.len() - argc < 1 {
-                    fail vm_err("stack underflow in higher-order call", sp)
-                }
-                let hargs = pop_vec_in_order(mut vm, argc, sp)?
-                let recv = pop_val(mut vm, sp)?
-                if hid == H_FIND && recv is .Text(_) {
-                    let sbc = builtin_step_cost(B_STR_FIND, recv, hargs)
-                    charge_steps(mut vm, sbc, sp)?
-                    let shead = if vm.max_memory > vm.mem_bytes { vm.max_memory - vm.mem_bytes } else { 0 }
-                    let slim = vm.limits
-                    let (sret, _, _) = run_builtin(B_STR_FIND, move recv, mut hargs, slim, shead, sp)?
-                    push_val(mut vm, move sret, sp)?
-                } else {
-                    let (hs, smem) = build_hof_state(mut vm, hid, move recv, move hargs, script, sp)?
-                    if vm.frames.len() >= vm.max_call_depth {
-                        fail fail_limit_call(sp)
+            .StartHof(coded, argc) => {
+                let hid = coded % METHOD_FLAG
+                let own = coded >= METHOD_FLAG && call_own_field(mut vm, script, added_hof_name(hid) ?? "", argc, ti, sp)?
+                if !own {
+                    if coded >= METHOD_FLAG && argc != hof_want_args(hid) {
+                        fail vm_err(method_arity_msg(added_hof_name(hid) ?? "", hof_want_args(hid), argc), sp)
                     }
-                    charge_mem(mut vm, smem, sp)?
-                    vm.frames.push(Frame { fn_index: 0, ip: 0, slots: [], slot_bytes: [], stack: [], stack_bytes: [], hof: .Some(move hs) })
+                    if argc > vm.frames[ti].stack.len() || vm.frames[ti].stack.len() - argc < 1 {
+                        fail vm_err("stack underflow in higher-order call", sp)
+                    }
+                    let hargs = pop_vec_in_order(mut vm, argc, sp)?
+                    let recv = pop_val(mut vm, sp)?
+                    if hid == H_FIND && recv is .Text(_) {
+                        let sbc = builtin_step_cost(B_STR_FIND, recv, hargs)
+                        charge_steps(mut vm, sbc, sp)?
+                        let shead = if vm.max_memory > vm.mem_bytes { vm.max_memory - vm.mem_bytes } else { 0 }
+                        let slim = vm.limits
+                        let (sret, _, _) = run_builtin(B_STR_FIND, move recv, mut hargs, slim, shead, sp)?
+                        push_val(mut vm, move sret, sp)?
+                    } else {
+                        let (hs, smem) = build_hof_state(mut vm, hid, move recv, move hargs, script, sp)?
+                        if vm.frames.len() >= vm.max_call_depth {
+                            fail fail_limit_call(sp)
+                        }
+                        charge_mem(mut vm, smem, sp)?
+                        vm.frames.push(Frame { fn_index: 0, ip: 0, slots: [], slot_bytes: [], stack: [], stack_bytes: [], hof: .Some(move hs) })
+                    }
                 }
             },
             .CallScript(fi) => {
@@ -1880,16 +1911,23 @@ fn step_one(mut vm: Vm, script: Script) -> StepOut fails { ScriptError } {
                 }
             },
             .CallBuiltinPlace(bid, pid, argc) => { op_call_builtin_place(mut vm, script, bid, pid, argc, ti, sp)? },
-            .CallBuiltinValue(bid, argc) => {
-                if argc + 1 > vm.frames[ti].stack.len() { fail vm_err("builtin stack underflow", sp) }
-                let bargs = pop_vec_in_order(mut vm, argc, sp)?
-                let recv = pop_val(mut vm, sp)?
-                let headroom = if vm.max_memory > vm.mem_bytes { vm.max_memory - vm.mem_bytes } else { 0 }
-                let bcost = builtin_step_cost(bid, recv, bargs)
-                charge_steps(mut vm, bcost, sp)?
-                let lims = vm.limits
-                let (ret_v, _, _) = run_builtin(bid, move recv, mut bargs, lims, headroom, sp)?
-                push_val(mut vm, move ret_v, sp)?
+            .CallBuiltinValue(coded, argc) => {
+                let bid = coded % METHOD_FLAG
+                let own = coded >= METHOD_FLAG && call_own_field(mut vm, script, added_builtin_name(bid) ?? "", argc, ti, sp)?
+                if !own {
+                    if coded >= METHOD_FLAG && !builtin_args_ok(bid, argc + 1) {
+                        fail vm_err(builtin_bad_arity_msg(bid, added_builtin_name(bid) ?? "", argc + 1), sp)
+                    }
+                    if argc + 1 > vm.frames[ti].stack.len() { fail vm_err("builtin stack underflow", sp) }
+                    let bargs = pop_vec_in_order(mut vm, argc, sp)?
+                    let recv = pop_val(mut vm, sp)?
+                    let headroom = if vm.max_memory > vm.mem_bytes { vm.max_memory - vm.mem_bytes } else { 0 }
+                    let bcost = builtin_step_cost(bid, recv, bargs)
+                    charge_steps(mut vm, bcost, sp)?
+                    let lims = vm.limits
+                    let (ret_v, _, _) = run_builtin(bid, move recv, mut bargs, lims, headroom, sp)?
+                    push_val(mut vm, move ret_v, sp)?
+                }
             },
             .Return => {
                 let (ret, rmem) = if vm.frames[ti].stack.len() > 0 { pop_val_b(mut vm, sp)? } else { (Val.Unit, 32u64) }

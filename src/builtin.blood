@@ -33,7 +33,19 @@ pub fn builtin_by_name(name: str) -> Option<u64> {
     return stdlib_builtin_by_name(name)
 }
 
+/// Set on the id of a built-in added after 1.0 scripts existed when it is called in method form
+/// (`x.name(...)`): a map holding a function under that name still calls its own field.
+pub const METHOD_FLAG: u64 = 4_294_967_296
+
+/// Names added later are not reserved: scripts may already use them for constants and variables.
+pub fn is_added_name(name: str) -> bool {
+    if builtin_by_name(name) is .Some(bid) { return added_builtin_name(bid).is_some() }
+    if hof_by_name(name) is .Some(hid) { return added_hof_name(hid).is_some() }
+    false
+}
+
 pub fn is_builtin_name_reserved(name: str) -> bool {
+    if is_added_name(name) { return false }
     if builtin_by_name(name).is_some() { return true }
     hof_by_name(name).is_some()
 }

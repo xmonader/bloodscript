@@ -1,0 +1,132 @@
+namespace bloodscript
+
+fn m9_text(src: str) -> str fails { ScriptError } {
+    let v = run_plain(src)?
+    if v is .Text(s) { return s.clone() }
+    fail ScriptError { msg: "expected string result, got ${val_display(v)}", line: 0, col: 0 }
+}
+
+fn m9_show(src: str) -> str fails { ScriptError } {
+    val_display(run_plain(src)?)
+}
+
+fn m9_err_is(src: str, msg: str, line: u64, col: u64) -> bool {
+    let e = run_plain_err(src)
+    if e.msg == msg && e.line == line && e.col == col { return true }
+    dbg("${e.msg} @ ${e.line}:${e.col}")
+    false
+}
+
+test "m9 ord and chr" {
+    assert run_plain_int(r#""A".ord()"#)? == 65
+    assert run_plain_int(r#"ord("é")"#)? == 233
+    assert run_plain_int(r#""😀".ord()"#)? == 128512
+    assert m9_text("chr(65)")? == "A"
+    assert m9_text("chr(128512)")? == "😀"
+    assert run_plain_int("chr(0).len()")? == 1
+    assert run_plain_int("chr(1114111).ord()")? == 1114111
+    assert run_plain_int("chr(55295).ord()")? == 55295
+    assert run_plain_int("chr(57344).ord()")? == 57344
+    assert m9_err_is(r#""".ord()"#, "ord requires a one-character string", 1, 4)
+    assert m9_err_is(r#""ab".ord()"#, "ord requires a one-character string", 1, 6)
+    assert m9_err_is("ord(1)", "ord requires a string", 1, 1)
+    assert m9_err_is("chr(-1)", "chr requires a valid Unicode code point", 1, 1)
+    assert m9_err_is("chr(55296)", "chr requires a valid Unicode code point", 1, 1)
+    assert m9_err_is("chr(57343)", "chr requires a valid Unicode code point", 1, 1)
+    assert m9_err_is("chr(1114112)", "chr requires a valid Unicode code point", 1, 1)
+    assert m9_err_is("chr(9223372036854775807)", "chr requires a valid Unicode code point", 1, 1)
+    assert m9_err_is("chr(1.0)", "chr requires an integer", 1, 1)
+}
+
+test "m9 character classes" {
+    assert m9_show(r#"["09".is_digit(), "".is_digit(), "1a".is_digit(), "٣".is_digit()]"#)? == "[true, false, false, false]"
+    assert m9_show(r#"["aé".is_alpha(), "a1".is_alpha(), "".is_alpha()]"#)? == "[true, false, false]"
+    assert m9_show(r#"["a1é".is_alnum(), "a_".is_alnum(), "".is_alnum()]"#)? == "[true, false, false]"
+    assert m9_show("[\" \\t\\r\\n\\u{3000}\".is_space(), \" x\".is_space(), \"\".is_space()]")? == "[true, false, false]"
+    assert m9_show(r#"["AÉ".is_upper(), "Ab".is_upper(), "A1".is_upper(), "".is_upper()]"#)? == "[true, false, false, false]"
+    assert m9_show(r#"["aé".is_lower(), "aB".is_lower(), "a ".is_lower(), "ß".is_lower(), "".is_lower()]"#)? == "[true, false, false, false, false]"
+    assert m9_err_is("is_digit(1)", "is_digit requires a string", 1, 1)
+}
+
+test "m9 trim_start trim_end rfind split_once" {
+    assert m9_text(r#""  a b \n".trim_start()"#)? == "a b \n"
+    assert m9_text(r#""  a b \n".trim_end()"#)? == "  a b"
+    assert m9_text(r#""   ".trim_start()"#)? == ""
+    assert m9_text(r#""".trim_end()"#)? == ""
+    assert run_plain_int(r#""é😀é".rfind("é")"#)? == 2
+    assert run_plain_int(r#""abab".rfind("ab")"#)? == 2
+    assert run_plain_int(r#""abc".rfind("z")"#)? == -1
+    assert run_plain_int(r#""é😀".rfind("")"#)? == 2
+    assert run_plain_int(r#""".rfind("a")"#)? == -1
+    assert m9_show(r#""k=v=w".split_once("=")"#)? == r#"["k", "v=w"]"#
+    assert m9_show(r#""é→b".split_once("→")"#)? == r#"["é", "b"]"#
+    assert m9_show(r#""abc".split_once("z")"#)? == "()"
+    assert m9_show(r#""".split_once("=")"#)? == "()"
+    assert m9_show(r#""ab".split_once("ab")"#)? == r#"["", ""]"#
+    assert m9_show(r#""ab".split_once("")"#)? == r#"["", "ab"]"#
+    assert m9_err_is(r#""a".split_once(1)"#, "split_once separator must be a string", 1, 5)
+    assert m9_err_is(r#""a".rfind(1)"#, "rfind expects a string", 1, 5)
+    assert m9_err_is("[1].trim_start()", "trim_start requires a string", 1, 5)
+}
+
+test "m9 parse_int radix and to_radix" {
+    assert run_plain_int(r#""ff".parse_int(16)"#)? == 255
+    assert run_plain_int(r#"" -FF ".parse_int(16)"#)? == -255
+    assert run_plain_int(r#""+101".parse_int(2)"#)? == 5
+    assert run_plain_int(r#"parse_int("zz", 36)"#)? == 1295
+    assert run_plain_int(r#""42".parse_int()"#)? == 42
+    assert run_plain_int(r#""7fffffffffffffff".parse_int(16)"#)? == 9223372036854775807
+    assert m9_text(r#""-8000000000000000".parse_int(16).to_string()"#)? == "-9223372036854775808"
+    let bad = "cannot parse integer from string"
+    assert m9_err_is(r#""8000000000000000".parse_int(16)"#, bad, 1, 20)
+    assert m9_err_is(r#""-8000000000000001".parse_int(16)"#, bad, 1, 21)
+    assert m9_err_is(r#""0x1f".parse_int(16)"#, bad, 1, 8)
+    assert m9_err_is(r#""2".parse_int(2)"#, bad, 1, 5)
+    assert m9_err_is(r#""-".parse_int(10)"#, bad, 1, 5)
+    assert m9_err_is(r#""".parse_int(10)"#, bad, 1, 4)
+    assert m9_err_is(r#""1".parse_int(1)"#, "radix must be an integer in 2..=36", 1, 5)
+    assert m9_err_is(r#""1".parse_int(37)"#, "radix must be an integer in 2..=36", 1, 5)
+    assert m9_err_is("5.to_radix(\"2\")", "radix must be an integer in 2..=36", 1, 3)
+    assert m9_text("255.to_radix(16)")? == "ff"
+    assert m9_text("(-5).to_radix(2)")? == "-101"
+    assert m9_text("0.to_radix(36)")? == "0"
+    assert m9_text("35.to_radix(36)")? == "z"
+    assert m9_text("9223372036854775807.to_radix(16)")? == "7fffffffffffffff"
+    assert m9_text("(-9223372036854775807 - 1).to_radix(16)")? == "-8000000000000000"
+    assert m9_text("(-9223372036854775807 - 1).to_radix(2)")?.len() == 65
+    assert m9_err_is("1.5.to_radix(2)", "to_radix requires an integer", 1, 5)
+}
+
+test "m9 errors are catchable and limits are not" {
+    assert m9_text(r#"try { chr(-1) } catch (e) { e.message }"#)? == "chr requires a valid Unicode code point"
+    let e = Engine.create<u64>()
+    e.limits.max_string_len = 3
+    let s = e.compile("try { chr(128512) } catch (err) { 1 }")?
+    let h: u64 = 0
+    let err = match try e.run(s, mut h) {
+        .Ok(_) => ScriptError { msg: "completed", line: 0, col: 0 },
+        .Err(se) => se,
+    }
+    assert err.msg == "string length limit exceeded" && err.limit_error
+}
+
+test "m9 added names stay free for scripts" {
+    // Constants, variables and captured variables.
+    assert run_plain_int("const ord = 3\nord + 1")? == 4
+    assert run_plain_int("let chr = 3\nlet f = { => chr + 1 }\nf()")? == 4
+    assert run_plain_int("fn g() { let rfind = 2\n let f = { x => x + rfind }\n f(1) }\ng()")? == 3
+    assert run_plain_int("fn g(is_digit) { let f = { => is_digit }\n f() }\ng(9)")? == 9
+    // A free call inside a closure or nested function is the built-in.
+    assert m9_show("[65, 66].map({ n => chr(n) })")? == r#"["A", "B"]"#
+    assert run_plain_int("fn g() { fn h() { ord(\"a\") }\n h() }\ng()")? == 97
+    // A variable of that name elsewhere does not disturb closures.
+    assert run_plain_int("fn g() { let ord = 1\n ord }\nlet f = { s => ord(s) }\nf(\"a\") + g()")? == 98
+    // A map field holding a function keeps its method calls, whatever its arity.
+    assert run_plain_int("let m = #{ ord: { x => x + 1 } }\nm.ord(1)")? == 2
+    assert run_plain_int("let m = #{ chr: { => 7 } }\nm.chr()")? == 7
+    assert run_plain_int("let m = #{ rfind: { a, b => a * b } }\nm.rfind(3, 4)")? == 12
+    // A user function keeps free and method calls.
+    assert run_plain_int("fn ord(s) { 5 }\nord(\"a\") + \"a\".ord()")? == 10
+    assert m9_err_is("\"a\".ord(1)", "wrong arity for 'ord': expected 1, got 2", 1, 5)
+    assert m9_err_is("#{ a: 1 }.ord()", "ord requires a string", 1, 11)
+}

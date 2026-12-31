@@ -48,6 +48,37 @@ pub const B_FORMAT: u64 = 63
 pub const B_JSON_PARSE: u64 = 64
 pub const B_JSON_STRINGIFY: u64 = 65
 pub const B_STR_FIND: u64 = 66
+pub const B_ORD: u64 = 67
+pub const B_CHR: u64 = 68
+pub const B_IS_DIGIT: u64 = 69
+pub const B_IS_ALPHA: u64 = 70
+pub const B_IS_ALNUM: u64 = 71
+pub const B_IS_SPACE: u64 = 72
+pub const B_IS_UPPER: u64 = 73
+pub const B_IS_LOWER: u64 = 74
+pub const B_TRIM_START: u64 = 75
+pub const B_TRIM_END: u64 = 76
+pub const B_RFIND: u64 = 77
+pub const B_SPLIT_ONCE: u64 = 78
+pub const B_TO_RADIX: u64 = 79
+
+/// The name of a built-in that existing scripts may already use for their own things, else `.None`.
+pub fn added_builtin_name(bid: u64) -> Option<str> {
+    if bid == B_ORD { return .Some("ord") }
+    if bid == B_CHR { return .Some("chr") }
+    if bid == B_IS_DIGIT { return .Some("is_digit") }
+    if bid == B_IS_ALPHA { return .Some("is_alpha") }
+    if bid == B_IS_ALNUM { return .Some("is_alnum") }
+    if bid == B_IS_SPACE { return .Some("is_space") }
+    if bid == B_IS_UPPER { return .Some("is_upper") }
+    if bid == B_IS_LOWER { return .Some("is_lower") }
+    if bid == B_TRIM_START { return .Some("trim_start") }
+    if bid == B_TRIM_END { return .Some("trim_end") }
+    if bid == B_RFIND { return .Some("rfind") }
+    if bid == B_SPLIT_ONCE { return .Some("split_once") }
+    if bid == B_TO_RADIX { return .Some("to_radix") }
+    .None
+}
 
 fn smul_sat(a: u64, b: u64) -> u64 {
     a.checked_mul(b) catch { std.Overflow {} => return 4_000_000_000_000_000_000 }
@@ -131,12 +162,25 @@ pub fn stdlib_builtin_by_name(name: str) -> Option<u64> {
     if name == "format" { return .Some(B_FORMAT) }
     if name == "json_parse" { return .Some(B_JSON_PARSE) }
     if name == "json_stringify" { return .Some(B_JSON_STRINGIFY) }
+    if name == "ord" { return .Some(B_ORD) }
+    if name == "chr" { return .Some(B_CHR) }
+    if name == "is_digit" { return .Some(B_IS_DIGIT) }
+    if name == "is_alpha" { return .Some(B_IS_ALPHA) }
+    if name == "is_alnum" { return .Some(B_IS_ALNUM) }
+    if name == "is_space" { return .Some(B_IS_SPACE) }
+    if name == "is_upper" { return .Some(B_IS_UPPER) }
+    if name == "is_lower" { return .Some(B_IS_LOWER) }
+    if name == "trim_start" { return .Some(B_TRIM_START) }
+    if name == "trim_end" { return .Some(B_TRIM_END) }
+    if name == "rfind" { return .Some(B_RFIND) }
+    if name == "split_once" { return .Some(B_SPLIT_ONCE) }
+    if name == "to_radix" { return .Some(B_TO_RADIX) }
     .None
 }
 
 pub fn stdlib_args_ok(bid: u64, total: u64) -> bool {
     if bid == B_FORMAT { return total >= 1 && total <= 256 }
-    if bid == B_MIN || bid == B_MAX { return total == 1 || total == 2 }
+    if bid == B_MIN || bid == B_MAX || bid == B_PARSE_INT { return total == 1 || total == 2 }
     if bid == B_ARR_SLICE || bid == B_PAD_LEFT || bid == B_PAD_RIGHT { return total == 2 || total == 3 }
     total == stdlib_want_total(bid)
 }
@@ -148,12 +192,13 @@ pub fn stdlib_want_total(bid: u64) -> u64 {
         bid == B_FLATTEN || bid == B_UNIQUE || bid == B_SUM || bid == B_FIRST || bid == B_LAST ||
         bid == B_SORT_DESC || bid == B_ENTRIES || bid == B_ABS || bid == B_FLOOR || bid == B_CEIL ||
         bid == B_ROUND || bid == B_SQRT || bid == B_SIN || bid == B_COS || bid == B_TAN || bid == B_LOG ||
-        bid == B_JSON_PARSE || bid == B_JSON_STRINGIFY { return 1 }
+        bid == B_JSON_PARSE || bid == B_JSON_STRINGIFY ||
+        (bid >= B_ORD && bid <= B_TRIM_END) { return 1 }
     2
 }
 
 pub fn stdlib_bad_arity_msg(bid: u64, name: str, total: u64) -> str {
-    if bid == B_MIN || bid == B_MAX { return "wrong arity for '${name}': expected 1 or 2, got ${total}" }
+    if bid == B_MIN || bid == B_MAX || bid == B_PARSE_INT { return "wrong arity for '${name}': expected 1 or 2, got ${total}" }
     if bid == B_ARR_SLICE || bid == B_PAD_LEFT || bid == B_PAD_RIGHT {
         return "wrong arity for '${name}': expected 2 or 3 (including receiver), got ${total}"
     }
@@ -162,6 +207,7 @@ pub fn stdlib_bad_arity_msg(bid: u64, name: str, total: u64) -> str {
 }
 
 pub fn stdlib_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
+    if id >= B_ORD && id <= B_TO_RADIX { return text_builtin_step_cost(id, recv) }
     if id >= B_ABS && id <= B_FORMAT { return num_builtin_step_cost(id, recv, args) }
     if id >= B_ARR_SLICE && id <= B_ENTRIES { return array_builtin_step_cost(id, recv, args) }
     if id == B_JSON_PARSE {
@@ -173,6 +219,10 @@ pub fn stdlib_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
 }
 
 pub fn run_stdlib_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: Limits, headroom: u64, sp: Span) -> (Val, Val, i64) fails { ScriptError } {
+    if id >= B_ORD && id <= B_TO_RADIX {
+        let out = run_text_builtin(id, recv, args, limits, headroom, sp)?
+        return (out, Val.Unit, 0)
+    }
     if id >= B_ABS && id <= B_FORMAT {
         let out = run_num_builtin(id, recv, args, limits, headroom, sp)?
         return (out, Val.Unit, 0)

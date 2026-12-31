@@ -232,6 +232,7 @@ pub fn run_string_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, 
     if id == B_PARSE_INT {
         if !(recv is .Text(_)) { fail b_err("parse_int requires a string", sp) }
         if recv is .Text(s) {
+            if args.len() > 0 { return parse_int_radix(std.text.trim(s), args[0], sp)? }
             let t = std.text.trim(s)
             let bad = false
             let n = std.text.parse_i64(t) catch { std.Malformed { .. } => { bad = true; 0 }, std.Overflow { .. } => { bad = true; 0 } }
@@ -266,6 +267,139 @@ pub fn run_string_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, 
             return Val.Arr(out)
         }
         fail b_err("reverse requires a string or array", sp)
+    }
+    fail b_err("unknown string builtin", sp)
+}
+
+fn radix_arg(v: Val, sp: Span) -> i64 fails { ScriptError } {
+    if v is .Int(r) && r >= 2 && r <= 36 { return r }
+    fail b_err("radix must be an integer in 2..=36", sp)
+}
+
+fn digit_value(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return b.to_i64() - 48 }
+    if b >= 'a' && b <= 'z' { return b.to_i64() - 87 }
+    if b >= 'A' && b <= 'Z' { return b.to_i64() - 55 }
+    36
+}
+
+/// Accumulates downwards so that the most negative integer parses.
+fn parse_int_radix(t: str, radix_v: Val, sp: Span) -> Val fails { ScriptError } {
+    let radix = radix_arg(radix_v, sp)?
+    let neg = t.len() > 0 && t.byte(0) == '-'
+    let start: u64 = if t.len() > 0 && (t.byte(0) == '-' || t.byte(0) == '+') { 1 } else { 0 }
+    if start >= t.len() { fail b_err("cannot parse integer from string", sp) }
+    let acc: i64 = 0
+    for i in start..t.len() {
+        let d = digit_value(t.byte(i))
+        if d >= radix { fail b_err("cannot parse integer from string", sp) }
+        let scaled = acc.checked_mul(radix) catch { std.Overflow {} => fail b_err("cannot parse integer from string", sp) }
+        acc = scaled.checked_sub(d) catch { std.Overflow {} => fail b_err("cannot parse integer from string", sp) }
+    }
+    if neg { return Val.Int(acc) }
+    Val.Int(acc.checked_neg() catch { std.Overflow {} => fail b_err("cannot parse integer from string", sp) })
+}
+
+fn int_to_radix(n: i64, radix: i64) -> str {
+    let digits = "0123456789abcdefghijklmnopqrstuvwxyz"
+    let rev: Vec<u64> = []
+    let v: i64 = if n > 0 { 0 - n } else { n }
+    loop {
+        let d = (0 - v % radix).to_u64()
+        rev.push(d)
+        v = v / radix
+        if v == 0 { break }
+    }
+    let out = ""
+    if n < 0 { out.push("-") }
+    for k in 0..rev.len() {
+        let d = rev[rev.len() - 1 - k]
+        if d < 36 { out.push(digits[d..d + 1]) }
+    }
+    out
+}
+
+pub fn text_builtin_step_cost(id: u64, recv: Val) -> u64 {
+    if id == B_CHR { return 4 }
+    if id == B_TO_RADIX { return 16 }
+    let sl = if recv is .Text(s) { s.len() } else { 0 }
+    cost_add(6, sl / 4)
+}
+
+/// Character classes: digits are ASCII; the rest follow Unicode. Upper and lower mean that the
+/// character has a simple case mapping in the other direction only.
+fn char_in_class(id: u64, code: u32) -> bool {
+    if id == B_IS_DIGIT { return code >= 48 && code <= 57 }
+    let .Some(c) = std.text.Char.check(code) else { return false }
+    if id == B_IS_ALPHA { return std.text.is_alphabetic(c) }
+    if id == B_IS_ALNUM { return std.text.is_alphanumeric(c) }
+    if id == B_IS_SPACE { return std.text.is_whitespace(c) }
+    let up = std.text.upper_char(c)
+    let low = std.text.lower_char(c)
+    if id == B_IS_UPPER { return low != c && up == c }
+    up != c && low == c
+}
+
+fn all_in_class(id: u64, s: str) -> bool {
+    if s.len() == 0 { return false }
+    for c in s.chars() {
+        if !char_in_class(id, c) { return false }
+    }
+    true
+}
+
+pub fn run_text_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    if id == B_CHR {
+        let n = expect_int(recv, "chr requires an integer", sp)?
+        if n < 0 || n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF) { fail b_err("chr requires a valid Unicode code point", sp) }
+        return sb_text_result(std.text.from_scalar(n.to_u64().to_u32()), limits, headroom, sp)?
+    }
+    if id == B_TO_RADIX {
+        let n = expect_int(recv, "to_radix requires an integer", sp)?
+        let radix = radix_arg(sb_arg(args, 0, sp)?, sp)?
+        return sb_text_result(int_to_radix(n, radix), limits, headroom, sp)?
+    }
+    // Every remaining built-in works on a string receiver. Borrow it: no copy before the checks.
+    if !(recv is .Text(_)) {
+        let name = added_builtin_name(id) ?? "string method"
+        fail b_err("${name} requires a string", sp)
+    }
+    if recv is .Text(s) {
+        if id == B_ORD {
+            let code: i64 = -1
+            let count: u64 = 0
+            if s.len() <= 4 {
+                for c in s.chars() {
+                    code = c.to_i64()
+                    count += 1
+                }
+            }
+            if count != 1 { fail b_err("ord requires a one-character string", sp) }
+            return Val.Int(code)
+        }
+        if id >= B_IS_DIGIT && id <= B_IS_LOWER { return Val.Bool(all_in_class(id, s)) }
+        if id == B_TRIM_START || id == B_TRIM_END {
+            need_mem(sat_add_u64(s.len(), 64), headroom, sp)?
+            let t = if id == B_TRIM_START { std.text.trim_start(s) } else { std.text.trim_end(s) }
+            return sb_text_result(t, limits, headroom, sp)?
+        }
+        if id == B_RFIND {
+            let sub = expect_text(sb_arg(args, 0, sp)?, "rfind expects a string", sp)?
+            let missing = false
+            let at = std.text.rfind(s, sub) catch { std.NotFound { .. } => { missing = true; 0u64 } }
+            if missing || at > s.len() || !s.is_char_boundary(at) { return Val.Int(-1) }
+            return Val.Int(std.text.char_count(s[0..at]).to_i64())
+        }
+        if id == B_SPLIT_ONCE {
+            let sep = expect_text(sb_arg(args, 0, sp)?, "split_once separator must be a string", sp)?
+            need_mem(sat_add_u64(s.len(), 192), headroom, sp)?
+            let missing = false
+            let at = std.text.find(s, sep) catch { std.NotFound { .. } => { missing = true; 0u64 } }
+            if missing || at > s.len() || sep.len() > s.len() - at { return Val.Unit }
+            let after = at + sep.len()
+            if !s.is_char_boundary(at) || !s.is_char_boundary(after) { return Val.Unit }
+            return Val.Arr([Val.Text(s[0..at].clone()), Val.Text(s[after..s.len()].clone())])
+        }
     }
     fail b_err("unknown string builtin", sp)
 }

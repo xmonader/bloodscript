@@ -8,6 +8,13 @@ native with the same name shadows the built-in on **free calls** in its scope (`
 Method calls `x.f(...)` always use the higher-order or built-in method `f` for receivers that have one
 (`[1, 2].sum()` and `x.len()` still use the built-ins even if a user `sum` or `len` exists).
 
+**Later additions** (`ord`, `chr`, the `is_*` tests, `trim_start`, `trim_end`, `rfind`, `split_once`,
+`to_radix`, and the others marked *(added)* below) never take a name away from a script that already uses it:
+they can name constants and variables, a map holding a function under such a name still calls its own field
+(`m.ord(1)`), and a user `fn` or host native of that name keeps both free calls and method calls. Because the
+receiver may be such a map, a wrong argument count in *method* form is a catchable run-time error for these
+names (free calls still fail to compile).
+
 Method and free-call forms both work: `s.trim()` and `trim(s)` are the same call (`receiver` below is the
 first argument in free calls). Most built-ins are **pure**: they return a new value and leave their
 arguments unchanged. The only mutating built-ins are `push`, `pop`, `insert` and `remove` on a place
@@ -43,7 +50,14 @@ and `m[k] += 1` do `O(log n)` search and bounded leaf moves regardless of map si
 |---|---|
 | `s.split(sep)` | Array of strings split on non-empty string `sep` (`"a,b,"` gives `["a", "b", ""]`); `sep == ""` gives array of single-character strings. |
 | `arr.join(sep)` | Concatenates array of strings with `sep` between them; non-string element is a script error. |
-| `s.trim()` | New string without leading/trailing whitespace (`std.text.trim`). |
+| `s.trim()` | New string without leading/trailing ASCII whitespace. |
+| `s.trim_start()`, `s.trim_end()` *(added)* | Like `trim` on one side only (ASCII whitespace). |
+| `s.ord()`, `chr(n)` *(added)* | Code point of a one-character string (else error); the one-character string for code point `n` (surrogates and values outside `0..=0x10FFFF` are errors). |
+| `s.is_digit()` *(added)* | ASCII `0`-`9`. All `is_*` string tests are `true` only for a non-empty string whose every character qualifies. |
+| `s.is_alpha()`, `s.is_alnum()`, `s.is_space()` *(added)* | Unicode alphabetic, alphanumeric and whitespace (so `is_space` accepts more than `trim` removes). |
+| `s.is_upper()`, `s.is_lower()` *(added)* | Unicode simple case mappings: an upper (lower) character maps to another character in lower (upper) case only. Digits, spaces and unmapped letters such as `ß` are neither. |
+| `s.rfind(sub)` *(added)* | Character index of the last occurrence, or `-1` (`sub == ""` gives the length). |
+| `s.split_once(sep)` *(added)* | `[before, after]` around the first occurrence, or `()` if absent. |
 | `s.upper()`, `s.lower()` | Unicode upper/lower case conversion. |
 | `s.replace(from, to)` | Replaces non-overlapping occurrences of non-empty `from` with `to`; output checked against `max_string_len` and memory before allocating. Empty `from` is a script error. |
 | `s.find(sub)` | Character index of first occurrence of string `sub`, or `-1` if absent (`sub == ""` gives `0`). Shares `find` name with array HOF `find` and dispatches by receiver type at run time. |
@@ -53,6 +67,8 @@ and `m[k] += 1` do `O(log n)` search and bounded leaf moves regardless of map si
 | `s.chars()` | New array of 1-character strings in order. |
 | `s.lines()` | Lines split on `\n`, dropping one trailing `\r` per line and no trailing empty line after a final `\n` (`""` gives `[]`). |
 | `s.parse_int()` | Decimal `i64` after trimming whitespace; malformed or overflow string raises `"cannot parse integer from string"`. |
+| `s.parse_int(radix)` | Same in base `radix` (`2..=36`), either letter case, optional `+`/`-` sign, no `0x` prefix; overflow is an error. |
+| `n.to_radix(radix)` *(added)* | Lowercase digits of integer `n` in base `2..=36`, with a leading `-` if negative. |
 | `s.parse_float()` | `f64` after trimming whitespace; malformed or non-finite raises a positioned script error. |
 | `s.reverse()` | Characters in reverse order (new string). Also works on arrays. |
 | `s.slice(a[, b])`, `a.slice(a[, b])` | Half-open character or element slice (`a..b`, `b` defaults to length). Bounds must be non-negative integers with `0 <= a <= b <= len`, else script error. |
@@ -65,6 +81,9 @@ print(s.slice(1, 5))
 print("ab".pad_left(5, "xy"))
 print("3.5".parse_float() * 2)
 print("héllo".upper())
+print(chr("a".ord() + 1))
+print("key=a=b".split_once("="))
+print("ff".parse_int(16) + 255.to_radix(2).len())
 ```
 
 ```out
@@ -73,6 +92,9 @@ print("héllo".upper())
 xyxab
 7.0
 HÉLLO
+b
+["key", "a=b"]
+263
 ```
 
 ## Arrays and maps
