@@ -1,0 +1,62 @@
+namespace bloodscript
+
+test "m9 count flat_map find_index partition" {
+    assert m9_show("let a = [1,2,3,4]\n[a.count({ x => x % 2 == 0 }), [].count({ x => true }), count(a, { x => x > 9 })]")? == "[2, 0, 0]"
+    assert m9_show("[[1,2].flat_map({ x => [x, x] }), [1,2].flat_map({ x => [] }), [].flat_map({ x => [x] }), [1].flat_map({ x => [[x]] })]")? == "[[1, 1, 2, 2], [], [], [[1]]]"
+    assert m9_show("[[5,6,7,6].find_index({ x => x == 6 }), [5].find_index({ x => false }), [].find_index({ x => true })]")? == "[1, -1, -1]"
+    assert m9_show("[[1,2,3,4,5].partition({ x => x % 2 == 1 }), [].partition({ x => true })]")? == "[[[1, 3, 5], [2, 4]], [[], []]]"
+    assert m9_err_is("[1].count({ x => x })", "count callback must return a bool", 1, 5)
+    assert m9_err_is("[1].find_index({ x => () })", "find_index callback must return a bool", 1, 5)
+    assert m9_err_is("[1].partition({ x => 0 })", "partition callback must return a bool", 1, 5)
+    assert m9_err_is("[1].flat_map({ x => x })", "flat_map callback must return an array", 1, 5)
+    assert m9_err_is("[1].count(1)", "higher-order callback must be a function", 1, 5)
+    assert m9_err_is("[1].count({ a, b => true })", "wrong arity for callback: expected 1, got 2", 1, 5)
+    assert m9_err_is("\"ab\".count({ x => true })", "higher-order method requires an array receiver", 1, 6)
+    assert m9_err_is("[1].count()", "wrong arity for 'count': expected 1, got 0", 1, 5)
+}
+
+test "m9 sort_by_key min_by max_by" {
+    assert m9_show(r#"["bb","a","cc","d"].sort_by_key({ s => s.len() })"#)? == r#"["a", "d", "bb", "cc"]"#
+    assert m9_show(r#"let a = [3,1,2]
+[a.sort_by_key({ x => -x }), a, [].sort_by_key({ x => x }), [7].sort_by_key({ x => x }), ["b", "é", "a"].sort_by_key({ s => s })]"#)? == r#"[[3, 2, 1], [3, 1, 2], [], [7], ["a", "b", "é"]]"#
+    assert m9_show("[5, 0.5, -9223372036854775807 - 1, 9223372036854775807].sort_by_key({ x => x })")? == "[-9223372036854775808, 0.5, 5, 9223372036854775807]"
+    // The callback runs exactly once per element.
+    assert m9_show("let n = 0\nfn key(x) { n += 1\n x }\nlet r = [3,1,2].sort_by_key(key)\n[r, n]")? == "[[1, 2, 3], 3]"
+    assert m9_show(r#"let a = ["bb","a","cc","d"]
+[a.min_by({ s => s.len() }), a.max_by({ s => s.len() }), [].min_by({ s => s }), [].max_by({ s => s })]"#)? == r#"["a", "bb", (), ()]"#
+    assert m9_show("[[1,2,3].min_by({ x => 0 }), [1,2,3].max_by({ x => 0 }), [1,2,3].max_by({ x => x })]")? == "[1, 1, 3]"
+    assert m9_err_is("[1,2].min_by({ x => if x == 1 { 1 } else { \"a\" } })", "min_by keys must be mutually comparable", 1, 7)
+    assert m9_err_is("[1,2].max_by({ x => [x] })", "max_by keys must be mutually comparable", 1, 7)
+    assert m9_err_is("[1,2].sort_by_key({ x => () })", "sort_by_key keys must be mutually comparable", 1, 7)
+}
+
+test "m9 added higher-order calls nest, throw and leave names alone" {
+    assert m9_show("[[3,1],[2]].flat_map({ xs => xs.sort_by_key({ x => x }) }).partition({ x => [x].count({ y => y > 1 }) == 1 })")? == "[[3, 2], [1]]"
+    assert m9_show("try { [1,2,3].sort_by_key({ x => if x == 2 { throw \"boom\" } else { x } }) } catch (e) { e }")? == "boom"
+    assert m9_show("let r = []\nfor i in 0..3 { r.push(try { [i].count({ x => { if x == 1 { throw x }\n true } }) } catch (e) { -1 }) }\nr")? == "[1, -1, 1]"
+    assert run_plain_int("let m = #{ count: { x => x + 40 }, partition: { => 2 } }\nm.count(1) + m.partition()")? == 43
+    assert run_plain_int("let count = 0\nfor x in [1,2] { count += [x].count({ y => true }) + x - 1 }\nlet f = { => count }\nf()")? == 3
+    assert run_plain_int("fn count(xs, n) { n }\n[1].count(8) + count([], 1)")? == 9
+}
+
+test "m9 added higher-order calls keep exact memory under limits" {
+    let e = Engine.create<u64>()
+    let s = e.compile("let big = []\nfor i in 0..150 { big.push([i, \"abcdefghijklmnopqrstuvwxyz0123456789\"]) }\nlet a = big.sort_by_key({ x => -x[0] })\nlet b = big.flat_map({ x => [x[1], x] })\nlet c = big.partition({ x => x[0] % 2 == 0 })\nlet d = big.min_by({ x => x[1] })\nlet f = big.max_by({ x => x[0] })\nlet g = big.count({ x => true }) + big.find_index({ x => x[0] == 9 })\nlet r = try { big.sort_by_key({ x => x }) } catch (err) { 1 }\n1")?
+    let caps: [u64] = [30_000, 60_000, 90_000, 130_000, 200_000, 4_000_000]
+    let done_n: u64 = 0
+    let failed_n: u64 = 0
+    for cap in caps {
+        let l = e.limits
+        l.max_memory = cap
+        let vm = Vm.create(l, s)
+        let out = vm.run(s)
+        assert vm.recount_mem() == vm.memory_used()
+        if out is .Done {
+            done_n += 1
+            assert vm.memory_used() == 0
+        } else if out is .Failed(_) {
+            failed_n += 1
+        }
+    }
+    assert done_n > 0 && failed_n > 0
+}

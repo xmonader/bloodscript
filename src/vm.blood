@@ -273,6 +273,7 @@ pub fn Vm.recount_mem(vm: Vm) -> u64 {
             let total2 = total
             for i in 0..h.items.len() { total2 = sat_add_u64(total2, val_mem(h.items[i])) }
             for i in 0..h.out.len() { total2 = sat_add_u64(total2, val_mem(h.out[i])) }
+            for i in 0..h.out_keys.len() { total2 = sat_add_u64(total2, val_mem(h.out_keys[i])) }
             t = sat_add_u64(t, total2)
         }
     }

@@ -124,6 +124,34 @@ b
 | `m.map_values(cb)` | New map with same keys and `cb(value)` values (callback arity 1). |
 | `m.filter(cb)` | On a map: new map of entries where `cb(value)` returns `true` (arity 1). On an array: new array of elements where `cb(x)` is `true`. |
 
+### Higher-order array methods added later (callbacks take one element)
+
+| Name | Result and edge rules |
+|---|---|
+| `a.count(cb)` *(added)* | How many elements `cb` returns `true` for. |
+| `a.flat_map(cb)` *(added)* | Concatenation of the arrays `cb` returns (a non-array result is an error). |
+| `a.find_index(cb)` *(added)* | Index of the first element `cb` returns `true` for, or `-1`. |
+| `a.sort_by_key(cb)` *(added)* | New array sorted by key, stable; `cb` runs once per element and keys order like `sort`. |
+| `a.min_by(cb)`, `a.max_by(cb)` *(added)* | The element with the smallest or largest key (the first one on ties), `()` on an empty array. |
+| `a.partition(cb)` *(added)* | `[matching, rest]`, both in input order. |
+
+```bs
+let words = ["ccc", "a", "bb", "d"]
+print(words.sort_by_key({ w => w.len() }))
+print([words.min_by({ w => w.len() }), words.max_by({ w => w.len() })])
+print(words.partition({ w => w.len() > 1 }))
+print([words.count({ w => w < "c" }), words.find_index({ w => w == "bb" })])
+print([1, 2].flat_map({ n => [n, n * 10] }))
+```
+
+```out
+["a", "d", "bb", "ccc"]
+["a", "ccc"]
+[["ccc", "bb"], ["a", "d"]]
+[2, 2]
+[1, 10, 2, 20]
+```
+
 ### Higher-order array methods (VM frames, no host recursion)
 
 `map(cb)`, `filter(cb)`, `reduce(init, cb)` (`cb(acc, x)` arity 2), `each(cb)`, `any(cb)`, `all(cb)`,

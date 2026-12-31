@@ -11,6 +11,13 @@ pub const H_SORT: u64 = 7
 pub const H_SORT_BY: u64 = 8
 pub const H_MAP_VALUES: u64 = 9
 pub const H_GROUP_BY: u64 = 10
+pub const H_COUNT: u64 = 11
+pub const H_FLAT_MAP: u64 = 12
+pub const H_FIND_INDEX: u64 = 13
+pub const H_SORT_BY_KEY: u64 = 14
+pub const H_MIN_BY: u64 = 15
+pub const H_MAX_BY: u64 = 16
+pub const H_PARTITION: u64 = 17
 
 const HP_PUT: u64 = 0
 const HP_CALL: u64 = 1
@@ -22,6 +29,7 @@ const PH_MERGE_PASS: u64 = 2
 const PH_MERGE_BLOCK: u64 = 3
 const PH_MERGE_STEP: u64 = 4
 const PH_MERGE_WAIT: u64 = 5
+const PH_FOUND: u64 = 6
 
 pub struct HofState {
     pub kind: u64,
@@ -58,12 +66,25 @@ pub fn hof_by_name(name: str) -> Option<u64> {
     if name == "sort_by" { return .Some(H_SORT_BY) }
     if name == "map_values" { return .Some(H_MAP_VALUES) }
     if name == "group_by" { return .Some(H_GROUP_BY) }
+    if name == "count" { return .Some(H_COUNT) }
+    if name == "flat_map" { return .Some(H_FLAT_MAP) }
+    if name == "find_index" { return .Some(H_FIND_INDEX) }
+    if name == "sort_by_key" { return .Some(H_SORT_BY_KEY) }
+    if name == "min_by" { return .Some(H_MIN_BY) }
+    if name == "max_by" { return .Some(H_MAX_BY) }
+    if name == "partition" { return .Some(H_PARTITION) }
     .None
 }
 
 /// Higher-order methods that existing scripts may already use as their own names.
 pub fn added_hof_name(kind: u64) -> Option<str> {
-    let _ = kind
+    if kind == H_COUNT { return .Some("count") }
+    if kind == H_FLAT_MAP { return .Some("flat_map") }
+    if kind == H_FIND_INDEX { return .Some("find_index") }
+    if kind == H_SORT_BY_KEY { return .Some("sort_by_key") }
+    if kind == H_MIN_BY { return .Some("min_by") }
+    if kind == H_MAX_BY { return .Some("max_by") }
+    if kind == H_PARTITION { return .Some("partition") }
     .None
 }
 
@@ -206,11 +227,16 @@ fn finish_group_by(mut vm: Vm, mut hs: HofState, sp: Span) -> Val fails { Script
 }
 
 fn build_hof_state(mut vm: Vm, kind: u64, move recv: Val, move args: Vec<Val>, script: Script, sp: Span) -> (HofState, u64) fails { ScriptError } {
+    if kind == H_PARTITION {
+        // The result nests the elements one level deeper than the receiver.
+        let cap = if vm.limits.max_value_depth < 512 { vm.limits.max_value_depth } else { 512 }
+        if val_depth_of(recv, cap) >= cap { fail limit_script_err("value nesting limit exceeded", sp.line, sp.col) }
+    }
     let inp = prep_hof_input(kind, move recv, sp)?
     let items = inp.items
     let pivot_v = inp.pivot
     let a_vec = args
-    let init_v = if kind == H_REDUCE { take_arg_owned(mut a_vec, 0, sp)? } else { Val.Unit }
+    let init_v = if kind == H_REDUCE { take_arg_owned(mut a_vec, 0, sp)? } else if kind == H_COUNT { Val.Int(0) } else { Val.Unit }
     let cb_v = if kind == H_SORT { Val.Unit } else if kind == H_REDUCE { take_arg_owned(mut a_vec, 1, sp)? } else { take_arg_owned(mut a_vec, 0, sp)? }
     if kind != H_SORT {
         let ok_cb = cb_v is .Func
@@ -354,6 +380,116 @@ fn hof_push_clone_to_out(mut vm: Vm, mut hs: HofState, src_idx: u64, sp: Span) f
     charge_steps(mut vm, 1, sp)?
 }
 
+fn key_cmp(a: Val, b: Val, name: str, sp: Span) -> i64 fails { ScriptError } {
+    sort_val_cmp(a, b, sp) catch { _e => fail hof_err("${name} keys must be mutually comparable", sp) }
+}
+
+/// Folds one callback result into the state of the later additions.
+fn take_added_result(mut vm: Vm, mut hs: HofState, move v: Val, sp: Span) fails { ScriptError } {
+    let kind = hs.kind
+    if kind == H_COUNT || kind == H_FIND_INDEX || kind == H_PARTITION {
+        if !(v is .Bool) {
+            let name = added_hof_name(kind) ?? "higher-order"
+            fail hof_err("${name} callback must return a bool", sp)
+        }
+        let b = if v is .Bool(x) { x } else { false }
+        if kind == H_COUNT && b {
+            let n = if hs.acc is .Int(c) { c } else { 0 }
+            hof_set_val(mut vm, mut hs.acc, Val.Int(n + 1), sp)?
+        }
+        if kind == H_FIND_INDEX && b { hs.phase = PH_FOUND }
+        if kind == H_PARTITION {
+            if hs.idx >= hs.items.len() { fail hof_err("higher-order index error", sp) }
+            let ic = clone_budget(mut vm, hs.items[hs.idx], sp)?
+            if b {
+                hof_push_out(mut vm, mut hs.out, move ic, sp)?
+            } else {
+                hof_push_out(mut vm, mut hs.out_keys, move ic, sp)?
+            }
+        }
+    } else if kind == H_FLAT_MAP {
+        match move v {
+            .Arr(xs) => {
+                charge_steps(mut vm, xs.len(), sp)?
+                for i in 0..xs.len() {
+                    let part = std.mem.replace(mut xs[i], Val.Unit)
+                    hof_push_out(mut vm, mut hs.out, move part, sp)?
+                }
+            },
+            _ => fail hof_err("flat_map callback must return an array", sp),
+        }
+    } else if kind == H_SORT_BY_KEY {
+        hof_push_out(mut vm, mut hs.out_keys, move v, sp)?
+    } else if kind == H_MIN_BY || kind == H_MAX_BY {
+        let better = if hs.idx == 0 {
+            true
+        } else {
+            if v is .Text(s) { charge_steps(mut vm, s.len() / 16, sp)? }
+            let c = key_cmp(v, hs.acc, added_hof_name(kind) ?? "min_by", sp)?
+            if kind == H_MIN_BY { c < 0 } else { c > 0 }
+        }
+        if better {
+            hof_set_val(mut vm, mut hs.acc, move v, sp)?
+            hs.j = hs.idx
+        }
+    }
+}
+
+/// Stable bottom-up merge sort of element positions by their keys, then moves the elements into
+/// that order. All steps are charged before any comparison.
+fn finish_sort_by_key(mut vm: Vm, mut hs: HofState, sp: Span) -> Val fails { ScriptError } {
+    let n = hs.items.len()
+    let probes: u64 = 1
+    let span: u64 = 2
+    while span < n && probes < 64 {
+        span *= 2
+        probes += 1
+    }
+    let key_bytes = hof_vec_items_mem(hs.out_keys)
+    charge_steps(mut vm, sat_u64_add(8, sat_u64_add(sat_u64_mul(n, probes * 4 + 4), sat_u64_mul(key_bytes / 16, probes))), sp)?
+    check_mem_fits(vm, sat_u64_add(64, sat_u64_mul(n, 48)), sp)?
+    let order: Vec<u64> = []
+    for i in 0..n { order.push(i) }
+    let width: u64 = 1
+    while width < n {
+        let next: Vec<u64> = []
+        let lo: u64 = 0
+        while lo < n {
+            let (mid, hi) = run_bounds(n, lo, width)
+            let l = lo
+            let r = mid
+            while l < mid || r < hi {
+                let left = if l >= mid {
+                    false
+                } else if r >= hi {
+                    true
+                } else {
+                    key_cmp(hs.out_keys[order[l]], hs.out_keys[order[r]], "sort_by_key", sp)? <= 0
+                }
+                if left {
+                    next.push(order[l])
+                    l += 1
+                } else {
+                    next.push(order[r])
+                    r += 1
+                }
+            }
+            lo = hi
+        }
+        order = next
+        width *= 2
+    }
+    let out: Vec<Val> = []
+    for i in 0..order.len() {
+        let at = order[i]
+        let item = std.mem.replace(mut hs.items[at], Val.Unit)
+        let size = val_mem(item)
+        if size > 32 { release_mem(mut vm, size - 32) }
+        out.push(item)
+    }
+    Val.Arr(out)
+}
+
 fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPlan fails { ScriptError } {
     let sp = hs.span
     if ti >= vm.frames.len() { fail hof_err("higher-order frame missing", sp) }
@@ -362,7 +498,12 @@ fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPl
     if hs.phase == PH_WAIT_ELEM {
         if vm.frames[ti].stack.len() == 0 { fail hof_err("higher-order callback result missing", sp) }
         let v = pop_val(mut vm, sp)?
-        if kind == H_MAP {
+        if kind >= H_COUNT {
+            take_added_result(mut vm, mut hs, move v, sp)?
+            if kind == H_FIND_INDEX && hs.phase == PH_FOUND {
+                return HofPlan { act: HP_FINISH, args: [], result: Val.Int(hs.idx.to_i64()) }
+            }
+        } else if kind == H_MAP {
             hof_push_out(mut vm, mut hs.out, move v, sp)?
         } else if kind == H_MAP_VALUES {
             let kc = hof_src_key_clone(mut vm, hs, hs.idx, sp)?
@@ -506,6 +647,26 @@ fn plan_hof_step(mut vm: Vm, script: Script, ti: u64, mut hs: HofState) -> HofPl
             } else if kind == H_REDUCE {
                 release_mem(mut vm, val_mem(hs.acc))
                 std.mem.replace(mut hs.acc, Val.Unit)
+            } else if kind == H_FLAT_MAP {
+                release_mem(mut vm, hof_vec_items_mem(hs.out))
+                Val.Arr(std.mem.replace(mut hs.out, []))
+            } else if kind == H_COUNT {
+                release_mem(mut vm, val_mem(hs.acc))
+                std.mem.replace(mut hs.acc, Val.Unit)
+            } else if kind == H_FIND_INDEX {
+                Val.Int(-1)
+            } else if kind == H_PARTITION {
+                release_mem(mut vm, sat_u64_add(hof_vec_items_mem(hs.out), hof_vec_items_mem(hs.out_keys)))
+                let yes = std.mem.replace(mut hs.out, [])
+                let no = std.mem.replace(mut hs.out_keys, [])
+                Val.Arr([Val.Arr(yes), Val.Arr(no)])
+            } else if kind == H_SORT_BY_KEY {
+                finish_sort_by_key(mut vm, mut hs, sp)?
+            } else if (kind == H_MIN_BY || kind == H_MAX_BY) && hs.j < hs.items.len() {
+                let best = std.mem.replace(mut hs.items[hs.j], Val.Unit)
+                let size = val_mem(best)
+                if size > 32 { release_mem(mut vm, size - 32) }
+                best
             } else if kind == H_ANY {
                 Val.Bool(false)
             } else if kind == H_ALL {
