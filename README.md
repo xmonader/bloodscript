@@ -9,7 +9,7 @@ Website and live playground: https://xmonader.github.io/bloodscript/
 
 - Rich language: `i64`, `f64`, bool, unit, UTF-8 strings, arrays, maps, closures, higher-order methods,
   `match`, `throw`/`try/catch`, `const`, labels, bit operations, string slicing and string interpolation.
-- Standard library and JSON: string, array, map, numeric and JSON built-ins, all step- and memory-charged.
+- Standard library: string, array, map, number, JSON, regular expression and UTC date built-ins, all step- and memory-charged.
 - Regular expressions with bounded matching and UTC date formatting, parsing and calendar parts.
 - Modules (`import "path" as name`) with a pluggable `ModuleLoader` service and run-once module execution.
 - Batteries-included CLI: file/stdin/`-e` runs, shebang scripts, flags, teaching errors and a persistent REPL.
