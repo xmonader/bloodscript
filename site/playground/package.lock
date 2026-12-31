@@ -4,8 +4,8 @@ Lock {
       name: "bloodscript"
       url: "https://github.com/xmonader/bloodscript.git"
       version: "0.1.0"
-      commit: "ddd62fdc2de56481fb559cc0428821f931713188"
-      hash: "blake3:97346dfd80303b7d21f483abfb1f49cafd08b30b43f326e55b7ab2f3de5e814c"
+      commit: "219db63f7ec61622b66cc6ad0c2d452b549f9acf"
+      hash: "blake3:158e91fbc79bd4df63e33b2ee53510e3a502e65248789d1bb21d21207be64d10"
     }
   ]
 }
