@@ -97,6 +97,9 @@ before and after that change:
 | `#{k: 1}.entries()` / `"a=b".split_once("=")` / `[1].partition(..)` | 319 / 267 / 278 MiB (5.0x / 4.2x / 4.3x) | **160 / 173 / 143 MiB (2.5x / 2.7x / 2.2x)** |
 | 11-item `filter(..)` results | 266 MiB (4.2x) | **187 MiB (2.9x)** |
 
+Regex and date results measured the same way: kept `regex_find` maps 59 to 73 MiB (0.9x to 1.2x),
+`regex_find_all` 65 MiB (1.0x), `regex_split` 173 MiB (2.7x) and `time_parts` maps 91 MiB (1.4x).
+
 Worst factor observed is **about 2.9x** of the accounted budget in process RSS (11-item arrays, whether
 built by a built-in or by a script's own `push` loop; driven by 72-byte `Val` slots vs 32-byte scalar
 accounting plus allocator overhead). To cap process RSS near `R` for untrusted scripts, set `max_memory`
