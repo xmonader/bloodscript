@@ -61,7 +61,7 @@ integer overflow, division by zero and `i64::MIN / -1` are script errors with po
 Mixed `Int`/`Float` arithmetic produces `Float`; mixed `Int`/`Float` `==`, `!=` and `< <= > >=` compare
 exactly without rounding at `2^53`.
 
-Assignment `=` and compound `+= -= *= /= %= &= |= ^=` are expressions evaluating to unit `()`. Targets are
+Assignment `=` and compound `+= -= *= /= %= &= |= ^= <<= >>=` are expressions evaluating to unit `()`. Compound errors point at the compound operator token. Targets are
 variables or field/index places (`m.x`, `a[2].items[0]`); index expressions in a place path are evaluated
 **once**. Plain `=` to a missing final map key (`m.x = 1`, `m["x"] = 1`) inserts it. Reading a missing key,
 missing intermediate keys, or `m.x += 1` on a missing key are script errors.
@@ -298,7 +298,7 @@ while_stmt       ::= 'while' expr block
 label_stmt       ::= ( IDENT | LABEL ) ':' ( for_stmt | while_stmt | loop_block )
 
 expr             ::= assign_expr
-assign_expr      ::= coalesce_expr [ ( '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' ) assign_expr ]
+assign_expr      ::= coalesce_expr [ ( '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' | '<<=' | '>>=' ) assign_expr ]
 coalesce_expr    ::= or_expr [ '??' coalesce_expr ]
 or_expr          ::= and_expr { '||' and_expr }
 and_expr         ::= bitor_expr { '&&' bitor_expr }

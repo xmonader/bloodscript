@@ -834,7 +834,7 @@ runs files, `-e EXPR`, stdin, scripts with shebangs and an interactive/piped REP
   multi-line newlines and escapes `\n \r \t \\ \" \0` with `$$` for literal `$`. Shebang `#!` at byte 0 skipped.
 - Bitwise operators `& | ^ ~ << >>` on `Int` (other types are positioned script errors). Shift amounts must be
   in `0..63`; `<<` wraps 64-bit two's complement bits, `>>` is arithmetic floor shift. Compound bit assignments
-  `&= |= ^=` supported; `<<=` and `>>=` are not separate tokens (write `x = x << n`).
+  `&= |= ^=` and `<<= >>=` compound assignments are supported (round 9 item 4).
 - `in` operator is sugar for `contains(container, item)` at comparison precedence 6 (`2 in arr`, `"k" in map`,
   `"sub" in str`). String `< <= > >=` compare via `std.text.cmp`. String `s[i]` returns a 1-character string
   and slices `s[a..b]`, `s[..b]`, `a[1..]` are half-open non-negative character (string) or element (array)
@@ -1022,7 +1022,8 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
 - Higher-order methods iterate snapshot copies and leave their input array unchanged; closure captures are by
   value at creation, so callback reassignment does not write back to outer variables. Native/user `x.f(y)`
   method sugar passes the receiver by value (handle methods additionally require a matching registered native arity).
-- `<<=` and `>>=` compound assignment tokens are not included (use `x = x << n`); `&=`, `|=`, `^=` are included.
+- Compound assignments `+= -= *= /= %= &= |= ^= <<= >>=` are all supported; all point at the operator token
+  on range/type errors (statement-position compound assignments use the `Assign` node operator span).
   Block comments `/* ... */` are supported, nested and iterative (round 9 item 3).
 - `group_by` requires a callback returning string keys (maps have string keys only). `flatten` is one-level
   and keeps non-array scalars rather than rejecting them (documented in `docs/stdlib.md`).
@@ -1165,3 +1166,14 @@ Instructions are not time: the least loaded of the two runs had `fib12` at 1.50x
   at the outer opening `/*` line/col. Markers inside strings and `//` comments are plain text.
 - REPL `needs_more_input` tracks nested block comment depth iteratively (ignoring strings/brackets inside
   comments) so piped and interactive REPL wait for the closing `*/` and report unterminated comments at EOF.
+
+### Round 9 item 4 (`<<=` and `>>=`, compound operator spans): done
+
+- Added `TokenKind.ShlEq` and `ShlEq` (`<<=`, `>>=`), lexed before `<<`/`>>`, parsed in `parse_assign` to
+  `BinOp.Shl` / `BinOp.Shr` and lowered by the existing compound path (`LocalBinInt`, `LocalCompound` or
+  `LoadPlaceKeep` -> bin op -> `StorePlace`), so index expressions are evaluated once and shift range
+  (`0..63`) and bitwise integer type errors are identical to plain `<<` / `>>`. `&=`, `|=`, `^=` already existed.
+- Statement-position compound assignments previously used the statement start span while tail-position
+  ones used the operator span; `compile_stmt` now passes `ast.exprs[e].span` (the operator token span) to
+  `compile_assign_inner` so both point at the operator. Shift left wraps 64-bit bits and `>>` is arithmetic
+  sign-extending shift per Decision bitwise rules.

@@ -234,6 +234,10 @@ fn parse_assign(mut p: Parser) -> u64 fails { ScriptError } {
         .Some(BinOp.BOr)
     } else if t.kind == TokenKind.CaretEq {
         .Some(BinOp.BXor)
+    } else if t.kind == TokenKind.ShlEq {
+        .Some(BinOp.Shl)
+    } else if t.kind == TokenKind.ShrEq {
+        .Some(BinOp.Shr)
     } else {
         .None
     }

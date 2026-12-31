@@ -1507,7 +1507,7 @@ fn compile_stmt(sid: u64, ast: Ast, mut code: Vec<Instr>, mut c: CState, tables:
         .Expr(e) => {
             if e < ast.exprs.len() {
                 if ast.exprs[e].kind is .Assign(t_id, v_id, cop_opt) {
-                    compile_assign_inner(t_id, v_id, cop_opt, false, sp, ast, mut code, mut c, tables, mut places)?
+                    compile_assign_inner(t_id, v_id, cop_opt, false, ast.exprs[e].span, ast, mut code, mut c, tables, mut places)?
                     return
                 }
             }

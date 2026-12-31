@@ -67,6 +67,8 @@ pub enum TokenKind {
     Tilde,
     Shl,
     Shr,
+    ShlEq,
+    ShrEq,
     Const,
     Label(str),
     Let,
@@ -653,6 +655,18 @@ fn lex_at_depth(src: str, start_line: u64, start_col: u64, str_depth: u64) -> Ve
         let b2 = byte_at(src, i + 1)
         if b == '*' && b2 == '*' {
             fail ScriptError { msg: "operator '**' is not supported; use pow(a, b)", line: line, col: col }
+        }
+        if b == '<' && b2 == '<' && byte_at(src, i + 2) == '=' {
+            tokens.push(Token { kind: .ShlEq, span: span })
+            i += 3
+            col += 3
+            continue
+        }
+        if b == '>' && b2 == '>' && byte_at(src, i + 2) == '=' {
+            tokens.push(Token { kind: .ShrEq, span: span })
+            i += 3
+            col += 3
+            continue
         }
         let matched2 = true
         let kind2: TokenKind = if b == '=' && b2 == '>' {

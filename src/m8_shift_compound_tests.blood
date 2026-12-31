@@ -1,0 +1,81 @@
+namespace bloodscript
+
+test "m8 shl and shr compound assignment values and places" {
+    assert run_plain_int("let x = 3\nx <<= 4\nx")? == 48
+    assert run_plain_int("let x = 48\nx >>= 2\nx")? == 12
+    assert run_plain_int("let x = -16\nx >>= 2\nx")? == -4
+    assert run_plain_int("let x = 1\nx <<= 63\nx")? == (1 << 63)
+    assert run_plain_int("let x = -1\nx <<= 1\nx >>= 1\nx")? == -1
+    assert run_plain_int("let x = 1024\nx >>= 0\nx")? == 1024
+    assert run_plain_int("let x = 1024\nx >>= 10\nx")? == 1
+    assert run_plain_int("let x = 0\nx <<= 10\nx")? == 0
+    assert run_plain_int("let x = 1\nx <<= 5\nx")? == 32
+    assert run_plain_int("let x = 64\nx >>= 3\nx")? == 8
+
+    assert run_plain_int("let a = [1, 2, 4]\na[2] <<= 5\na[2]")? == 128
+    assert run_plain_int("let m = #{ k: 64 }\nm.k >>= 3\nm.k")? == 8
+    assert run_plain_int("let m = #{ k: [8] }\nm[\"k\"][0] <<= 2\nm.k[0]")? == 32
+    assert run_plain_int("let m = #{ b: #{ a: [16] } }\nm.b.a[0] >>= 2\nm.b.a[0]")? == 4
+
+    // & ^= |= still work and compose with shift compound assignments
+    assert run_plain_int("let x = 0xff\nx <<= 4\nx &= 0xff0\nx |= 3\nx ^= 1\nx >>= 4\nx")? == 0xff
+
+    // place index expressions are evaluated exactly once
+    assert run_plain_int("let a = [4, 8, 16]\nlet k = 1\na[k] <<= 3\na[1]")? == 64
+}
+
+fn next_idx_counted(mut h: TestHost, mut c: Call) {
+    h.hits += 1
+    c.ret = .Int(1)
+}
+
+test "m8 shl shr compound index expressions evaluated once" {
+    let e = Engine.create<TestHost>()
+    e.register("next_idx_once", 0, next_idx_counted, "return 1 and count call")
+    let s = e.compile("let a = [10, 20, 30]\na[next_idx_once()] <<= 3\na[1]")?
+    let h = TestHost { hits: 0, acc: 0 }
+    assert val_eq(e.run(s, mut h)?, .Int(160)) && h.hits == 1
+
+    let s2 = e.compile("let m = #{ b: [3, 8] }\nm.b[next_idx_once()] >>= 1\nm.b[1]")?
+    assert val_eq(e.run(s2, mut h)?, .Int(4)) && h.hits == 2
+
+    let s3 = e.compile("let a = [4, 8]\na[0] <<= next_idx_once()\na[0]")?
+    let h3 = TestHost { hits: 0, acc: 0 }
+    assert val_eq(e.run(s3, mut h3)?, .Int(8)) && h3.hits == 1
+}
+
+test "m8 shl shr compound errors match plain ops at operator position" {
+    let cases = ["let x = 1\nx <<= 64\nx", "let x = 1\nx <<= -1\nx", "let x = 1\nx >>= 64\nx", "let x = 1\nx >>= -5\nx"]
+    let plains = ["let x = 1\nx = x << 64\nx", "let x = 1\nx = x << -1\nx", "let x = 1\nx = x >> 64\nx", "let x = 1\nx = x >> -5\nx"]
+    for i in 0..cases.len() {
+        let ec = run_plain_err(cases[i])
+        let ep = run_plain_err(plains[i])
+        assert ec.msg == "shift amount must be in 0..63"
+        assert ec.msg == ep.msg
+        assert ep.line == 2
+        assert ep.col == 7
+        assert ec.line == 2
+        assert ec.col == 3
+    }
+
+    let e1 = run_plain_err("let x = 1.5\nx <<= 2")
+    assert e1.msg == "bitwise operators require integers"
+    assert e1.line == 2
+    assert e1.col == 3
+    let e2 = run_plain_err("let x = 2\nx >>= \"a\"")
+    assert e2.msg == "bitwise operators require integers"
+    assert e2.line == 2
+    assert e2.col == 3
+
+    let ep1 = run_plain_err("let m = #{ v: [3] }\nm.v[0] <<= 65")
+    let ep2 = run_plain_err("let m = #{ v: [3] }\nm.v[0] = m.v[0] << 65")
+    assert ep1.msg == ep2.msg
+    assert ep1.line == 2
+    assert ep1.col == 8
+    assert ep2.line == 2
+    assert ep2.col == 17
+    assert run_plain_err("let m = #{ v: [3] }\nm.v[0] >>= -1").msg == "shift amount must be in 0..63"
+
+    // failing compound shift leaves variable unchanged when caught
+    assert run_plain_int("let x = 8\ntry { x <<= 99 } catch (e) { () }\nx")? == 8
+}

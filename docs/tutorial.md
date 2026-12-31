@@ -85,7 +85,8 @@ Arrays are `[1, 2]`; maps have string keys `#{ name: "ana", age: 30 }` (or quote
 sorted keys. Assignment, arguments and storage copy containers: `let b = a` makes an independent copy.
 Nested assignment `m.items[0] = ...` and mutating built-in methods on place receivers (`push`, `pop`,
 `insert`, `remove`) modify in place without copying intermediate containers. Index expressions in a
-compound or nested assignment are evaluated exactly once. Reading a missing map key (`m.nope`) is an
+compound or nested assignment are evaluated exactly once. Compound operators include arithmetic
+`+= -= *= /= %=` and bitwise/shift `&= |= ^= <<= >>=` (shift amounts must be `0..63`), and evaluate to `()`. Reading a missing map key (`m.nope`) is an
 error, while `=` to a missing key inserts it. **Careful:** mutating methods `push`, `pop`, `insert` and
 `remove` return a value (or `()` for `push`/`insert`) and mutate the place — write `a.push(x)`, never
 `a = a.push(x)` (the second overwrites `a` with unit `()`). Plain `len`, `keys()`, `values()` and `m.get(k, d)`
