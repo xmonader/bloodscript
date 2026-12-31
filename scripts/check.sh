@@ -38,7 +38,7 @@ if ! blood build bloodscript_cli.main -o "$SHARED_BIN"; then
     exit 1
 fi
 
-echo "== wave 1: parallel check, lint, tests, fuzz and seed sweeps, hostile smoke, CLI integration, 33 golden examples =="
+echo "== wave 1: parallel check, lint, tests, fuzz and seed sweeps, hostile smoke, CLI integration, 34 golden examples =="
 run_job check blood check &
 P1=$!
 run_job lint blood lint &

@@ -1,0 +1,68 @@
+/* 34: live top variables with fns, B-tree maps, nested block comments and <<= >>=.
+   Outer comment with nested /* inner comment */ inside still open. */
+let live_hits = 0
+
+// Declared before some top-level `let`s below; called only after they run.
+fn record_delta(k, delta) {
+    /* inline block comment around += */ table[k] += delta
+    live_hits += 1
+}
+
+fn hot_inc() {
+    stats.hot += 1
+}
+
+let table = #{}
+let stats = #{ hot: 0, tag: "ok" }
+
+/* Build a 30,000-entry map in permuted order (no hashing: sorted iteration guaranteed). */
+for i in 0..30000 {
+    let k = (i * 7919) % 30000
+    table["key_$k"] = k
+}
+
+// Block comment with a newline separates statements just like a plain newline:
+let before_sep = 11 /* newline inside block comment follows
+*/ let after_sep = 31
+
+for round in 0..25 {
+    table["key_${round * 100}"] += 1000 + round
+    live_hits += 1
+    stats.hot += 2
+}
+
+fn bump_stats() {
+    record_delta("key_1000", 5)
+    table["inserted_by_fn"] = 777
+}
+bump_stats()
+
+/* Snapshot capture contrast: closure snapshots live_hits now, fn bump_stats reads live table. */
+let snap_hits = { => live_hits }
+record_delta("key_2000", 9)
+
+// Shift compound assignments on variables and nested map places, with comments in between.
+let flags = 3
+flags <<= 5 /* shift left 5 */
+flags |= 3
+stats["bits"] = 0x64
+stats.bits <<= 2
+stats.bits >>= 1
+table["shift_cell"] = [12, 40]
+table["shift_cell"][1] >>= 3
+
+// Remove some keys and read via get so missing-key paths stay clean.
+for r in 0..100 { let _ = table.remove("key_${r}") }
+
+let sum_sample = 0
+for k in ["key_1000", "key_2000", "inserted_by_fn"] { sum_sample += table[k] }
+
+print("before+after sep -> ${before_sep + after_sep}")
+print("map len -> ${table.len()}")
+print("live_hits -> ${live_hits}, closure snapshot -> ${snap_hits()}")
+print("stats.hot -> ${stats.hot}")
+print("key_1000 -> ${table["key_1000"]}, key_2000 -> ${table["key_2000"]}")
+print("sum_sample -> ${sum_sample}")
+print("flags -> ${flags}, stats.bits -> ${stats.bits}, cell[1] -> ${table["shift_cell"][1]}")
+print("comment in interp -> ${/* } brace inside comment */ 6 << 2}")
+print("literal marker string -> " + "/* not a comment */")

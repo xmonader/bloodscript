@@ -983,14 +983,14 @@ runs files, `-e EXPR`, stdin, scripts with shebangs and an interactive/piped REP
   tested with piped stdin both in unit tests and subprocess integration tests.
 - Teaching errors: source line with caret (`format_error_with_source`) and did-you-mean hints for variables,
   functions, methods and map fields, printed by the CLI and unit-tested with exact strings.
-- **33 example programs** under `examples/scripts/` (exceeds the minimum 25) covering text processing, CSV and
+- **34 example programs** under `examples/scripts/` (exceeds the minimum 25) covering text processing, CSV and
   JSON reports, business rules, civil date math, expression and CSV parsers, Monte Carlo and Game of Life
   simulations, BFS and Dijkstra graph algorithms, knapsack and edit-distance/LCS dynamic programming, a
   bytecode interpreter, two text games driven by scripted stdin, modules, files and processes, closures,
   `match`, bit operations, JSON config merge, RPN calculator, Hanoi recursion and error recovery.
   **Expected outputs were derived independently in Python** (`scripts/derive_examples.py`: Python `datetime`,
   `csv`, `json`, `heapq`, `ast`, `subprocess`, `Decimal` and pure Python reference algorithms — never calling
-  bloodscript). `scripts/verify_examples.py` runs all 33 via the built CLI and asserts exact byte-for-byte
+  bloodscript). `scripts/verify_examples.py` runs all 34 via the built CLI and asserts exact byte-for-byte
   stdout equality and exit code 0 inside `make check`.
 - Docs delivered: one-screen `README.md` with Apache-2.0 license note, install/embed/run steps; `docs/tutorial.md`,
   `docs/language.md` (complete reference with EBNF grammar), `docs/stdlib.md`, updated `docs/security.md` and
@@ -1019,26 +1019,32 @@ Exact command: `blood bench --samples 11 --warmup-ms 80 --min-ms 150` (full `ben
   recorded in the Part 1 section above); full-suite `blood bench` above measured **123,594 ns vs Lua 82,099 ns
   (1.51x)** after adding M6 language/stdlib work. Step ceilings in `src/m5_cost_tests.blood` still pass.
 
-### Known gaps and deliberate tradeoffs after milestone 6
+### Remaining deliberate tradeoffs and design boundaries (updated round 9)
 
-- Maps use hash-free `ScriptMap` (B+ tree) since round 9: insert/remove/`m[k] = v`/`m[k] += 1` are `O(log n)`
-  real work and steps with bounded leaf shifts, no longer the old `O(n)` Vec-shift tradeoff. Copying, equality,
-  display and materializing `keys()`/`values()`/`entries()`/`for` snapshots remain linear and charged linearly.
-- `import` is top-level only (static module graph resolved at compile time); modules run once per script run,
-  not cached across separate `Engine.run` invocations of the same `Script`. Module top-level `fn`s are `live_tops` closure units inside their module
-  wrapper (they access module top `let` slots live and sibling module functions through closure values or
-  `CallCode` with zero top captures). Plain script and module top-level `fn`s share top-level `let` variables live via VM top slots (round 9 item 1);
-  closures and nested `fn`s still capture values by value at creation.
-- Higher-order methods iterate snapshot copies and leave their input array unchanged; closure captures are by
-  value at creation, so callback reassignment does not write back to outer variables. Native/user `x.f(y)`
-  method sugar passes the receiver by value (handle methods additionally require a matching registered native arity).
-- Compound assignments `+= -= *= /= %= &= |= ^= <<= >>=` are all supported; all point at the operator token
-  on range/type errors (statement-position compound assignments use the `Assign` node operator span).
-  Block comments `/* ... */` are supported, nested and iterative (round 9 item 3).
+Former round-9 limits now closed: top-level `fn`s sharing live top-level `let` variables (item 1), map
+insert/remove scaling on sorted `Vec` (item 2), nested `/* ... */` block comments (item 3) and `<<=`/`>>=`
+plus compound operator positions (item 4). Remaining deliberate tradeoffs are:
+
+- Maps (`ScriptMap` B+ tree) do insert/remove/`m[k] = v`/`m[k] += 1` in `O(log n)` real work and steps with
+  bounded leaf shifts; copying, equality, display and materializing `keys()`/`values()`/`entries()`/`for`
+  snapshots remain linear in entries and charged linearly. `Val.Obj` now carries `ScriptMap` (breaking
+  payload-type change documented with migration API in `docs/embedding.md`; `Call.map` still returns a
+  `Vec<MapField>` snapshot and `Call.script_map` returns `ScriptMap`). Map keys are strings only.
+- Live top-level variables: closures and nested `fn`s still capture by value at creation (documented
+  contrast). Reading a top variable before its `let` runs is a catchable runtime error; plain assignment
+  `x = v` sets it. `Scope` uncaught chunk/`call_in_scope` errors discard that call's uncommitted global
+  writes (matching previous `Scope` runs); errors caught inside script keep assignments.
+- Higher-order methods iterate snapshot copies and leave their input array unchanged. Native/user
+  `x.f(y)` method sugar passes the receiver by value (handle methods additionally require a registered
+  native with matching `argc + 1` arity).
+- `import` is top-level only (static module graph resolved at compile time); modules run once per script
+  run, not cached across separate `Engine.run` invocations of the same `Script`. Module export maps are
+  snapshots of values (module `fn` values inside them still operate on live module variables).
 - `group_by` requires a callback returning string keys (maps have string keys only). `flatten` is one-level
   and keeps non-array scalars rather than rejecting them (documented in `docs/stdlib.md`).
-- `json_parse` error line/col fields are relative to the JSON input string (with script call position in the
-  VM trace frame); documented in `docs/stdlib.md`.
+- `json_parse` error line/col fields are relative to the JSON input string (with script call position in
+  the VM trace frame); documented in `docs/stdlib.md`. `<<=`/`>>=` included; block comments `/* ... */`
+  included and nested. Comment markers inside strings or `//` comments remain plain text.
 - No GitHub Actions CI workflow is added (still no guaranteed hermetic Blood 0.0.25 installer on hosted CI
   runners); `make check` is the self-contained local gate script (`scripts/check.sh`).
 
@@ -1259,3 +1265,38 @@ Instructions are not time: the least loaded of the two runs had `fib12` at 1.50x
   `src/m7_capture_tests.blood`) comparing independent lexical/shadowing/snapshot evaluator, module sharing and
   per-run independence, Scope semantics, REPL live sharing, move/capture non-regression.
 - Fuzz seeds extended with live top-variable + closure/block-comment/shift seeds in `src/m5_fuzz_tests.blood`.
+
+### Round 9 final example, fuzz extensions and `blood bench --hw` instruction check
+
+- Golden example `examples/scripts/34_live_maps_comments_shifts.bs` uses all four round-9 items together
+  (live top variables shared across fns with closure snapshot contrast, 30,000-entry B-tree map build /
+  compound updates / `m[k] += 1` / remove / sorted `keys()`, nested block comments including newline
+  statement separation and `}` inside `${}` interpolation, and `<<=`/`>>=` on variables and nested map
+  places). Expected output is derived independently in Python in `scripts/derive_examples.py`
+  (pure Python dict/arithmetic model, never invokes bloodscript) and verified byte-exact by
+  `scripts/verify_examples.py` (all 34 golden examples pass). Total golden examples: **34**.
+- Fuzz `token_pool` extended with `/*`, `*/`, nested comment runs, `<<=`, `>>=` and unterminated `/*\n`;
+  `fuzz_seed_scripts` extended with nested block comments, block-comment newlines, interpolation comments,
+  live top variables with closures/shifts/unset-read try-catch, and 500-entry map insert/remove churn.
+- Instruction-count gate: no wall-clock timing benchmarks were run and no new timing numbers recorded.
+  Command used for both baseline and final runs (baseline saved before round-9 edits):
+  `blood bench --hw --samples 21 --warmup-ms 50 --min-ms 50 --json`. Two final runs agreed to within 0.001%.
+  Every benchmark's `instr_per_iter` before/after ratio is <= 1.05 (maximum 1.0458):
+
+| Benchmark (`bloodscript_bench.*`) | before instr/iter | after instr/iter | after/before |
+|---|---:|---:|---:|
+| `bench_bs_array_build_3000` | 4,147,815 | 4,187,935 | 1.0097x |
+| `bench_bs_array_iter_1500` | 6,778,493 | 6,912,849 | 1.0198x |
+| `bench_bs_fib12` | 1,105,601 | 1,125,139 | 1.0177x |
+| `bench_bs_local_handoff_64` | 2,815,230 | 2,850,893 | 1.0127x |
+| `bench_bs_loop_20k` | 9,125,712 | 9,506,355 | 1.0417x |
+| `bench_bs_nested_store_10k` | 45,217,961 | 47,289,273 | 1.0458x |
+| `bench_map_sorted_vec_contains_256` | 36,252 | 36,411 | 1.0044x |
+| `bench_map_secure_map_contains_256` | 12,282 | 12,282 | 1.0000x |
+
+  (`bench_lua_*` ratios to their own baseline are all 1.0000x except `fib12` 0.9991x.)
+  bloodscript/`pkg/lua` `instr_per_iter` ratios before -> after (same `--hw` runs):
+  `array_build_3000` 0.4702 -> **0.4747**; `array_iter_1500` 1.3484 -> **1.3750**; `fib12` 1.1946 -> **1.2168**
+  (1.2167 on repeat run); `loop_20k` 0.8116 -> **0.8454**; `nested_store_10k` 0.9784 -> **1.0232**.
+  All 34 golden examples pass `verify_examples` and all doc code blocks (12 `blood`, 19 `bs`+`out`, 3 `sh`+`out`)
+  pass `check_docs.py` inside `make check`.

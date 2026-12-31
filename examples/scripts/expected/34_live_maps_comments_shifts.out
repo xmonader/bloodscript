@@ -1,0 +1,9 @@
+before+after sep -> 42
+map len -> 29902
+live_hits -> 27, closure snapshot -> 26
+stats.hot -> 50
+key_1000 -> 2015, key_2000 -> 3029
+sum_sample -> 5821
+flags -> 99, stats.bits -> 200, cell[1] -> 5
+comment in interp -> 24
+literal marker string -> /* not a comment */

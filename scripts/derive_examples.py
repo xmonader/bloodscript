@@ -550,6 +550,49 @@ def derive():
     out33.append(f"grid search -> {found}")
     res["33_labelled_loops"] = "\n".join(out33) + "\n"
 
+    # 34 - independent Python reference for live top vars, dict scale ops, block comments and shifts.
+    py_table = {}
+    for i in range(30000):
+        k = (i * 7919) % 30000
+        py_table[f"key_{k}"] = k
+    py_hits = 0
+    py_hot = 0
+    for _round in range(25):
+        py_table[f"key_{_round * 100}"] += 1000 + _round
+        py_hits += 1
+        py_hot += 2
+    # bump_stats -> record_delta("key_1000", 5) and insert inserted_by_fn
+    py_table["key_1000"] += 5
+    py_hits += 1
+    py_table["inserted_by_fn"] = 777
+    py_snap_hits = py_hits  # closure snapshots live_hits now
+    # record_delta("key_2000", 9)
+    py_table["key_2000"] += 9
+    py_hits += 1
+    py_flags = 3
+    py_flags = ((py_flags << 5) & 0xFFFFFFFFFFFFFFFF)
+    py_flags = py_flags | 3
+    py_bits = 0x64
+    py_bits = (py_bits << 2) & 0xFFFFFFFFFFFFFFFF
+    py_bits = py_bits >> 1
+    py_table["shift_cell"] = [12, 40]
+    py_table["shift_cell"][1] = py_table["shift_cell"][1] >> 3
+    for r in range(100):
+        py_table.pop(f"key_{r}", None)
+    py_sum_sample = py_table["key_1000"] + py_table["key_2000"] + py_table["inserted_by_fn"]
+    out34 = [
+        f"before+after sep -> {11 + 31}",
+        f"map len -> {len(py_table)}",
+        f"live_hits -> {py_hits}, closure snapshot -> {py_snap_hits}",
+        f"stats.hot -> {py_hot}",
+        f"key_1000 -> {py_table['key_1000']}, key_2000 -> {py_table['key_2000']}",
+        f"sum_sample -> {py_sum_sample}",
+        f"flags -> {py_flags}, stats.bits -> {py_bits}, cell[1] -> {py_table["shift_cell"][1]}",
+        f"comment in interp -> {6 << 2}",
+        "literal marker string -> /* not a comment */",
+    ]
+    res["34_live_maps_comments_shifts"] = "\n".join(out34) + "\n"
+
     EXP.mkdir(parents=True, exist_ok=True)
     bs_names = {p.stem for p in EX.glob("*.bs")}
     assert set(res.keys()) == bs_names, f"mismatch: missing={bs_names - set(res)} extra={set(res) - bs_names}"
