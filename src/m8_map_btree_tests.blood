@@ -80,26 +80,35 @@ test "m8 map sorted iteration independent of insert order and churn" {
     assert mut_done
 }
 
-test "m8 map 100k entries insert remove store compound steps stay near 10k per-op cost" {
+/// Each 100k-entry case is its own test so the runner can schedule them side by side.
+fn btm_check_100k_ops(setup_l: str) fails { ScriptError } {
     let comb_tail = "for i in 0..1000 { m.insert(\"n$$i\", i) }\nlet l1 = m.len()\nfor i in 0..1000 { m[\"idx$$i\"] = i }\nlet l2 = m.len()\nfor i in 0..1000 { m.remove(\"k$$i\") }\nlet l3 = m.len()\nfor i in 0..1000 { m[\"k$${i+5000}\"] = i * 5 }\nlet l4 = m.len()\nfor i in 0..1000 { m[\"k$${i+9000}\"] += 1 }\nlet l5 = m.len()\n[l1, l2, l3, l4, l5, m[\"k5000\"]]"
     let setup_s = "let m = #{}\nfor i in 0..10000 { m[\"k$$i\"] = i }\n0"
     let (ds10, _) = btm_delta(setup_s, comb_tail)?
+    let (dl, vl) = btm_delta(setup_l, comb_tail)?
+    assert val_eq(vl, .Arr([Val.Int(101000), Val.Int(102000), Val.Int(101000), Val.Int(101000), Val.Int(101000), Val.Int(0)]))
+    assert dl < ds10 * 2 + 20_000
+}
 
-    let setups_l: Vec<str> = [
-        "let m = #{}\nfor i in 0..100000 { m[\"k$$i\"] = i }\n0",
-        "let m = #{}\nfor i in 0..100000 { m[\"k$${99999 - i}\"] = i }\n0",
-        "let m = #{}\nfor i in 0..100000 { let k = (i * 7919) % 100000\nm[\"k$$k\"] = i }\n0",
-    ]
-    for sl in setups_l {
-        let (dl, vl) = btm_delta(sl, comb_tail)?
-        assert val_eq(vl, .Arr([Val.Int(101000), Val.Int(102000), Val.Int(101000), Val.Int(101000), Val.Int(101000), Val.Int(0)]))
-        assert dl < ds10 * 2 + 20_000
-    }
+test "m8 map 100k ascending entries keep insert remove store compound steps near 10k per-op cost" {
+    btm_check_100k_ops("let m = #{}\nfor i in 0..100000 { m[\"k$$i\"] = i }\n0")?
+}
 
+test "m8 map 100k descending entries keep insert remove store compound steps near 10k per-op cost" {
+    btm_check_100k_ops("let m = #{}\nfor i in 0..100000 { m[\"k$${99999 - i}\"] = i }\n0")?
+}
+
+test "m8 map 100k permuted entries keep insert remove store compound steps near 10k per-op cost" {
+    btm_check_100k_ops("let m = #{}\nfor i in 0..100000 { let k = (i * 7919) % 100000\nm[\"k$$k\"] = i }\n0")?
+}
+
+test "m8 map small and 100k entry maps store within one step bound" {
     let (ds4, _) = btm_delta("let m = #{a:1,b:2,c:3,d:4}\n0", "for i in 0..200 { m[\"z$$i\"] = i }\nm.len()")?
-    let (ds100k, _) = btm_delta(setups_l[0].clone(), "for i in 0..200 { m[\"z$$i\"] = i }\nm.len()")?
+    let (ds100k, _) = btm_delta("let m = #{}\nfor i in 0..100000 { m[\"k$$i\"] = i }\n0", "for i in 0..200 { m[\"z$$i\"] = i }\nm.len()")?
     assert ds4 < ds100k && ds4 < 30_000
+}
 
+test "m8 map 100k entries survive removing and reinserting half" {
     let big_check = "let m = #{}\nfor i in 0..100000 { m[\"k$$i\"] = i }\nfor i in 0..50000 { m.remove(\"k$${i * 2}\") }\nfor i in 0..50000 { m[\"k$${i * 2}\"] = i }\n[m.len(), m[\"k0\"], m[\"k1\"], m[\"k99999\"], m.keys()[0], m.keys()[99999]]"
     let bv = btm_plain_cap(big_check, 300_000_000)?
     assert val_display(bv) == "[100000, 0, 1, 99999, \"k0\", \"k99999\"]"
