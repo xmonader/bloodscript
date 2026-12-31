@@ -71,6 +71,10 @@ pub const B_ATAN2: u64 = 86
 pub const B_TRUNC: u64 = 87
 pub const B_SIGN: u64 = 88
 pub const B_IS_NAN: u64 = 89
+pub const B_TAKE: u64 = 90
+pub const B_SKIP: u64 = 91
+pub const B_CHUNKS: u64 = 92
+pub const B_IS_EMPTY: u64 = 93
 
 /// The name of a built-in that existing scripts may already use for their own things, else `.None`.
 pub fn added_builtin_name(bid: u64) -> Option<str> {
@@ -97,6 +101,10 @@ pub fn added_builtin_name(bid: u64) -> Option<str> {
     if bid == B_TRUNC { return .Some("trunc") }
     if bid == B_SIGN { return .Some("sign") }
     if bid == B_IS_NAN { return .Some("is_nan") }
+    if bid == B_TAKE { return .Some("take") }
+    if bid == B_SKIP { return .Some("skip") }
+    if bid == B_CHUNKS { return .Some("chunks") }
+    if bid == B_IS_EMPTY { return .Some("is_empty") }
     .None
 }
 
@@ -205,6 +213,10 @@ pub fn stdlib_builtin_by_name(name: str) -> Option<u64> {
     if name == "trunc" { return .Some(B_TRUNC) }
     if name == "sign" { return .Some(B_SIGN) }
     if name == "is_nan" { return .Some(B_IS_NAN) }
+    if name == "take" { return .Some(B_TAKE) }
+    if name == "skip" { return .Some(B_SKIP) }
+    if name == "chunks" { return .Some(B_CHUNKS) }
+    if name == "is_empty" { return .Some(B_IS_EMPTY) }
     .None
 }
 
@@ -224,7 +236,8 @@ pub fn stdlib_want_total(bid: u64) -> u64 {
         bid == B_ROUND || bid == B_SQRT || bid == B_SIN || bid == B_COS || bid == B_TAN || bid == B_LOG ||
         bid == B_JSON_PARSE || bid == B_JSON_STRINGIFY ||
         (bid >= B_ORD && bid <= B_TRIM_END) ||
-        (bid >= B_EXP && bid <= B_ATAN) || (bid >= B_TRUNC && bid <= B_IS_NAN) { return 1 }
+        (bid >= B_EXP && bid <= B_ATAN) || (bid >= B_TRUNC && bid <= B_IS_NAN) ||
+        bid == B_IS_EMPTY { return 1 }
     2
 }
 
@@ -240,6 +253,7 @@ pub fn stdlib_bad_arity_msg(bid: u64, name: str, total: u64) -> str {
 pub fn stdlib_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
     if id >= B_ORD && id <= B_TO_RADIX { return text_builtin_step_cost(id, recv) }
     if id >= B_EXP && id <= B_IS_NAN { return 4 }
+    if id >= B_TAKE && id <= B_IS_EMPTY { return seq_builtin_step_cost(id, recv) }
     if id >= B_ABS && id <= B_FORMAT { return num_builtin_step_cost(id, recv, args) }
     if id >= B_ARR_SLICE && id <= B_ENTRIES { return array_builtin_step_cost(id, recv, args) }
     if id == B_JSON_PARSE {
@@ -257,6 +271,10 @@ pub fn run_stdlib_builtin(id: u64, move recv: Val, mut args: Vec<Val>, limits: L
     }
     if id >= B_EXP && id <= B_IS_NAN {
         let out = run_math_builtin(id, recv, args, sp)?
+        return (out, Val.Unit, 0)
+    }
+    if id >= B_TAKE && id <= B_IS_EMPTY {
+        let out = run_seq_builtin(id, recv, args, limits, headroom, sp)?
         return (out, Val.Unit, 0)
     }
     if id >= B_ABS && id <= B_FORMAT {

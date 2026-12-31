@@ -101,6 +101,9 @@ b
 
 | Name | Result and edge rules |
 |---|---|
+| `a.take(n)`, `a.skip(n)` *(added)* | New array of the first `n` elements, or of all but the first `n`; `n >= 0`, and past the end is fine. |
+| `a.chunks(n)` *(added)* | New array of consecutive slices of length `n >= 1`; the last may be shorter (`[]` gives `[]`). |
+| `x.is_empty()` *(added)* | `true` for a string, array or map with no characters, elements or entries. |
 | `a.concat(b)` | New array with elements of `a` then `b`. |
 | `a.reverse()` | New array with elements in reverse order. |
 | `a.index_of(v)` | Index of first element equal (`==`) to `v`, or `-1`. |
@@ -138,6 +141,8 @@ let m = #{ b: 2, a: 1 }
 print(m.merge(#{ a: 10, c: 3 }))
 print(#{ a: 1, b: 3, c: 5 }.map_values({ v => v * 2 }))
 print([1, 2, 3, 4].group_by({ x => if x % 2 == 0 { "even" } else { "odd" } }))
+print([1, 2, 3, 4, 5].skip(1).take(3).chunks(2))
+print([].is_empty())
 ```
 
 ```out
@@ -147,6 +152,8 @@ print([1, 2, 3, 4].group_by({ x => if x % 2 == 0 { "even" } else { "odd" } }))
 #{"a": 10, "b": 2, "c": 3}
 #{"a": 2, "b": 6, "c": 10}
 #{"even": [2, 4], "odd": [1, 3]}
+[[2, 3], [4]]
+true
 ```
 
 ## Numbers

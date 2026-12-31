@@ -274,3 +274,50 @@ pub fn run_array_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, h
     }
     fail b_err("unknown array or map builtin", sp)
 }
+
+pub fn seq_builtin_step_cost(id: u64, recv: Val) -> u64 {
+    if id == B_IS_EMPTY { return 2 }
+    let n = if recv is .Arr(xs) { xs.len() } else { 0 }
+    cost_add(6, cost_add(val_mem(recv) / 16, n * 4))
+}
+
+pub fn run_seq_builtin(id: u64, move recv: Val, args: [Val], limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    if id == B_IS_EMPTY {
+        if recv is .Text(s) { return Val.Bool(s.len() == 0) }
+        if recv is .Arr(xs) { return Val.Bool(xs.len() == 0) }
+        if recv is .Obj(fs) { return Val.Bool(fs.len() == 0) }
+        fail b_err("is_empty requires a string, array or map", sp)
+    }
+    let name = added_builtin_name(id) ?? "array method"
+    if !(recv is .Arr(_)) { fail b_err("${name} requires an array", sp) }
+    let count_msg = if id == B_CHUNKS { "chunks size must be a positive integer" } else if id == B_TAKE { "take count must be a non-negative integer" } else { "skip count must be a non-negative integer" }
+    let nv = expect_int(sb_arg(args, 0, sp)?, count_msg, sp)?
+    if nv < 0 || (id == B_CHUNKS && nv == 0) { fail b_err(count_msg, sp) }
+    let n = nv.to_u64()
+    if recv is .Arr(xs) {
+        if id == B_CHUNKS {
+            let cap = if limits.max_value_depth < 512 { limits.max_value_depth } else { 512 }
+            if val_depth_of(recv, cap) >= cap { fail b_limit("value nesting limit exceeded", sp) }
+            let pieces = xs.len() / n + if xs.len() % n == 0 { 0 } else { 1 }
+            need_mem(sat_add_u64(val_mem(recv), sat_add_u64(smul_sat(pieces, 64), 64)), headroom, sp)?
+            let out: Vec<Val> = []
+            let at: u64 = 0
+            while at < xs.len() {
+                let end = if n < xs.len() - at { at + n } else { xs.len() }
+                let part: Vec<Val> = []
+                for i in at..end { part.push(xs[i].clone()) }
+                out.push(Val.Arr(part))
+                at = end
+            }
+            return Val.Arr(out)
+        }
+        need_mem(sat_add_u64(val_mem(recv), 64), headroom, sp)?
+        let cut = min_u64(n, xs.len())
+        let from = if id == B_SKIP { cut } else { 0 }
+        let to = if id == B_SKIP { xs.len() } else { cut }
+        let out: Vec<Val> = []
+        for i in from..to { out.push(xs[i].clone()) }
+        return Val.Arr(out)
+    }
+    fail b_err("unknown array builtin", sp)
+}

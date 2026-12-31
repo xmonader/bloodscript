@@ -1,0 +1,30 @@
+namespace bloodscript
+
+test "m9 take skip chunks is_empty" {
+    assert m9_show("let a = [1,2,3]\n[a.take(0), a.take(2), a.take(3), a.take(9223372036854775807), take(a, 1), a]")? == "[[], [1, 2], [1, 2, 3], [1, 2, 3], [1], [1, 2, 3]]"
+    assert m9_show("let a = [1,2,3]\n[a.skip(0), a.skip(2), a.skip(3), a.skip(9223372036854775807), [].skip(1)]")? == "[[1, 2, 3], [3], [], [], []]"
+    assert m9_show("[[1,2,3,4,5].chunks(2), [1,2].chunks(2), [1].chunks(9223372036854775807), [].chunks(1)]")? == "[[[1, 2], [3, 4], [5]], [[1, 2]], [[1]], []]"
+    assert m9_show("[\"\".is_empty(), \"é\".is_empty(), [].is_empty(), [()].is_empty(), #{}.is_empty(), #{a: 1}.is_empty()]")? == "[true, false, true, false, true, false]"
+    assert m9_err_is("[1].take(-1)", "take count must be a non-negative integer", 1, 5)
+    assert m9_err_is("[1].skip(1.0)", "skip count must be a non-negative integer", 1, 5)
+    assert m9_err_is("[1].chunks(0)", "chunks size must be a positive integer", 1, 5)
+    assert m9_err_is("[1].chunks(-9223372036854775807 - 1)", "chunks size must be a positive integer", 1, 5)
+    assert m9_err_is("take(\"ab\", 1)", "take requires an array", 1, 1)
+    assert m9_err_is("is_empty(1)", "is_empty requires a string, array or map", 1, 1)
+    assert m9_err_is("#{ a: 1 }.take(1)", "take requires an array", 1, 11)
+    assert run_plain_int("let q = #{ take: { => 4 }, is_empty: { => 5 }, skip: { n => n } }\nq.take() + q.is_empty() + q.skip(6)")? == 15
+}
+
+test "m9 chunks respects the nesting limit" {
+    let e = Engine.create<u64>()
+    e.limits.max_value_depth = 3
+    let h: u64 = 0
+    let ok = e.compile("[1].chunks(1)")?
+    let _ = e.run(ok, mut h)?
+    let s = e.compile("let a = [[1]]\ntry { a.chunks(1) } catch (err) { 1 }")?
+    let err = match try e.run(s, mut h) {
+        .Ok(_) => ScriptError { msg: "completed", line: 0, col: 0 },
+        .Err(se) => se,
+    }
+    assert err.msg == "value nesting limit exceeded" && err.limit_error
+}
