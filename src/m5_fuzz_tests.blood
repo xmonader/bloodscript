@@ -69,6 +69,9 @@ fn fuzz_seed_scripts() -> Vec<str> {
         "let m = #{\nfor i in 0..500 { let k = (i * 7919) % 500\nm[\"k$$k\"] = i }\nfor i in 0..300 { m.remove(\"k$$i\") }\nm.keys().len()",
         "\"$${ /* } */ 40 >> 1 } /* tail */",
         "let x = 1\nfn f() { x <<= 3\nx >>= 1 }\nf()\nx",
+        "let s = \"a=1, b=22\"\n[s.regex_match(\"\\\\d\"), regex_find(s, \"(\\\\w)=(\\\\d+)\"), s.regex_find_all(\"[0-9]+\"), s.regex_replace(\"(b)\", \"$$1$$1\"), s.regex_split(\", *\")]",
+        "let t = parse_time(\"2024-02-29 12:30:00.250\", \"%F %T.%L\")\n[format_time(t, \"%a %j %z\"), time_from_parts(time_parts(t))]",
+        "let m = [1, 2, 3, 4]\n[m.take(2), m.skip(1), m.chunks(3), m.enumerate(), m.zip(m)]",
     ]
 }
 
@@ -78,6 +81,8 @@ fn token_pool() -> Vec<str> {
         "{", "}", "(", ")", "[", "]", "#{", ",", ":", ".", "=>", "+", "-", "*", "/",
         "=", "==", "!=", "<=", ">=", "&&", "||", "|", "$", " ", "\"", "\\", "\n", ";", "0", "1",
         "9223372036854775807", "1.5", "😀", "é", "..", "..=", "_", "#",
+        "regex_match", "regex_find", "regex_find_all", "regex_replace", "regex_split", "(a+)+$$", "(?i)", "{9999}", "[^", "\\d",
+        "format_time", "parse_time", "time_parts", "time_from_parts", "%F", "%z", "1e300", "year:",
         "/*", "*/", "/* /* */ */", "/*\n*/", "// /*", "<<=", ">>=", "/*\n",
     ]
 }
@@ -175,7 +180,7 @@ fn gen_expr(mut r: FuzzRng, depth: u64) -> str {
             _ => "()",
         }
     }
-    match rng_below(mut r, 12) {
+    match rng_below(mut r, 15) {
         0 | 1 | 2 => {
             let a = gen_expr(mut r, depth - 1)
             let b = gen_expr(mut r, depth - 1)
@@ -218,6 +223,29 @@ fn gen_expr(mut r: FuzzRng, depth: u64) -> str {
             let a = gen_expr(mut r, depth - 1)
             let s = "(${a}).map({ x => x })" // type error for non-array -> script runtime error (expected, non-trap)
             s
+        },
+        11 => {
+            let a = gen_expr(mut r, depth - 1)
+            let call = ["regex_match", "regex_find", "regex_find_all", "regex_split", "regex_replace"]
+            let pats = ["", "(a+)+$$", "a*?", "(s)(t)?r", "[^0-9]{2,}", "(", "\\\\b\\\\w+", "a{9999}"]
+            let which = rng_below(mut r, call.len())
+            let more = if which == 4 { ", \"$$1-\"" } else { "" }
+            "${call[which]}(\"\" + str(${a}), \"${pats[rng_below(mut r, pats.len())]}\"${more})"
+        },
+        12 => {
+            let a = gen_expr(mut r, depth - 1)
+            let call = ["format_time", "time_parts", "parse_time", "time_from_parts"]
+            let times = ["0", "-1.5", "1e300", "253402300799.999", "-62135596800", "9223372036854775807", "\"2024-01-01\""]
+            let which = rng_below(mut r, call.len())
+            let t = if rng_below(mut r, 3) == 0 { a } else { times[rng_below(mut r, times.len())].clone() }
+            if which == 0 { "format_time(${t}, \"%F %T.%L %A\")" }
+            else if which == 1 { "time_parts(${t})" }
+            else if which == 2 { "parse_time(${t}, \"%F\")" }
+            else { "time_from_parts(#{ year: ${t}, month: 2, day: 29 })" }
+        },
+        13 => {
+            let a = gen_expr(mut r, depth - 1)
+            "[(${a}), 2, 3].chunks(2).enumerate()"
         },
         _ => "(() )",
     }
