@@ -1,0 +1,381 @@
+namespace bloodscript
+
+/// Asserts every field of `tm_parts(ms)`.
+priv fn tm_expect_parts(ms: i64, year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, millis: i64, weekday: i64, yearday: i64) {
+    let r = try tm_parts(ms)
+    match r {
+        .Ok(p) => {
+            assert p.year == year
+            assert p.month == month
+            assert p.day == day
+            assert p.hour == hour
+            assert p.minute == minute
+            assert p.second == second
+            assert p.ms == millis
+            assert p.weekday == weekday
+            assert p.yearday == yearday
+        }
+        .Err(_) => assert false
+    }
+}
+
+/// Asserts that a failed i64 result has `want` as message, and the offset if `has_at`.
+priv fn tm_expect_int_fail(move r: Result<i64, tm_Error>, want: str, has_at: bool, at: u64) {
+    match r {
+        .Ok(_) => assert false
+        .Err(e) => {
+            assert e.message == want
+            assert e.has_offset == has_at
+            if has_at { assert e.offset == at }
+        }
+    }
+}
+
+/// Asserts that a failed str result has `want` as message, and the offset if `has_at`.
+priv fn tm_expect_str_fail(move r: Result<str, tm_Error>, want: str, has_at: bool, at: u64) {
+    match r {
+        .Ok(_) => assert false
+        .Err(e) => {
+            assert e.message == want
+            assert e.has_offset == has_at
+            if has_at { assert e.offset == at }
+        }
+    }
+}
+
+test "tm parts of the epoch and of times before 1970" {
+    tm_expect_parts(0, 1970, 1, 1, 0, 0, 0, 0, 3, 1)
+    tm_expect_parts(1, 1970, 1, 1, 0, 0, 0, 1, 3, 1)
+    tm_expect_parts(-1, 1969, 12, 31, 23, 59, 59, 999, 2, 365)
+    tm_expect_parts(-1000, 1969, 12, 31, 23, 59, 59, 0, 2, 365)
+    tm_expect_parts(-86400000, 1969, 12, 31, 0, 0, 0, 0, 2, 365)
+    tm_expect_parts(-31536000000, 1969, 1, 1, 0, 0, 0, 0, 2, 1)
+}
+
+test "tm parts at the ends of years 0001 and 9999 and in leap years" {
+    tm_expect_parts(-62135596800000, 1, 1, 1, 0, 0, 0, 0, 0, 1)
+    tm_expect_parts(-62135596799999, 1, 1, 1, 0, 0, 0, 1, 0, 1)
+    tm_expect_parts(253402300799999, 9999, 12, 31, 23, 59, 59, 999, 4, 365)
+    tm_expect_parts(951782400000, 2000, 2, 29, 0, 0, 0, 0, 1, 60)
+    tm_expect_parts(1709209800000, 2024, 2, 29, 12, 30, 0, 0, 3, 60)
+    tm_expect_parts(1735603200000, 2024, 12, 31, 0, 0, 0, 0, 1, 366)
+}
+
+test "tm parts rejects instants outside 0001-01-01 .. 9999-12-31" {
+    let below = try tm_parts(-62135596800001)
+    tm_expect_parts_fail(below, "epoch_ms: -62135596800001 is outside 0001-01-01T00:00:00.000Z .. 9999-12-31T23:59:59.999Z")
+    let above = try tm_parts(253402300800000)
+    tm_expect_parts_fail(above, "epoch_ms: 253402300800000 is outside 0001-01-01T00:00:00.000Z .. 9999-12-31T23:59:59.999Z")
+}
+
+priv fn tm_expect_parts_fail(move r: Result<tm_Parts, tm_Error>, want: str) {
+    match r {
+        .Ok(_) => assert false
+        .Err(e) => {
+            assert e.message == want
+            assert !e.has_offset
+        }
+    }
+}
+
+test "tm from_parts is the inverse of tm_parts" {
+    assert tm_from_parts(1970, 1, 1, 0, 0, 0, 0)? == 0
+    assert tm_from_parts(1969, 12, 31, 23, 59, 59, 999)? == -1
+    assert tm_from_parts(1, 1, 1, 0, 0, 0, 0)? == -62135596800000
+    assert tm_from_parts(9999, 12, 31, 23, 59, 59, 999)? == 253402300799999
+    assert tm_from_parts(2000, 2, 29, 0, 0, 0, 0)? == 951782400000
+    assert tm_from_parts(2024, 2, 29, 12, 30, 0, 0)? == 1709209800000
+}
+
+test "tm from_parts names the field that is out of range" {
+    let r1 = try tm_from_parts(2023, 2, 29, 0, 0, 0, 0)
+    tm_expect_int_fail(r1, "day: 29 does not exist in February 2023", false, 0)
+    let r2 = try tm_from_parts(2023, 2, 31, 0, 0, 0, 0)
+    tm_expect_int_fail(r2, "day: 31 does not exist in February 2023", false, 0)
+    let r3 = try tm_from_parts(2024, 4, 31, 0, 0, 0, 0)
+    tm_expect_int_fail(r3, "day: 31 does not exist in April 2024", false, 0)
+    let r4 = try tm_from_parts(2024, 1, 0, 0, 0, 0, 0)
+    tm_expect_int_fail(r4, "day: 0 does not exist in January 2024", false, 0)
+    let r5 = try tm_from_parts(2024, 13, 1, 0, 0, 0, 0)
+    tm_expect_int_fail(r5, "month: 13 is out of range 1 to 12", false, 0)
+    let r6 = try tm_from_parts(0, 1, 1, 0, 0, 0, 0)
+    tm_expect_int_fail(r6, "year: 0 is out of range 1 to 9999", false, 0)
+    let r7 = try tm_from_parts(10000, 1, 1, 0, 0, 0, 0)
+    tm_expect_int_fail(r7, "year: 10000 is out of range 1 to 9999", false, 0)
+    let r8 = try tm_from_parts(2024, 1, 1, 24, 0, 0, 0)
+    tm_expect_int_fail(r8, "hour: 24 is out of range 0 to 23", false, 0)
+    let r9 = try tm_from_parts(2024, 1, 1, 0, 60, 0, 0)
+    tm_expect_int_fail(r9, "minute: 60 is out of range 0 to 59", false, 0)
+    let r10 = try tm_from_parts(2024, 1, 1, 0, 0, 60, 0)
+    tm_expect_int_fail(r10, "second: 60 is out of range 0 to 59", false, 0)
+    let r11 = try tm_from_parts(2024, 1, 1, 0, 0, 0, 1000)
+    tm_expect_int_fail(r11, "ms: 1000 is out of range 0 to 999", false, 0)
+    let r12 = try tm_from_parts(2024, 1, 1, 0, 0, 0, -1)
+    tm_expect_int_fail(r12, "ms: -1 is out of range 0 to 999", false, 0)
+    let r13 = try tm_from_parts(1900, 2, 29, 0, 0, 0, 0)
+    tm_expect_int_fail(r13, "day: 29 does not exist in February 1900", false, 0)
+}
+
+test "tm format writes each code and keeps literal text" {
+    assert tm_format(0, "%Y-%m-%dT%H:%M:%S.%L%z")? == "1970-01-01T00:00:00.000+0000"
+    assert tm_format(1709209800000, "%j %a %A %b %B %y")? == "060 Thu Thursday Feb February 24"
+    assert tm_format(1709209800000, "%F %T")? == "2024-02-29 12:30:00"
+    assert tm_format(1735603200000, "%j")? == "366"
+    assert tm_format(1, "%L")? == "001"
+    assert tm_format(0, "")? == ""
+    assert tm_format(0, "%%%%")? == "%%"
+    assert tm_format(0, "%%Y")? == "%Y"
+    assert tm_format(0, "é=%Y")? == "é=1970"
+    assert tm_format(-62135596800000, "%Y %y")? == "0001 01"
+    assert tm_format(951782400000, "%y %A")? == "00 Tuesday"
+    assert tm_format(253402300799999, "%F %T.%L %a %b")? == "9999-12-31 23:59:59.999 Fri Dec"
+}
+
+test "tm format fails on unknown or trailing percent signs with the offset" {
+    let r1 = try tm_format(0, "%Q")
+    tm_expect_str_fail(r1, "unknown format code %Q", true, 0)
+    let r2 = try tm_format(0, "ab%")
+    tm_expect_str_fail(r2, "trailing % at the end of the format", true, 2)
+    let r3 = try tm_format(0, "é%")
+    tm_expect_str_fail(r3, "trailing % at the end of the format", true, 1)
+    let r4 = try tm_format(0, "éé%Y%")
+    tm_expect_str_fail(r4, "trailing % at the end of the format", true, 4)
+    let r5 = try tm_format(0, "%")
+    tm_expect_str_fail(r5, "trailing % at the end of the format", true, 0)
+    let r6 = try tm_format(0, "é%Q")
+    tm_expect_str_fail(r6, "unknown format code %Q", true, 1)
+    let r7 = try tm_format(253402300800000, "%Y")
+    tm_expect_str_fail(r7, "epoch_ms: 253402300800000 is outside 0001-01-01T00:00:00.000Z .. 9999-12-31T23:59:59.999Z", false, 0)
+}
+
+test "tm parse reads a date and optional time" {
+    assert tm_parse("2024-02-29T12:30", "%Y-%m-%dT%H:%M")? == 1709209800000
+    assert tm_parse("2024-02-29", "%Y-%m-%d")? == 1709164800000
+    assert tm_parse("2024-01-01T00:00:00.123", "%Y-%m-%dT%H:%M:%S.%L")? == 1704067200123
+    assert tm_parse("2024-01-01", "%F")? == 1704067200000
+    assert tm_parse("2024-01-01 12:00:00", "%F %T")? == 1704110400000
+    assert tm_parse("2024-01-01%", "%F%%")? == 1704067200000
+    assert tm_parse("2024-02-29 060", "%Y-%m-%d %j")? == 1709164800000
+    assert tm_parse("1970-01-01", "%Y-%m-%d")? == 0
+    assert tm_parse("0001-01-01", "%Y-%m-%d")? == -62135596800000
+    assert tm_parse("9999-12-31T23:59:59.999", "%Y-%m-%dT%H:%M:%S.%L")? == 253402300799999
+    assert tm_parse("1969-12-31T23:59:59.999", "%Y-%m-%dT%H:%M:%S.%L")? == -1
+}
+
+test "tm parse reads names, two-digit years and yearday" {
+    assert tm_parse("Mon 2024-01-01", "%a %Y-%m-%d")? == 1704067200000
+    assert tm_parse("Monday 2024-01-01", "%A %Y-%m-%d")? == 1704067200000
+    assert tm_parse("February 29 2024", "%B %d %Y")? == 1709164800000
+    assert tm_parse("Feb 29 2024", "%b %d %Y")? == 1709164800000
+    assert tm_parse("99-01-01", "%y-%m-%d")? == 915148800000
+    assert tm_parse("68-01-01", "%y-%m-%d")? == 3092601600000
+    assert tm_parse("69-01-01", "%y-%m-%d")? == -31536000000
+}
+
+test "tm parse converts zone offsets to UTC" {
+    assert tm_parse("2024-01-01T05:30:00+05:30", "%Y-%m-%dT%H:%M:%S%z")? == 1704067200000
+    assert tm_parse("2024-01-01T00:00:00-0800", "%Y-%m-%dT%H:%M:%S%z")? == 1704096000000
+    assert tm_parse("2024-01-01T00:00:00Z", "%Y-%m-%dT%H:%M:%S%z")? == 1704067200000
+    assert tm_parse("2024-01-01T01:00:00+01:00", "%Y-%m-%dT%H:%M:%S%z")? == 1704067200000
+    assert tm_parse("2024-01-01T00:00:00+0000", "%Y-%m-%dT%H:%M:%S%z")? == 1704067200000
+}
+
+test "tm parse fails on fixed width, ranges and leftover text with the text offset" {
+    let r1 = try tm_parse("2024-2-29", "%Y-%m-%d")
+    tm_expect_int_fail(r1, "month: expected 2 digits", true, 5)
+    let r2 = try tm_parse("202-02-29", "%Y-%m-%d")
+    tm_expect_int_fail(r2, "year: expected 4 digits", true, 0)
+    let r3 = try tm_parse("2024-02-29x", "%Y-%m-%d")
+    tm_expect_int_fail(r3, "unexpected text after the end of the format", true, 10)
+    let r4 = try tm_parse("2024/02/29", "%Y-%m-%d")
+    tm_expect_int_fail(r4, "expected the character -", true, 4)
+    let r5 = try tm_parse("02-29", "%m-%d")
+    tm_expect_int_fail(r5, "year: missing", true, 5)
+    let r6 = try tm_parse("2024", "%Y")
+    tm_expect_int_fail(r6, "month: missing", true, 4)
+    let r7 = try tm_parse("2024-02", "%Y-%m")
+    tm_expect_int_fail(r7, "day: missing", true, 7)
+    let r8 = try tm_parse("2024-13-01", "%Y-%m-%d")
+    tm_expect_int_fail(r8, "month: 13 is out of range 1 to 12", true, 5)
+    let r9 = try tm_parse("2024-02-30", "%Y-%m-%d")
+    tm_expect_int_fail(r9, "day: 30 does not exist in February 2024", true, 8)
+    let r10 = try tm_parse("2023-02-29", "%Y-%m-%d")
+    tm_expect_int_fail(r10, "day: 29 does not exist in February 2023", true, 8)
+    let r11 = try tm_parse("2024-02-00", "%Y-%m-%d")
+    tm_expect_int_fail(r11, "day: 0 is out of range 1 to 31", true, 8)
+    let r12 = try tm_parse("2024-01-01T24:00", "%Y-%m-%dT%H:%M")
+    tm_expect_int_fail(r12, "hour: 24 is out of range 0 to 23", true, 11)
+    let r13 = try tm_parse("2024-01-01T00:60", "%Y-%m-%dT%H:%M")
+    tm_expect_int_fail(r13, "minute: 60 is out of range 0 to 59", true, 14)
+    let r14 = try tm_parse("2024-01-01T00:00:60", "%Y-%m-%dT%H:%M:%S")
+    tm_expect_int_fail(r14, "second: 60 is out of range 0 to 59", true, 17)
+    let r15 = try tm_parse("0000-01-01", "%Y-%m-%d")
+    tm_expect_int_fail(r15, "year: 0 is out of range 1 to 9999", true, 0)
+    let r16 = try tm_parse("2024-01-01T00:00:00.12", "%Y-%m-%dT%H:%M:%S.%L")
+    tm_expect_int_fail(r16, "ms: expected 3 digits", true, 20)
+    let r17 = try tm_parse("2024-01-01", "%Y-%m-%d%z")
+    tm_expect_int_fail(r17, "zone: expected Z, +HH:MM or -HHMM", true, 10)
+    let r18 = try tm_parse("", "%Y")
+    tm_expect_int_fail(r18, "year: expected 4 digits", true, 0)
+    let r19 = try tm_parse("", "")
+    tm_expect_int_fail(r19, "year: missing", true, 0)
+    let r20 = try tm_parse("2024-01-0é", "%Y-%m-%d")
+    tm_expect_int_fail(r20, "day: expected 2 digits", true, 8)
+    let r21 = try tm_parse("éé/x", "éé-%Y")
+    tm_expect_int_fail(r21, "expected the character -", true, 2)
+    let r22 = try tm_parse("2024-2025", "%Y-%Y")
+    tm_expect_int_fail(r22, "year: given more than once", true, 5)
+    let r23 = try tm_parse("2024-02-29 02", "%Y-%m-%d %m")
+    tm_expect_int_fail(r23, "month: given more than once", true, 11)
+    let r24 = try tm_parse("2024-01-01 367", "%Y-%m-%d %j")
+    tm_expect_int_fail(r24, "yearday: 367 is out of range 1 to 366", true, 11)
+}
+
+test "tm parse checks weekday and yearday against the date" {
+    let r1 = try tm_parse("Tue 2024-01-01", "%a %Y-%m-%d")
+    tm_expect_int_fail(r1, "weekday: Tuesday does not match the date, which is a Monday", true, 0)
+    let r2 = try tm_parse("mon 2024-01-01", "%a %Y-%m-%d")
+    tm_expect_int_fail(r2, "weekday: expected a weekday name", true, 0)
+    let r3 = try tm_parse("Mon 2024-01-01", "%A %Y-%m-%d")
+    tm_expect_int_fail(r3, "weekday: expected a weekday name", true, 0)
+    let r4 = try tm_parse("2024-03-01 060", "%Y-%m-%d %j")
+    tm_expect_int_fail(r4, "yearday: 60 does not match 2024-3-1, which is day 61", true, 11)
+    assert tm_parse("2024-03-01 061", "%Y-%m-%d %j")? == 1709251200000
+}
+
+test "tm parse rejects bad zone offsets and out of range results" {
+    let r1 = try tm_parse("2024-01-01T00:00:00+24:00", "%Y-%m-%dT%H:%M:%S%z")
+    tm_expect_int_fail(r1, "zone: hour 24 is out of range 0 to 23", true, 20)
+    let r2 = try tm_parse("2024-01-01T00:00:00+05:60", "%Y-%m-%dT%H:%M:%S%z")
+    tm_expect_int_fail(r2, "zone: minute 60 is out of range 0 to 59", true, 23)
+    let r3 = try tm_parse("2024-01-01T00:00:00+5", "%Y-%m-%dT%H:%M:%S%z")
+    tm_expect_int_fail(r3, "zone: expected 2 digits for hours", true, 20)
+    let r4 = try tm_parse("2024-01-01T00:00:00", "%Y-%m-%dT%H:%M:%S%z")
+    tm_expect_int_fail(r4, "zone: expected Z, +HH:MM or -HHMM", true, 19)
+    let r5 = try tm_parse("0001-01-01T00:00:00+01:00", "%Y-%m-%dT%H:%M:%S%z")
+    tm_expect_int_fail(r5, "date is outside 0001-01-01 .. 9999-12-31 in UTC", true, 25)
+    let r6 = try tm_parse("2024-01-01Z", "%Y-%m-%d%z%z")
+    tm_expect_int_fail(r6, "zone: given more than once", true, 11)
+}
+
+test "tm parse reports bad formats with the format offset" {
+    let r1 = try tm_parse("x", "%q")
+    tm_expect_int_fail(r1, "unknown format code %q", true, 0)
+    let r2 = try tm_parse("x", "%")
+    tm_expect_int_fail(r2, "trailing % at the end of the format", true, 0)
+}
+
+// Rows picked from a table generated with Python's datetime, outside the code under test.
+
+test "tm parts and from_parts on the hardest datetime rows" {
+    let data = r#"
+-62135596799999|1|1|1|0|0|0|1|0|1
+-62104147199999|1|12|31|0|0|0|1|0|365
+-59006361599999|100|3|1|0|0|0|1|0|60
+-59006361600999|100|2|28|23|59|59|1|6|59
+-49539340799999|400|2|29|0|0|0|1|1|60
+-49539340800999|400|2|28|23|59|59|1|0|59
+-11670998399999|1600|2|29|0|0|0|1|1|60
+-11670998400999|1600|2|28|23|59|59|1|0|59
+-2203977599999|1900|2|28|0|0|0|1|2|59
+-2203891199999|1900|3|1|0|0|0|1|3|60
+-2203804800001|1900|3|1|23|59|59|999|3|60
+-1|1969|12|31|23|59|59|999|2|365
+-999|1969|12|31|23|59|59|1|2|365
+5011200999|1970|2|28|0|0|0|999|5|59
+951782399999|2000|2|28|23|59|59|999|0|59
+951868799999|2000|2|29|23|59|59|999|1|60
+951868800999|2000|3|1|0|0|0|999|2|61
+4107456000001|2100|2|28|0|0|0|1|6|59
+4107542400001|2100|3|1|0|0|0|1|0|60
+4107628799999|2100|3|1|23|59|59|999|0|60
+-11644473600001|1600|12|31|23|59|59|999|6|366
+-2177539199999|1900|12|31|0|0|0|1|0|365
+253402300799999|9999|12|31|23|59|59|999|4|365
+-62135510400999|1|1|1|23|59|59|1|0|1
+"#
+    for line in data.lines() {
+        if line.len() == 0 { continue }
+        let f = line.split("|")
+        let ms = std.text.parse_i64(f[0])?
+        let p = tm_parts(ms)?
+        assert "$ms|${p.year}|${p.month}|${p.day}|${p.hour}|${p.minute}|${p.second}|${p.ms}|${p.weekday}|${p.yearday}" == line
+        assert tm_from_parts(p.year, p.month, p.day, p.hour, p.minute, p.second, p.ms)? == ms
+        assert tm_parse(tm_format(ms, "%Y-%m-%dT%H:%M:%S.%L")?, "%Y-%m-%dT%H:%M:%S.%L")? == ms
+    }
+}
+
+test "tm format on the hardest datetime rows" {
+    let data = r#"
+-62135596799999|0001-01-01T00:00:00.001 001 Mon Monday Jan January 01 00:00:00 +0000 0001-01-01 %
+-2203977600001|1900-02-27T23:59:59.999 058 Tue Tuesday Feb February 00 23:59:59 +0000 1900-02-27 %
+-20276006400001|1327-06-24T23:59:59.999 175 Tue Tuesday Jun June 27 23:59:59 +0000 1327-06-24 %
+-10799913600001|1627-10-06T23:59:59.999 279 Wed Wednesday Oct October 27 23:59:59 +0000 1627-10-06 %
+-52819776000001|0296-03-16T23:59:59.999 076 Mon Monday Mar March 96 23:59:59 +0000 0296-03-16 %
+-18449769600001|1385-05-07T23:59:59.999 127 Sat Saturday May May 85 23:59:59 +0000 1385-05-07 %
+230154560064895|9263-04-22T22:14:24.895 112 Sun Sunday Apr April 63 22:14:24 +0000 9263-04-22 %
+218122502400000|8882-01-10T00:00:00.000 010 Sat Saturday Jan January 82 00:00:00 +0000 8882-01-10 %
+210831292799999|8650-12-23T23:59:59.999 357 Mon Monday Dec December 50 23:59:59 +0000 8650-12-23 %
+145699257599999|6587-01-09T23:59:59.999 009 Tue Tuesday Jan January 87 23:59:59 +0000 6587-01-09 %
+103032086399999|5234-12-15T23:59:59.999 349 Fri Friday Dec December 34 23:59:59 +0000 5234-12-15 %
+237819974399999|9506-03-20T23:59:59.999 079 Tue Tuesday Mar March 06 23:59:59 +0000 9506-03-20 %
+"#
+    let format = "%Y-%m-%dT%H:%M:%S.%L %j %a %A %b %B %y %T %z %F %%"
+    for line in data.lines() {
+        if line.len() == 0 { continue }
+        let i = line.find("|")?
+        let ms = std.text.parse_i64(line[0..i])?
+        assert tm_format(ms, format)? == line[i + 1..]
+        assert tm_format_len(ms, format)? == line.len() - i - 1
+    }
+}
+
+test "tm parse converts extreme zone offsets" {
+    let data = r#"
+4960-01-27T00:27:53+14:00|94357477673000
+1376-10-26T16:23:56+0545|-18718953664000
+9486-05-31T06:27:01+0545|237195045721000
+0149-10-12T02:38:56-12:00|-57440568064000
+8343-06-07T09:55:42-12:00|201126059742000
+0266-02-19T04:23:15+23:59|-53768864145000
+2732-08-23T05:05:46+0545|24066631246000
+0072-12-19T06:44:25-12:00|-59864505335000
+0631-09-15T10:17:22-23:59|-42232455818000
+4861-03-23T23:07:30-23:59|91238396790000
+"#
+    for line in data.lines() {
+        if line.len() == 0 { continue }
+        let i = line.find("|")?
+        assert tm_parse(line[0..i], "%Y-%m-%dT%H:%M:%S%z")? == std.text.parse_i64(line[i + 1..])?
+    }
+}
+
+test "tm from_parts accepts and refuses the hardest field sets" {
+    let data = r#"
+9029|4|32|16|20|38|247|ERR
+9603|11|31|8|23|48|522|ERR
+8416|13|24|13|7|38|456|ERR
+1362|2|30|21|13|45|21|ERR
+7826|2|31|23|58|12|207|ERR
+4937|13|17|10|36|40|954|ERR
+9999|9|23|7|12|60|52|ERR
+1|-1|1|6|1|4|195|ERR
+1900|10|10|11|55|58|455|-2184581041545
+9999|10|4|6|43|27|497|253394635407497
+1900|11|27|21|48|12|624|-2180398307376
+1900|12|13|1|34|43|113|-2179088716887
+1900|11|20|12|41|4|577|-2181035935423
+1900|3|22|22|33|5|337|-2201995614663
+9999|2|21|5|18|9|301|253375190289301
+1|5|5|7|52|23|493|-62124854856507
+"#
+    for line in data.lines() {
+        if line.len() == 0 { continue }
+        let f = line.split("|")
+        let r = try tm_from_parts(std.text.parse_i64(f[0])?, std.text.parse_i64(f[1])?, std.text.parse_i64(f[2])?, std.text.parse_i64(f[3])?, std.text.parse_i64(f[4])?, std.text.parse_i64(f[5])?, std.text.parse_i64(f[6])?)
+        match r {
+            .Ok(v) => assert f[7] != "ERR" && std.text.parse_i64(f[7])? == v,
+            .Err(_) => assert f[7] == "ERR",
+        }
+    }
+}

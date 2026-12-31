@@ -1,0 +1,79 @@
+namespace bloodscript
+
+priv fn m10_time_err(l: Limits, src: str) -> str {
+    let e = Engine.create<TestHost>()
+    e.limits = l
+    let h = TestHost { hits: 0, acc: 0 }
+    let s = e.compile(src) catch { err => return err.msg }
+    let _ = e.run(s, mut h) catch { err => return err.msg }
+    "ran"
+}
+
+test "m10 format_time and parse_time, ints and floats" {
+    assert m9_show(r#"[format_time(0, "%F %T.%L"), 1709209800.format_time("%a %b"), format_time(-1, "%F %T"), format_time(1.5, "%T.%L")]"#)? == r#"["1970-01-01 00:00:00.000", "Thu Feb", "1969-12-31 23:59:59", "00:00:01.500"]"#
+    assert m9_show(r#"let a = parse_time("2024-02-29 12:30:00", "%F %T")
+let b = "2024-02-29 12:30:00.250".parse_time("%F %T.%L")
+let c = parse_time("2024-01-01.000", "%F.%L")
+[a, type_of(a), b, type_of(b), c, type_of(c), parse_time("1969-12-31 23:59:59.999", "%F %T.%L")]"#)? == r#"[1709209800, "int", 1709209800.25, "float", 1704067200, "int", -0.001]"#
+}
+
+test "m10 float seconds round down to the millisecond" {
+    assert m9_show("[time_parts(1.001).ms, time_parts(1.0019999).ms, time_parts(0.999999999).ms, time_parts(1.0).ms, time_parts(-0.001).ms, time_parts(-0.0005).ms, time_parts(-0.0005).second, time_parts(1700000000.123).ms]")? == "[1, 1, 999, 0, 999, 999, 59, 123]"
+    // The float just below a millisecond boundary still belongs to the earlier millisecond.
+    assert m9_show("[time_parts(1.0009999999999997).ms, time_parts(253402300799.999).ms, time_parts(253402300799.999).year, time_parts(-62135596800.0).year]")? == "[0, 999, 9999, 1]"
+    // Every millisecond survives the trip through float seconds.
+    assert m9_show(r#"let bad = 0
+for base in [-62135596800, -2, 0, 1700000000, 253402300797] {
+  for i in 0..2000 {
+    let want = i % 1000
+    let t = ((base + i / 1000) * 1000 + want) / 1000.0
+    if time_parts(t).ms != want { bad += 1 }
+  }
+}
+bad"#)? == "0"
+}
+
+test "m10 time_parts and time_from_parts" {
+    assert m9_show("let p = time_parts(1709209800)\n[p.year, p.month, p.day, p.hour, p.minute, p.second, p.ms, p.weekday, p.yearday, p.len()]")? == "[2024, 2, 29, 12, 30, 0, 0, 3, 60, 9]"
+    assert m9_show("let a = time_from_parts(#{ year: 2024, month: 2, day: 29 })\nlet b = #{ year: 1969, month: 12, day: 31, hour: 23, minute: 59, second: 59, ms: 500 }.time_from_parts()\n[a, b, time_from_parts(time_parts(-1.25)), time_from_parts(#{ year: 1970, month: 1, day: 1, weekday: 99, yearday: \"x\" })]")? == "[1709164800, -0.5, -1.25, 0]"
+}
+
+test "m10 time errors are catchable and positioned" {
+    assert m9_show("try { format_time(1e300 * 1e300, \"%Y\") } catch (e) { e.message }")? == "format_time: time must be finite"
+    assert m9_show("try { time_parts(-(1e300 * 1e300)) } catch (e) { e.message }")? == "time_parts: time must be finite"
+    assert m9_show("let inf = 1e300 * 1e300\ntry { time_parts(inf - inf) } catch (e) { e.message }")? == "time_parts: time must be finite"
+    for bad in ["253402300800", "-62135596801", "253402300800.0", "9223372036854775807", "-9223372036854775807 - 1", "1e20"] {
+        assert m9_show("try { time_parts(${bad}) } catch (e) { e.message }")? == "time_parts: time is outside 0001-01-01 .. 9999-12-31"
+    }
+    assert m9_err_is("format_time(\"x\", \"%Y\")", "format_time requires a number of seconds", 1, 1)
+    assert m9_err_is("format_time(0, 1)", "format_time format must be a string", 1, 1)
+    assert m9_err_is("format_time(0, \"é%Q\")", "invalid time format at character 1: unknown format code %Q", 1, 1)
+    assert m9_err_is("parse_time(\"2024\", \"%\")", "invalid time format at character 0: trailing % at the end of the format", 1, 1)
+    assert m9_err_is("parse_time(\"2024-13-01\", \"%F\")", "cannot parse time at character 5: month: 13 is out of range 1 to 12", 1, 1)
+    assert m9_err_is("parse_time(1, \"%F\")", "parse_time requires a string", 1, 1)
+    assert m9_err_is("time_parts()", "wrong arity for 'time_parts': expected 1, got 0", 1, 1)
+    assert m9_err_is("time_from_parts(1)", "time_from_parts requires a map", 1, 1)
+    assert m9_err_is("time_from_parts(#{ year: 2024, month: 1 })", "time_from_parts: missing 'day'", 1, 1)
+    assert m9_err_is("time_from_parts(#{ year: 2024, month: 1, day: 1, hours: 1 })", "time_from_parts: unknown key 'hours'", 1, 1)
+    assert m9_err_is("time_from_parts(#{ year: 2024, month: 1, day: 1.0 })", "time_from_parts: 'day' must be an integer", 1, 1)
+    assert m9_err_is("time_from_parts(#{ year: 2023, month: 2, day: 29 })", "time_from_parts: day: 29 does not exist in February 2023", 1, 1)
+}
+
+test "m10 time limits cannot be caught" {
+    let l = Limits.default()
+    l.max_string_len = 100
+    assert m10_time_err(l, "let f = \"%A\".repeat(20)\ntry { format_time(0, f) } catch (e) { 1 }") == "string length limit exceeded"
+    assert m10_time_err(l, "format_time(0, \"%Y\".repeat(25))") == "ran"
+    let small = Limits.default()
+    small.max_memory = 100_000
+    assert m10_time_err(small, "let f = \"%Y\".repeat(1000)\ntry { format_time(0, f) } catch (e) { 1 }") == "memory limit exceeded"
+    assert m10_time_err(small, "let f = \"x\".repeat(20000)\ntry { parse_time(f, f) } catch (e) { 1 }") == "memory limit exceeded"
+    let few = Limits.default()
+    few.max_steps = 3_000
+    assert m10_time_err(few, "let f = \"%Y\".repeat(2000)\ntry { format_time(0, f) } catch (e) { 1 }") == "step limit exceeded"
+    assert m10_time_err(few, "loop { try { parse_time(\"x\", \"%Y\") } catch (e) { } }") == "step limit exceeded"
+}
+
+test "m10 time names stay usable by scripts" {
+    assert m9_show("let time_parts = 2\nlet f = { => time_parts }\nlet m = #{ format_time: { x => x } }\n[f(), m.format_time(5)]")? == "[2, 5]"
+}

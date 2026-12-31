@@ -1,0 +1,581 @@
+namespace bloodscript
+
+// UTC date and time as pure integer maths on the proleptic Gregorian
+// calendar. Epoch milliseconds are signed i64 counted from 1970-01-01T00:00:00Z.
+// Supported years are 0001 to 9999; anything outside is a catchable error.
+
+/// A failure from the tm_ or pt_ helpers. `offset` is a character offset in the
+/// text or format string the caller passed, valid only when `has_offset` is true.
+@derive(Show)
+pub struct tm_Error {
+    message: str
+    offset: u64
+    has_offset: bool
+}
+
+/// The calendar fields of an instant, in UTC.
+@derive(Show)
+pub struct tm_Parts {
+    year: i64
+    month: i64
+    day: i64
+    hour: i64
+    minute: i64
+    second: i64
+    ms: i64
+    weekday: i64
+    yearday: i64
+}
+
+const TM_DAY_MS: i64 = 86400000
+const TM_MIN_MS: i64 = -62135596800000
+const TM_MAX_MS: i64 = 253402300799999
+
+/// One step of a parsed format: a literal character, or a directive letter.
+/// `offset` is the character offset of the format text that produced it.
+@derive(Copy)
+priv struct tm_Tok {
+    lit: bool
+    code: u32
+    offset: u64
+}
+
+/// Fields collected while parsing. -1 means the field was not in the text.
+priv struct tm_Fields {
+    year: i64
+    year_at: u64
+    month: i64
+    day: i64
+    day_at: u64
+    hour: i64
+    minute: i64
+    second: i64
+    ms: i64
+    weekday: i64
+    weekday_at: u64
+    yearday: i64
+    yearday_at: u64
+    zone: i64
+    zone_set: bool
+}
+
+priv fn tm_err(move message: str) -> tm_Error {
+    tm_Error { message: message, offset: 0, has_offset: false }
+}
+
+priv fn tm_err_at(move message: str, offset: u64) -> tm_Error {
+    tm_Error { message: message, offset: offset, has_offset: true }
+}
+
+/// `prefix` followed by one character, for messages that name a character.
+priv fn tm_with_char(prefix: str, c: u32) -> str {
+    let s = prefix.clone()
+    std.text.push_scalar(mut s, c)
+    s
+}
+
+priv fn tm_is_leap(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+priv fn tm_days_in_month(y: i64, m: i64) -> i64 {
+    if m == 2 {
+        if tm_is_leap(y) { return 29 }
+        return 28
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 { return 30 }
+    31
+}
+
+priv fn tm_month_name(m: i64) -> str {
+    match m {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "",
+    }
+}
+
+priv fn tm_month_abbrev(m: i64) -> str {
+    match m {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "",
+    }
+}
+
+/// Weekday 0 is Monday, as in `tm_Parts.weekday`.
+priv fn tm_weekday_name(w: i64) -> str {
+    match w {
+        0 => "Monday",
+        1 => "Tuesday",
+        2 => "Wednesday",
+        3 => "Thursday",
+        4 => "Friday",
+        5 => "Saturday",
+        6 => "Sunday",
+        _ => "",
+    }
+}
+
+priv fn tm_weekday_abbrev(w: i64) -> str {
+    match w {
+        0 => "Mon",
+        1 => "Tue",
+        2 => "Wed",
+        3 => "Thu",
+        4 => "Fri",
+        5 => "Sat",
+        6 => "Sun",
+        _ => "",
+    }
+}
+
+/// Days since 1970-01-01 of a civil date. Requires 1 <= y <= 9999.
+priv fn tm_days_from_civil(y0: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y0 - 1 } else { y0 }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// The UTC calendar fields of an instant. Fails outside 0001-01-01 .. 9999-12-31.
+pub fn tm_parts(epoch_ms: i64) -> tm_Parts fails { tm_Error } {
+    if epoch_ms < TM_MIN_MS || epoch_ms > TM_MAX_MS {
+        fail tm_err("epoch_ms: $epoch_ms is outside 0001-01-01T00:00:00.000Z .. 9999-12-31T23:59:59.999Z")
+    }
+    let days = epoch_ms / TM_DAY_MS
+    let rem = epoch_ms - days * TM_DAY_MS
+    if rem < 0 {
+        days -= 1
+        rem += TM_DAY_MS
+    }
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { y + 1 } else { y }
+    let yearday = days - tm_days_from_civil(year, 1, 1) + 1
+    let wd = (days + 3) % 7
+    let weekday = if wd < 0 { wd + 7 } else { wd }
+    tm_Parts {
+        year: year,
+        month: month,
+        day: day,
+        hour: rem / 3600000,
+        minute: (rem / 60000) % 60,
+        second: (rem / 1000) % 60,
+        ms: rem % 1000,
+        weekday: weekday,
+        yearday: yearday,
+    }
+}
+
+/// Epoch milliseconds of a UTC calendar time. Every field is checked: the
+/// error message names the field that is out of range (for example 31 February).
+pub fn tm_from_parts(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, ms: i64) -> i64 fails { tm_Error } {
+    if year < 1 || year > 9999 {
+        fail tm_err("year: $year is out of range 1 to 9999")
+    }
+    if month < 1 || month > 12 {
+        fail tm_err("month: $month is out of range 1 to 12")
+    }
+    if day < 1 || day > tm_days_in_month(year, month) {
+        fail tm_err("day: $day does not exist in ${tm_month_name(month)} $year")
+    }
+    if hour < 0 || hour > 23 {
+        fail tm_err("hour: $hour is out of range 0 to 23")
+    }
+    if minute < 0 || minute > 59 {
+        fail tm_err("minute: $minute is out of range 0 to 59")
+    }
+    if second < 0 || second > 59 {
+        fail tm_err("second: $second is out of range 0 to 59")
+    }
+    if ms < 0 || ms > 999 {
+        fail tm_err("ms: $ms is out of range 0 to 999")
+    }
+    let days = tm_days_from_civil(year, month, day)
+    days * TM_DAY_MS + hour * 3600000 + minute * 60000 + second * 1000 + ms
+}
+
+/// Appends `v` in decimal, zero-padded to `width` digits.
+priv fn tm_push_pad(mut out: str, v: i64, width: u64) {
+    let digits: u64 = 1
+    let t = v / 10
+    while t > 0 {
+        digits += 1
+        t = t / 10
+    }
+    let pad: u64 = 0
+    if digits < width { pad = width - digits }
+    let k: u64 = 0
+    while k < pad {
+        out.push("0")
+        k += 1
+    }
+    out.push("$v")
+}
+
+/// Splits a format into tokens. `%F` and `%T` expand to their parts. Unknown
+/// codes and a trailing `%` fail with the character offset of the `%`.
+priv fn tm_tokens(fmt: str) -> Vec<tm_Tok> fails { tm_Error } {
+    let cps: Vec<u32> = Vec.new()
+    for c in fmt.chars() {
+        let x: u32 = c
+        cps.push(x)
+    }
+    let toks: Vec<tm_Tok> = Vec.new()
+    let n = cps.len()
+    let i: u64 = 0
+    while i < n {
+        let c = cps[i]
+        if c != 37 {
+            toks.push(tm_Tok { lit: true, code: c, offset: i })
+            i += 1
+        } else {
+            if i + 1 >= n {
+                fail tm_err_at("trailing % at the end of the format", i)
+            }
+            let k = cps[i + 1]
+            if k == 37 {
+                toks.push(tm_Tok { lit: true, code: 37, offset: i })
+            } else if k == 70 {
+                // %F = %Y-%m-%d
+                toks.push(tm_Tok { lit: false, code: 89, offset: i })
+                toks.push(tm_Tok { lit: true, code: 45, offset: i })
+                toks.push(tm_Tok { lit: false, code: 109, offset: i })
+                toks.push(tm_Tok { lit: true, code: 45, offset: i })
+                toks.push(tm_Tok { lit: false, code: 100, offset: i })
+            } else if k == 84 {
+                // %T = %H:%M:%S
+                toks.push(tm_Tok { lit: false, code: 72, offset: i })
+                toks.push(tm_Tok { lit: true, code: 58, offset: i })
+                toks.push(tm_Tok { lit: false, code: 77, offset: i })
+                toks.push(tm_Tok { lit: true, code: 58, offset: i })
+                toks.push(tm_Tok { lit: false, code: 83, offset: i })
+            } else if k == 89 || k == 109 || k == 100 || k == 72 || k == 77 || k == 83
+                || k == 76 || k == 106 || k == 97 || k == 65 || k == 98 || k == 66
+                || k == 121 || k == 122 {
+                toks.push(tm_Tok { lit: false, code: k, offset: i })
+            } else {
+                fail tm_err_at(tm_with_char("unknown format code %", k), i)
+            }
+            i += 2
+        }
+    }
+    toks
+}
+
+/// Formats epoch milliseconds with `%Y %m %d %H %M %S %L %j %a %A %b %B %y %F %T %z %%`.
+pub fn tm_format(epoch_ms: i64, fmt: str) -> str fails { tm_Error } {
+    let p = tm_parts(epoch_ms)?
+    let toks = tm_tokens(fmt)?
+    let out = ""
+    for t in toks {
+        if t.lit {
+            std.text.push_scalar(mut out, t.code)
+        } else {
+            tm_emit(mut out, t.code, p)
+        }
+    }
+    out
+}
+
+priv fn tm_emit(mut out: str, code: u32, p: tm_Parts) {
+    match code {
+        89 => tm_push_pad(mut out, p.year, 4),
+        109 => tm_push_pad(mut out, p.month, 2),
+        100 => tm_push_pad(mut out, p.day, 2),
+        72 => tm_push_pad(mut out, p.hour, 2),
+        77 => tm_push_pad(mut out, p.minute, 2),
+        83 => tm_push_pad(mut out, p.second, 2),
+        76 => tm_push_pad(mut out, p.ms, 3),
+        106 => tm_push_pad(mut out, p.yearday, 3),
+        97 => out.push(tm_weekday_abbrev(p.weekday)),
+        65 => out.push(tm_weekday_name(p.weekday)),
+        98 => out.push(tm_month_abbrev(p.month)),
+        66 => out.push(tm_month_name(p.month)),
+        121 => tm_push_pad(mut out, p.year % 100, 2),
+        _ => out.push("+0000"),
+    }
+}
+
+/// Reads exactly `width` ASCII digits at `at`, or returns -1.
+priv fn tm_digits(cps: [u32], at: u64, width: u64) -> i64 {
+    let v: i64 = 0
+    let k: u64 = 0
+    while k < width {
+        let idx = at + k
+        if idx >= cps.len() { return -1 }
+        let c = cps[idx]
+        if c < 48 || c > 57 { return -1 }
+        v = v * 10 + (c - 48).to_i64()
+        k += 1
+    }
+    v
+}
+
+/// True when the ASCII `word` occurs at `at`.
+priv fn tm_word_at(cps: [u32], at: u64, word: str) -> bool {
+    let w = word.len()
+    if at + w > cps.len() { return false }
+    let k: u64 = 0
+    while k < w {
+        if cps[at + k] != word.byte(k).to_u32() { return false }
+        k += 1
+    }
+    true
+}
+
+/// Index (0 = Monday) of the weekday name at `at`, or -1.
+priv fn tm_find_weekday(cps: [u32], at: u64, short: bool) -> i64 {
+    let i: i64 = 0
+    while i < 7 {
+        let name = if short { tm_weekday_abbrev(i) } else { tm_weekday_name(i) }
+        if tm_word_at(cps, at, name) { return i }
+        i += 1
+    }
+    -1
+}
+
+/// Month number (1 = January) of the month name at `at`, or -1.
+priv fn tm_find_month(cps: [u32], at: u64, short: bool) -> i64 {
+    let m: i64 = 1
+    while m <= 12 {
+        let name = if short { tm_month_abbrev(m) } else { tm_month_name(m) }
+        if tm_word_at(cps, at, name) { return m }
+        m += 1
+    }
+    -1
+}
+
+/// Reads one numeric directive or name; returns the index after it.
+priv fn tm_step_field(mut st: tm_Fields, code: u32, cps: [u32], at: u64) -> u64 fails { tm_Error } {
+    let n = cps.len()
+    if code == 89 {
+        let v = tm_digits(cps, at, 4)
+        if v < 0 { fail tm_err_at("year: expected 4 digits", at) }
+        if st.year >= 0 { fail tm_err_at("year: given more than once", at) }
+        if v < 1 { fail tm_err_at("year: $v is out of range 1 to 9999", at) }
+        st.year = v
+        st.year_at = at
+        return at + 4
+    }
+    if code == 121 {
+        let v = tm_digits(cps, at, 2)
+        if v < 0 { fail tm_err_at("year: expected 2 digits", at) }
+        if st.year >= 0 { fail tm_err_at("year: given more than once", at) }
+        st.year = if v >= 69 { 1900 + v } else { 2000 + v }
+        st.year_at = at
+        return at + 2
+    }
+    if code == 109 || code == 98 || code == 66 {
+        let m: i64 = -1
+        let width: u64 = 2
+        if code == 109 {
+            m = tm_digits(cps, at, 2)
+            if m < 0 { fail tm_err_at("month: expected 2 digits", at) }
+            if m < 1 || m > 12 { fail tm_err_at("month: $m is out of range 1 to 12", at) }
+        } else {
+            m = tm_find_month(cps, at, code == 98)
+            if m < 0 { fail tm_err_at("month: expected a month name", at) }
+            width = if code == 98 { 3 } else { tm_month_name(m).len() }
+        }
+        if st.month >= 0 { fail tm_err_at("month: given more than once", at) }
+        st.month = m
+        return at + width
+    }
+    if code == 100 {
+        let v = tm_digits(cps, at, 2)
+        if v < 0 { fail tm_err_at("day: expected 2 digits", at) }
+        if st.day >= 0 { fail tm_err_at("day: given more than once", at) }
+        if v < 1 || v > 31 { fail tm_err_at("day: $v is out of range 1 to 31", at) }
+        st.day = v
+        st.day_at = at
+        return at + 2
+    }
+    if code == 72 || code == 77 || code == 83 {
+        let v = tm_digits(cps, at, 2)
+        let limit: i64 = 59
+        let name = "minute"
+        if code == 72 {
+            limit = 23
+            name = "hour"
+        } else if code == 83 {
+            name = "second"
+        }
+        if v < 0 { fail tm_err_at("$name: expected 2 digits", at) }
+        if v > limit { fail tm_err_at("$name: $v is out of range 0 to $limit", at) }
+        if code == 72 {
+            if st.hour >= 0 { fail tm_err_at("hour: given more than once", at) }
+            st.hour = v
+        } else if code == 77 {
+            if st.minute >= 0 { fail tm_err_at("minute: given more than once", at) }
+            st.minute = v
+        } else {
+            if st.second >= 0 { fail tm_err_at("second: given more than once", at) }
+            st.second = v
+        }
+        return at + 2
+    }
+    if code == 76 {
+        let v = tm_digits(cps, at, 3)
+        if v < 0 { fail tm_err_at("ms: expected 3 digits", at) }
+        if st.ms >= 0 { fail tm_err_at("ms: given more than once", at) }
+        st.ms = v
+        return at + 3
+    }
+    if code == 106 {
+        let v = tm_digits(cps, at, 3)
+        if v < 0 { fail tm_err_at("yearday: expected 3 digits", at) }
+        if st.yearday >= 0 { fail tm_err_at("yearday: given more than once", at) }
+        if v < 1 || v > 366 { fail tm_err_at("yearday: $v is out of range 1 to 366", at) }
+        st.yearday = v
+        st.yearday_at = at
+        return at + 3
+    }
+    if code == 97 || code == 65 {
+        let w = tm_find_weekday(cps, at, code == 97)
+        if w < 0 { fail tm_err_at("weekday: expected a weekday name", at) }
+        if st.weekday >= 0 { fail tm_err_at("weekday: given more than once", at) }
+        st.weekday = w
+        st.weekday_at = at
+        let width: u64 = if code == 97 { 3 } else { tm_weekday_name(w).len() }
+        return at + width
+    }
+    // %z: Z, +HH:MM, +HHMM, -HH:MM or -HHMM
+    if st.zone_set { fail tm_err_at("zone: given more than once", at) }
+    if at < n && cps[at] == 90 {
+        st.zone = 0
+        st.zone_set = true
+        return at + 1
+    }
+    if at >= n || (cps[at] != 43 && cps[at] != 45) {
+        fail tm_err_at("zone: expected Z, +HH:MM or -HHMM", at)
+    }
+    let sign: i64 = if cps[at] == 45 { -1 } else { 1 }
+    let hh = tm_digits(cps, at + 1, 2)
+    if hh < 0 { fail tm_err_at("zone: expected 2 digits for hours", at + 1) }
+    if hh > 23 { fail tm_err_at("zone: hour $hh is out of range 0 to 23", at + 1) }
+    let p = at + 3
+    if p < n && cps[p] == 58 { p += 1 }
+    let mm = tm_digits(cps, p, 2)
+    if mm < 0 { fail tm_err_at("zone: expected 2 digits for minutes", p) }
+    if mm > 59 { fail tm_err_at("zone: minute $mm is out of range 0 to 59", p) }
+    st.zone = sign * (hh * 60 + mm)
+    st.zone_set = true
+    p + 2
+}
+
+/// Parses `text` with `fmt`, strictly: fixed-width digits, the whole text used,
+/// missing time fields 0, missing year, month or day an error. `%z` converts to UTC.
+pub fn tm_parse(text: str, fmt: str) -> i64 fails { tm_Error } {
+    let toks = tm_tokens(fmt)?
+    let cps: Vec<u32> = Vec.new()
+    for c in text.chars() {
+        let x: u32 = c
+        cps.push(x)
+    }
+    let n = cps.len()
+    let st = tm_Fields {
+        year: -1, year_at: 0, month: -1, day: -1, day_at: 0,
+        hour: -1, minute: -1, second: -1, ms: -1,
+        weekday: -1, weekday_at: 0, yearday: -1, yearday_at: 0,
+        zone: 0, zone_set: false,
+    }
+    let at: u64 = 0
+    for t in toks {
+        if t.lit {
+            if at >= n || cps[at] != t.code {
+                fail tm_err_at(tm_with_char("expected the character ", t.code), at)
+            }
+            at += 1
+        } else {
+            at = tm_step_field(mut st, t.code, cps.view_of(), at)?
+        }
+    }
+    if at != n {
+        fail tm_err_at("unexpected text after the end of the format", at)
+    }
+    if st.year < 0 { fail tm_err_at("year: missing", n) }
+    if st.month < 0 { fail tm_err_at("month: missing", n) }
+    if st.day < 0 { fail tm_err_at("day: missing", n) }
+    if st.day > tm_days_in_month(st.year, st.month) {
+        fail tm_err_at("day: ${st.day} does not exist in ${tm_month_name(st.month)} ${st.year}", st.day_at)
+    }
+    let hour = if st.hour < 0 { 0 } else { st.hour }
+    let minute = if st.minute < 0 { 0 } else { st.minute }
+    let second = if st.second < 0 { 0 } else { st.second }
+    let ms = if st.ms < 0 { 0 } else { st.ms }
+    let days = tm_days_from_civil(st.year, st.month, st.day)
+    if st.yearday >= 0 {
+        let yd = days - tm_days_from_civil(st.year, 1, 1) + 1
+        if yd != st.yearday {
+            fail tm_err_at("yearday: ${st.yearday} does not match ${st.year}-${st.month}-${st.day}, which is day $yd", st.yearday_at)
+        }
+    }
+    if st.weekday >= 0 {
+        let wd = (days + 3) % 7
+        let actual = if wd < 0 { wd + 7 } else { wd }
+        if actual != st.weekday {
+            fail tm_err_at("weekday: ${tm_weekday_name(st.weekday)} does not match the date, which is a ${tm_weekday_name(actual)}", st.weekday_at)
+        }
+    }
+    let local = days * TM_DAY_MS + hour * 3600000 + minute * 60000 + second * 1000 + ms
+    let utc = local - st.zone * 60000
+    if utc < TM_MIN_MS || utc > TM_MAX_MS {
+        fail tm_err_at("date is outside 0001-01-01 .. 9999-12-31 in UTC", n)
+    }
+    utc
+}
+
+/// Fails as `tm_format` and `tm_parse` would on a bad format string.
+pub fn tm_check_format(fmt: str) fails { tm_Error } {
+    let _toks = tm_tokens(fmt)?
+}
+
+/// The length in bytes of `tm_format(epoch_ms, fmt)`, without building it.
+pub fn tm_format_len(epoch_ms: i64, fmt: str) -> u64 fails { tm_Error } {
+    let p = tm_parts(epoch_ms)?
+    let toks = tm_tokens(fmt)?
+    let total: u64 = 0
+    let piece = ""
+    for t in toks {
+        if t.lit {
+            total += if t.code < 0x80 { 1 } else if t.code < 0x800 { 2 } else if t.code < 0x10000 { 3 } else { 4 }
+        } else {
+            piece = ""
+            tm_emit(mut piece, t.code, p)
+            total += piece.len()
+        }
+    }
+    total
+}

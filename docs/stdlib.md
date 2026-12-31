@@ -321,6 +321,49 @@ cost: $5
 invalid regex at character 0: missing )
 ```
 
+## Dates and times (UTC)
+
+A time is a number of **seconds** since `1970-01-01T00:00:00Z`, an int or a float, so the CLI's `now()`
+works directly. All calendar maths is UTC on the proleptic Gregorian calendar, years 0001 to 9999.
+
+| Built-in | Result |
+|---|---|
+| `format_time(t, fmt)` | The time as text. |
+| `parse_time(text, fmt)` | The time in seconds: an int when it has no milliseconds, else a float. |
+| `time_parts(t)` | `#{year, month, day, hour, minute, second, ms, weekday, yearday}`; `weekday` 0 is Monday, `yearday` 1 is January 1. |
+| `time_from_parts(map)` | The time of `#{year, month, day}` with optional `hour`, `minute`, `second`, `ms` (all ints). `weekday` and `yearday` are ignored, so a `time_parts` result can be passed back; any other key is an error. |
+
+Format codes: `%Y` year (4 digits), `%y` (2 digits; parsed as 1969 to 2068), `%m %d %H %M %S` (2 digits),
+`%L` milliseconds (3), `%j` day of year (3), `%a %A` weekday name, `%b %B` month name (English), `%F` for
+`%Y-%m-%d`, `%T` for `%H:%M:%S`, `%z` zone and `%%`. `format_time` writes `%z` as `+0000`; `parse_time`
+accepts `Z`, `+HH:MM` or `-HHMM` there and converts to UTC. Parsing is strict: fixed widths, the whole
+text used, year, month and day required, and a weekday or day of year in the text must match the date.
+
+Float seconds are rounded **down** to the millisecond, so no result shows a later time than `t`; a float
+written to the millisecond keeps it (`1.001` has `ms` 1).
+
+NaN, infinity, times outside the supported years, bad formats and text that does not parse are catchable
+errors at the call, such as `invalid time format at character 1: unknown format code %Q` and
+`cannot parse time at character 5: month: 13 is out of range 1 to 12`.
+
+```bs
+let t = parse_time("2024-02-29 12:30:00", "%F %T")
+print(t, format_time(t, "%A %d %B %Y"))
+let p = time_parts(t + 86400)
+print(p.month, p.day, p.weekday)
+print(time_from_parts(#{ year: 2024, month: 1, day: 1 }))
+print(parse_time("2024-01-01T01:00:00.250+01:00", "%FT%T.%L%z"))
+print(try { format_time(t, "%Q") } catch (e) { e.message })
+```
+
+```out
+1709209800 Thursday 29 February 2024
+3 1 4
+1704067200
+1704067200.25
+invalid time format at character 0: unknown format code %Q
+```
+
 ## CLI host natives (only in the `bloodscript` CLI or a host that registers them)
 
 These functions are **not** part of the pure library's built-ins. The `bloodscript` CLI registers them

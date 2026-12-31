@@ -42,6 +42,7 @@ pub fn all_builtin_names() -> Vec<str> {
         "take", "skip", "chunks", "is_empty",
         "assert",
         "regex_match", "regex_find", "regex_find_all", "regex_replace", "regex_split",
+        "format_time", "parse_time", "time_parts", "time_from_parts",
         "map", "filter", "reduce", "each", "any", "all", "find", "sort", "sort_by", "map_values", "group_by",
         "count", "flat_map", "find_index", "sort_by_key", "min_by", "max_by", "partition",
     ]

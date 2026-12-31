@@ -1,0 +1,161 @@
+namespace bloodscript
+
+// The UTC date built-ins over tm_time.blood. Script times are seconds since 1970-01-01T00:00:00Z,
+// as an int or a float; the calendar maths works in whole milliseconds.
+
+/// Seconds at 0001-01-01T00:00:00Z and just past 9999-12-31T23:59:59.999Z.
+const TIME_MIN_S: i64 = -62_135_596_800
+const TIME_END_S: i64 = 253_402_300_800
+
+pub fn is_time_builtin(bid: u64) -> bool {
+    bid >= B_FORMAT_TIME && bid <= B_TIME_FROM_PARTS
+}
+
+pub fn time_builtin_step_cost(id: u64, recv: Val, args: [Val]) -> u64 {
+    let fmt_len = if args.len() > 0 && args[0] is .Text(f) { f.len() } else { 0 }
+    let text_len = if recv is .Text(s) { s.len() } else { 0 }
+    let fields = if recv is .Obj(fs) { fs.len() } else { 0 }
+    cost_add(12, cost_add(smul_sat(fmt_len, 2), cost_add(text_len / 2, smul_sat(fields, 2))))
+}
+
+fn time_out_of_range(name: str, sp: Span) -> ScriptError {
+    b_err("${name}: time is outside 0001-01-01 .. 9999-12-31", sp)
+}
+
+/// Whole milliseconds of a script time, rounding down: the latest millisecond whose value in
+/// seconds is not after `t`. The comparison is made in seconds because `1.001 * 1000.0` falls
+/// just short of 1001, while `1001.0 / 1000.0` is exactly the float written `1.001`.
+fn time_to_ms(v: Val, name: str, sp: Span) -> i64 fails { ScriptError } {
+    if v is .Int(n) {
+        if n < TIME_MIN_S || n >= TIME_END_S { fail time_out_of_range(name, sp) }
+        return n * 1000
+    }
+    if v is .Float(t) {
+        if !t.is_finite() { fail b_err("${name}: time must be finite", sp) }
+        if t < TIME_MIN_S.to_f64() || t >= TIME_END_S.to_f64() { fail time_out_of_range(name, sp) }
+        let ms = (t * 1000.0).to_i64()
+        while ms.to_f64() / 1000.0 > t { ms -= 1 }
+        while (ms + 1).to_f64() / 1000.0 <= t { ms += 1 }
+        return ms
+    }
+    fail b_err("${name} requires a number of seconds", sp)
+}
+
+/// Seconds as an int when there are no milliseconds, else a float.
+fn time_from_ms(ms: i64) -> Val {
+    if ms % 1000 == 0 { return Val.Int(ms / 1000) }
+    Val.Float(ms.to_f64() / 1000.0)
+}
+
+fn time_format_error(e: tm_Error, sp: Span) -> ScriptError {
+    b_err("invalid time format at character ${e.offset}: ${e.message}", sp)
+}
+
+fn time_parse_error(e: tm_Error, sp: Span) -> ScriptError {
+    if e.has_offset { return b_err("cannot parse time at character ${e.offset}: ${e.message}", sp) }
+    b_err("cannot parse time: ${e.message}", sp)
+}
+
+/// Memory the format's characters and tokens hold: at most three tokens a byte (`%F` makes five).
+fn time_format_mem(fmt_len: u64) -> u64 {
+    sat_add_u64(1_024, smul_sat(fmt_len, 160))
+}
+
+fn time_format(recv: Val, args: [Val], limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    let ms = time_to_ms(recv, "format_time", sp)?
+    let fmt = expect_text(sb_arg(args, 0, sp)?, "format_time format must be a string", sp)?
+    if fmt.len() > limits.max_string_len { fail b_limit("string length limit exceeded", sp) }
+    need_mem(time_format_mem(fmt.len()), headroom, sp)?
+    let len = match try tm_format_len(ms, fmt) {
+        .Ok(n) => n,
+        .Err(e) => fail time_format_error(e, sp),
+    }
+    if len > limits.max_string_len { fail b_limit("string length limit exceeded", sp) }
+    // The output buffer may be twice its length.
+    need_mem(sat_add_u64(time_format_mem(fmt.len()), sat_add_u64(smul_sat(len, 2), 64)), headroom, sp)?
+    match try tm_format(ms, fmt) {
+        .Ok(s) => Val.Text(s.clone()),
+        .Err(e) => fail time_format_error(e, sp),
+    }
+}
+
+fn time_parse(recv: Val, args: [Val], limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    let text = expect_text(recv, "parse_time requires a string", sp)?
+    let fmt = expect_text(sb_arg(args, 0, sp)?, "parse_time format must be a string", sp)?
+    if text.len() > limits.max_string_len || fmt.len() > limits.max_string_len {
+        fail b_limit("string length limit exceeded", sp)
+    }
+    need_mem(sat_add_u64(time_format_mem(fmt.len()), smul_sat(text.len(), 12)), headroom, sp)?
+    match try tm_check_format(fmt) {
+        .Ok(_) => {},
+        .Err(e) => fail time_format_error(e, sp),
+    }
+    match try tm_parse(text, fmt) {
+        .Ok(ms) => time_from_ms(ms),
+        .Err(e) => fail time_parse_error(e, sp),
+    }
+}
+
+fn time_parts_map(recv: Val, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    let ms = time_to_ms(recv, "time_parts", sp)?
+    need_mem(2_048, headroom, sp)?
+    let p = match try tm_parts(ms) {
+        .Ok(v) => v,
+        .Err(_) => fail time_out_of_range("time_parts", sp),
+    }
+    let out = ScriptMap.new()
+    out.set("year", Val.Int(p.year))
+    out.set("month", Val.Int(p.month))
+    out.set("day", Val.Int(p.day))
+    out.set("hour", Val.Int(p.hour))
+    out.set("minute", Val.Int(p.minute))
+    out.set("second", Val.Int(p.second))
+    out.set("ms", Val.Int(p.ms))
+    out.set("weekday", Val.Int(p.weekday))
+    out.set("yearday", Val.Int(p.yearday))
+    Val.Obj(out)
+}
+
+fn time_field(fs: ScriptMap, key: str, required: bool, sp: Span) -> i64 fails { ScriptError } {
+    if fs.get(key) is .Some(v) {
+        if v is .Int(n) { return n }
+        fail b_err("time_from_parts: '${key}' must be an integer", sp)
+    }
+    if required { fail b_err("time_from_parts: missing '${key}'", sp) }
+    0
+}
+
+fn time_from_map(recv: Val, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    if !(recv is .Obj(_)) { fail b_err("time_from_parts requires a map", sp) }
+    if recv is .Obj(fs) {
+        need_mem(val_mem(recv), headroom, sp)?
+        let keys = fs.keys()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if !(k == "year" || k == "month" || k == "day" || k == "hour" || k == "minute" ||
+                k == "second" || k == "ms" || k == "weekday" || k == "yearday") {
+                need_mem(sat_add_u64(k.len(), 128), headroom, sp)?
+                fail b_err("time_from_parts: unknown key '${k}'", sp)
+            }
+        }
+        let year = time_field(fs, "year", true, sp)?
+        let month = time_field(fs, "month", true, sp)?
+        let day = time_field(fs, "day", true, sp)?
+        let hour = time_field(fs, "hour", false, sp)?
+        let minute = time_field(fs, "minute", false, sp)?
+        let second = time_field(fs, "second", false, sp)?
+        let ms = time_field(fs, "ms", false, sp)?
+        match try tm_from_parts(year, month, day, hour, minute, second, ms) {
+            .Ok(t) => return time_from_ms(t),
+            .Err(e) => fail b_err("time_from_parts: ${e.message}", sp),
+        }
+    }
+    fail b_err("time_from_parts requires a map", sp)
+}
+
+pub fn run_time_builtin(id: u64, recv: Val, args: [Val], limits: Limits, headroom: u64, sp: Span) -> Val fails { ScriptError } {
+    if id == B_FORMAT_TIME { return time_format(recv, args, limits, headroom, sp)? }
+    if id == B_PARSE_TIME { return time_parse(recv, args, limits, headroom, sp)? }
+    if id == B_TIME_PARTS { return time_parts_map(recv, headroom, sp)? }
+    time_from_map(recv, headroom, sp)?
+}
